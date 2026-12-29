@@ -28,7 +28,7 @@ return new Test(
          $evicts[] = $Emission->payload;
       });
 
-      $dir = sys_get_temp_dir() . '/bootgly-cache-events-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-cache-events-' . uniqid('', true);
       $Cache = new Cache(['driver' => 'file', 'path' => $dir, 'prefix' => 'e:']);
 
       // @ Hit

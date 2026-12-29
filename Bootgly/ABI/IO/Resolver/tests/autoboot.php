@@ -20,5 +20,6 @@ return new Suite(
       '1.4-refusals',
       '1.5-sources',
       '1.6-special-names',
+      '1.7-classify',
    ]
 );

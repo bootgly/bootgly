@@ -24,7 +24,7 @@ return new Test(
          Emitter::$Instance = new Emitter;
          Handler::$instance = new Cache(new CacheResource([
             'driver' => 'file',
-            'path' => sys_get_temp_dir() . '/bootgly-session-regenerators-' . uniqid(),
+            'path' => sys_get_temp_dir() . '/bootgly-session-regenerators-' . uniqid('', true),
             'prefix' => 'session:',
          ]));
          HTTP_Server_CLI::$Response = new Response;

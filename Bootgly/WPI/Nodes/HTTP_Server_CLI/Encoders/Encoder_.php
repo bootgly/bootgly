@@ -58,6 +58,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Header;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header as ResponseHeader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry\Admissions;
 
 
@@ -455,6 +456,7 @@ class Encoder_ extends Encoders
                || $Request->pinned
                || $Request->stream !== 0
                || $Request->base !== ''
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header));
@@ -554,6 +556,9 @@ class Encoder_ extends Encoders
                $dirty = true;
                $Request->pinned = false;
             }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $Request->Body->detach();
+            }
             if (
                $Request->Body->raw !== ''
                || $Request->Body->input !== null
@@ -609,6 +614,7 @@ class Encoder_ extends Encoders
             $tampered = $forgedPin
                || $exchangeChanged
                || $HeadDirty($Request)
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || $Request->_fields !== []
@@ -646,6 +652,10 @@ class Encoder_ extends Encoders
                      }
                      $again = true;
                   }
+                  if ($Request->Body->streaming && $Request->Body->streamed) {
+                     $Request->Body->detach();
+                     $again = true;
+                  }
                   if ($Request->Body->raw !== '') {
                      $Request->Body->raw = '';
                      $again = true;
@@ -659,6 +669,9 @@ class Encoder_ extends Encoders
 
                if ($again) {
                   $QuarantineDrain($Request, $PriorExchange, true);
+               }
+               if ($Request->Body->streaming) {
+                  $Request->Body->detach();
                }
                $Request->Body->raw = '';
                $Request->Body->input = null;
@@ -677,7 +690,8 @@ class Encoder_ extends Encoders
       self::$SweepPayload = Closure::bind(
          static function (Request $Request) use ($QuarantineDrain): bool {
             if (
-               $Request->Body->raw === ''
+               ($Request->Body->streaming === false || $Request->Body->streamed === false)
+               && $Request->Body->raw === ''
                && $Request->Body->input === null
                && $Request->_fields === []
             ) {
@@ -688,6 +702,10 @@ class Encoder_ extends Encoders
                $again = false;
                if ($Request->_fields !== []) {
                   $Request->_fields = [];
+                  $again = true;
+               }
+               if ($Request->Body->streaming && $Request->Body->streamed) {
+                  $Request->Body->detach();
                   $again = true;
                }
                if ($Request->Body->raw !== '') {
@@ -702,6 +720,9 @@ class Encoder_ extends Encoders
             while ($again && ++$rounds < 8);
             if ($again) {
                $QuarantineDrain($Request, null, false);
+            }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
             }
             $Request->Body->raw = '';
             $Request->Body->input = null;
@@ -743,6 +764,10 @@ class Encoder_ extends Encoders
                $dirty = true;
                $Request->attributes = [];
             }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $dirty = true;
+               $Request->Body->detach();
+            }
             if ($Request->Body->raw !== '') {
                $dirty = true;
                $Request->Body->raw = '';
@@ -779,6 +804,7 @@ class Encoder_ extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -829,6 +855,9 @@ class Encoder_ extends Encoders
                $hadObjects = true;
                $Request->attributes = [];
             }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
+            }
             $Request->Body->raw = '';
             $Request->Body->input = null;
             if (
@@ -845,6 +874,7 @@ class Encoder_ extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -880,7 +910,34 @@ class Encoder_ extends Encoders
       );
       self::$receivedEvent = spl_object_id(RequestEvents::Received);
       self::$handledEvent = spl_object_id(RequestEvents::Handled);
-      self::$Core = static function (object $Request, object $Res): mixed {
+      /** @var Closure(ResponseHeader): array{0:array<string,string>,1:array<string,string>,2:array<int,string>,3:array<string,true>,4:string,5:array<string,string|true>} $SnapshotHeader */
+      $SnapshotHeader = Closure::bind(
+         static function (ResponseHeader $Header): array {
+            return [
+               $Header->fields,
+               $Header->prepared,
+               $Header->queued,
+               $Header->masked,
+               $Header->type,
+               $Header->preset,
+            ];
+         },
+         null,
+         ResponseHeader::class
+      );
+      /** @var Closure(ResponseHeader): bool $HeaderPristine */
+      $HeaderPristine = Closure::bind(
+         static function (ResponseHeader $Header): bool {
+            return $Header->fields === []
+               && $Header->queued === []
+               && $Header->prepared === []
+               && $Header->masked === []
+               && $Header->type === 'text/html; charset=UTF-8';
+         },
+         null,
+         ResponseHeader::class
+      );
+      self::$Core = static function (object $Request, object $Res) use ($SnapshotHeader, $HeaderPristine): mixed {
          // ?: Cache replay is inside the global admission pipeline.
          //   Route/group middleware routes never create entries, so
          //   every security middleware decides before this lookup.
@@ -936,6 +993,37 @@ class Encoder_ extends Encoders
             $Router->rewind();
          }
 
+         // ! Snapshot Response state before calling the handler whenever
+         //   mediated (global middleware / Received ran) so pre-handler
+         //   mutations (e.g. RequestId) never mask an unmatched 404, even on a
+         //   hybrid handler whose earlier request answered directly. Direct
+         //   bound Header reads avoid magic __get() frames; unmediated and
+         //   warm-hit requests skip this completely.
+         $beforeTouches = $Res->touches;
+         $beforeSource = $Res->source;
+         $beforeHeader = null;
+         $beforeCode = 200;
+         $beforeBody = '';
+         $beforeDeferred = false;
+         $beforeStream = false;
+         $beforeChunked = false;
+         $beforeEncoded = false;
+         $beforeCacheable = true;
+         $beforeProtocol = null;
+         $beforeHints = '';
+         if (self::$mediated) {
+            $beforeCode = $Res->code;
+            $beforeBody = $Res->Body->raw;
+            $beforeDeferred = $Res->deferred;
+            $beforeStream = $Res->stream;
+            $beforeChunked = $Res->chunked;
+            $beforeEncoded = $Res->encoded;
+            $beforeCacheable = $Res->cacheable;
+            $beforeProtocol = $Res->Protocol;
+            $beforeHints = $Res->hints;
+            $beforeHeader = $SnapshotHeader($Res->Header);
+         }
+
          $Result = (SAPI::$Handler)($Request, $Res, $Router);
 
          // ?: Handler returned a Response directly — short-circuit
@@ -950,9 +1038,50 @@ class Encoder_ extends Encoders
          // @ Resolve through the cache (handler may have yielded a Generator
          //   of routes, or registered routes via direct $Router->route() calls)
          $Routes = $Result instanceof Generator ? $Result : null;
+         $matched = false;
          foreach ($Router->routing($Routes) as $Responses) {
             if ($Responses instanceof Response) {
                $Res = $Responses;
+               $matched = true;
+            }
+         }
+
+         // ?: Routing ran, no route matched, and the handler left $Response
+         //   untouched (not sent, not explicitly touched, no rendered source,
+         //   still empty 200): answer 404 through root-scope intercept() middlewares.
+         if (
+            $matched === false
+            && $Res->sent === false
+            && $Res->touches === $beforeTouches
+            && $Res->source === $beforeSource
+            && $Res->code === 200
+            && $Res->Body->raw === ''
+         ) {
+            $untouched = $beforeHeader !== null
+               ? (
+                  $beforeCode === 200
+                  && $beforeBody === ''
+                  && $Res->deferred === $beforeDeferred
+                  && $Res->stream === $beforeStream
+                  && $Res->chunked === $beforeChunked
+                  && $Res->encoded === $beforeEncoded
+                  && $Res->cacheable === $beforeCacheable
+                  && $Res->Protocol === $beforeProtocol
+                  && $Res->hints === $beforeHints
+                  && $SnapshotHeader($Res->Header) === $beforeHeader
+               )
+               : (
+                  $Res->deferred === false
+                  && $Res->stream === false
+                  && $Res->chunked === false
+                  && $Res->encoded === false
+                  && $Res->cacheable
+                  && $Res->Protocol === null
+                  && $Res->hints === ''
+                  && $HeaderPristine($Res->Header)
+               );
+            if ($untouched) {
+               $Res = $Router->miss($Request, $Res);
             }
          }
 
@@ -975,7 +1104,9 @@ class Encoder_ extends Encoders
          || $Request->closeConnection
          || self::$pressured
          || $Request->protocol !== 'HTTP/1.1'
-         || $Request->URI === Server::$health
+         || $Request->URI === (Server::$healths === []
+            ? Server::$health
+            : (Server::$healths[$Request->listener] ?? null))
          || (Server::$metrics !== null && Exposition::match($Request->URI))
          || strncmp($Request->URI, Challenge::PREFIX, 28) === 0
       ) {
@@ -1300,8 +1431,11 @@ class Encoder_ extends Encoders
          //   middleware pipeline, so RateLimit/Authentication or any user
          //   middleware can never break a liveness/readiness check
          if (
-            Server::$health !== null
-            && $Request->URI === Server::$health
+            (Server::$health !== null || Server::$healths !== [])
+            && ($health = Server::$healths === []
+               ? Server::$health
+               : (Server::$healths[$Request->listener] ?? null)) !== null
+            && $Request->URI === $health
             && ($Request->method === 'GET' || $Request->method === 'HEAD')
          ) {
             Check::respond($Request, $Response);
@@ -1961,19 +2095,20 @@ class Encoder_ extends Encoders
          return '';
       }
 
-      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-33):
-      //   armed only after `Handled` deferrals, SSE handoffs, and successful 101
-      //   upgrades have exited. On Linux with kernel `SO_MEMINFO` + `SO_LINGER`
-      //   (`self::$meminfo`), covers all buffered non-streamed/non-chunked HTTP/1.x
+      // @ Adaptive connection close under worker pressure (H-HSC-16 / H-HSC-33 /
+      //   H-HSC-34): armed only after `Handled` deferrals, SSE handoffs, and
+      //   successful 101 upgrades have exited. On Linux with kernel `SO_MEMINFO`
+      //   + `SO_LINGER` (`self::$meminfo`), covers buffered and chunked HTTP/1.x
       //   responses (plus `HEAD` on `upload()` routes) so keep-alive floods on
-      //   `>= 3 KiB` assets (`range-bomb`) cannot pin worker slots while `H-HSC-32`
-      //   prevents kernel orphans. Without `SO_MEMINFO` (non-Linux / no `ext-sockets`),
-      //   keeps the `ADAPTIVE_CLOSE_MAX_BYTES` (3 KiB) cap so `SO_SNDBUF` orphans
-      //   stay bounded by userspace FDs.
+      //   `>= 3 KiB` assets (`range-bomb`) or chunked streams cannot pin worker
+      //   slots while `H-HSC-32` prevents kernel orphans. Without `SO_MEMINFO`
+      //   (non-Linux / no `ext-sockets`), keeps the `ADAPTIVE_CLOSE_MAX_BYTES`
+      //   (3 KiB) cap and suppresses chunked adaptive close so `SO_SNDBUF`
+      //   orphans stay bounded by userspace FDs.
       $pressured = $isHTTP1
          && self::$pressured
          && ($Response->stream === false || $Request->method === 'HEAD')
-         && $Response->chunked === false
+         && ($Response->chunked === false || self::$meminfo)
          && (self::$meminfo || $Request->method === 'HEAD' || strlen($Response->Body->raw) < self::ADAPTIVE_CLOSE_MAX_BYTES);
       if ($pressured) {
          if ($Request->protocol === 'HTTP/1.1') {

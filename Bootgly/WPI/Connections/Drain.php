@@ -37,9 +37,11 @@ namespace Bootgly\WPI\Connections;
  * is then always safe: the loop re-arms the edge via `EPOLL_CTL_MOD`, which
  * re-reports whatever the kernel receive queue still holds.
  *
- * TCP urgent data (`MSG_OOB`) breaks the short-read proof: Linux stops a read
- * at the urgent mark, so a short read can leave queued bytes behind it with
- * no new edge (`TCP-94`).
+ * TCP urgent data (`MSG_OOB`) is not supported: Linux stops a read at the urgent
+ * mark, so a short read can leave bytes behind it that no edge reports. They
+ * are not lost: they are read with the next bytes of that peer. `Io\Poll` has
+ * no event for the mark, and a system call that looked for it after each
+ * short read would cost more than the rearm this proof saves.
  */
 interface Drain
 {

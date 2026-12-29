@@ -12,7 +12,6 @@ namespace Bootgly\WPI\Nodes\DNS_Client_CLI\Tests\Names;
 
 
 use const JSON_INVALID_UTF8_SUBSTITUTE;
-use const STREAM_SERVER_BIND;
 use function array_column;
 use function array_keys;
 use function array_map;
@@ -29,7 +28,6 @@ use function stream_set_blocking;
 use function stream_socket_get_name;
 use function stream_socket_recvfrom;
 use function stream_socket_sendto;
-use function stream_socket_server;
 use function strrpos;
 use function substr;
 use Fiber;
@@ -44,6 +42,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Harness;
+use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Nameserver;
 
 
 return new Test(
@@ -163,7 +162,7 @@ return new Test(
 
          // @ Replies with the right id whose question differs only in its escapes, its labels or a
          //   non-ASCII byte are noise; one that differs in ASCII case only is the answer (RFC 4343)
-         $Socket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+         $Socket = Nameserver::bind();
          $local = (string) stream_socket_get_name($Socket, false);
          stream_set_blocking($Socket, false);
          // # Asked (canonical) => the questions of its replies, in order: near misses, then the answer

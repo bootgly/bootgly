@@ -34,8 +34,6 @@ use function scandir;
 use function str_contains;
 use function stream_get_contents;
 use function symlink;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -359,21 +357,26 @@ PHP;
                description: '--now is printed only when asked, and a valued --now is refused'
             );
 
-            // # …and the staged unit has the line, right before the command; the
-            //   staging path printed is the real project-local storage/systemd path
+            // # …and the staged unit has the line, right before the command; when
+            //   BOOTGLY_STORAGE_DIR comes from the environment, staging honors
+            //   <BOOTGLY_STORAGE_DIR>/projects/<slug>/systemd/ too; a mismatched
+            //   env value is ignored and staging stays in projects/<Name>/storage/systemd/
+            $envStaged = "{$storageBase}/projects/Demo~HTTP_Server_CLI/systemd/{$unit}";
             @unlink($staged);
+            @unlink($envStaged);
             [, $movedOutput] = $stageProbe(['startup', $project], [], ['BOOTGLY_STORAGE_DIR' => $storageBase]);
-            $moved = is_file($staged) ? (string) file_get_contents($staged) : '';
+            $moved = is_file($envStaged) ? (string) file_get_contents($envStaged) : '';
+            @unlink($envStaged);
             @unlink($staged);
-            $stageProbe(['startup', $project], [], ['BOOTGLY_STORAGE_DIR' => '/somewhere/else']);
+            [, $ignoredOutput] = $stageProbe(['startup', $project], [], ['BOOTGLY_STORAGE_DIR' => '/somewhere/else']);
             $ignored = is_file($staged) ? (string) file_get_contents($staged) : '';
 
             yield assert(
                assertion: str_contains($moved, "Environment=\"BOOTGLY_STORAGE_DIR={$storageBase}\"\nExecStart=" . PHP_BINARY . ' ')
-                  && str_contains($movedOutput, $staged)
-                  && str_contains($movedOutput, 'storage/projects/') === false
-                  && $ignored !== '' && str_contains($ignored, 'Environment=') === false,
-               description: 'the kit storage directory from the environment is written into the staged unit (for global pids/), while staging stays in projects/<Name>/storage/systemd/'
+                  && str_contains($movedOutput, $envStaged)
+                  && $ignored !== '' && str_contains($ignored, 'Environment=') === false
+                  && str_contains($ignoredOutput, $staged),
+               description: 'BOOTGLY_STORAGE_DIR from the environment propagates into the staged unit and relocates staging to <BOOTGLY_STORAGE_DIR>/projects/<slug>/systemd/, while a mismatched env value stays project-local'
             );
 
             // # A caller's SUDO_USER means nothing below root — the staged account stays the caller's
@@ -391,8 +394,7 @@ PHP;
             @unlink($staged);
             @unlink("{$staging}/bootgly-Demo-HTTP_Server_CLI.queue.service");
             @rmdir($staging);
-            $elsewhere = sys_get_temp_dir() . '/bootgly-staging-' . uniqid();
-            mkdir($elsewhere, 0700);
+            $elsewhere = Temporaries::reserve('staging');
             symlink($elsewhere, $staging);
             [$linkResult, $linkOutput] = $stageProbe(['startup', $project]);
             $planted = is_file("{$elsewhere}/{$unit}");
@@ -419,8 +421,7 @@ PHP;
             );
 
             // # Units at this project's path that are not its own: named, never touched
-            $scratch = sys_get_temp_dir() . '/bootgly-units-' . uniqid() . '/';
-            mkdir($scratch, 0700);
+            $scratch = Temporaries::reserve('units') . '/';
             $directory = Service::$directory;
             Service::$directory = $scratch;
             try {

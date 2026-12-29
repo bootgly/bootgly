@@ -11,17 +11,23 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources;
 
 
+use BackedEnum;
 use Closure;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
 use SensitiveParameter;
+use Throwable;
 
+use Bootgly\WPI\Event;
 use Bootgly\WPI\Events\Cancellation;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Guard;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
@@ -75,8 +81,9 @@ class HTTP extends Resource implements Scheduling
     * Every knob not covered by the constructor (`retryOn`, `retryDelay`,
     * `allowInsecureRedirect`, `Redirection`, `crossOriginHeaders`, ...) is set
     * here — `Redirection` comes pinned to the upstream origin. Never send
-    * through it: only `request()`, `batch()` and `drain()` claim the deferred
-    * context, and only that claim releases the client when the deferral settles.
+    * through it: only `on()`, `forget()`, `request()`, `cancel()`, `batch()`
+    * and `drain()` claim the deferred context, and only that claim releases
+    * the client when the deferral settles.
     */
    public private(set) HTTP_Client_CLI $Client;
 
@@ -90,6 +97,10 @@ class HTTP extends Resource implements Scheduling
    // ! Whether a bridge was refused while a context owned this resource: the
    //   refused context would park on a wait that is not its own
    private bool $stale = false;
+   // ! Whether this resource was used while an Eviction was postponed inside
+   //   an Announcements listener: once that Eviction is delivered (here or by
+   //   another wait), abort any unfinished listener batch before reuse in finally
+   private bool $postponed = false;
 
 
    /**
@@ -104,20 +115,25 @@ class HTTP extends Resource implements Scheduling
     * @param null|bool $enableHTTP2 HTTP/2 negotiation (null = ALPN when secure; true = also h2c; false = never).
     * @param null|int $maxResponseBytes Maximum raw response bytes per request (null = the client's default, 16 MiB;
     *   0 = unbounded) — past it the handler gets code 0 `'Response Too Large'`.
+    * @param int|float $idleTimeout Idle peer timeout in seconds while awaiting progress (`0` = disabled).
+    * @param null|Guard $Guard Optional outbound SSRF & per-hop redirect guard (`null` = disabled).
     *
     * @throws RuntimeException When constructed outside the HTTP server reactor.
+    * @throws InvalidArgumentException When `$idleTimeout` is negative or non-finite.
     */
    public function __construct (
       string $host,
       null|int $port = null,
-      null|array $secure = null,
+      #[SensitiveParameter] null|array $secure = null,
       null|array $pool = null,
       int|float $timeout = 30,
       int|float $connectTimeout = 30,
       int $maxRedirects = 10,
       int $maxRetries = 0,
       null|bool $enableHTTP2 = null,
-      null|int $maxResponseBytes = null
+      null|int $maxResponseBytes = null,
+      int|float $idleTimeout = 0,
+      null|Guard $Guard = null
    )
    {
       parent::__construct();
@@ -143,11 +159,13 @@ class HTTP extends Resource implements Scheduling
       ));
       $Client->timeout = $timeout;
       $Client->connectTimeout = $connectTimeout;
+      $Client->idleTimeout = $idleTimeout;
       $Client->maxRedirects = $maxRedirects;
       $Client->maxRetries = $maxRetries;
       if ($maxResponseBytes !== null) {
          $Client->maxResponseBytes = $maxResponseBytes;
       }
+      $Client->Guard = $Guard;
       // ! Redirects stay on the upstream this resource was built for: a hop
       //   anywhere else is refused (code 0, 'Redirect Refused') unless the
       //   factory sets `$Client->Redirection` to another policy, or null
@@ -182,30 +200,101 @@ class HTTP extends Resource implements Scheduling
    }
 
    /**
+    * Register a per-request streaming event handler (`HTTP_Client_CLI\Request\Events::Receive`
+    * or `Send`) on the embedded client.
+    *
+    * Passing `$key = null` registers a one-shot handler consumed by the next
+    * keyless `request()`; passing a non-empty `$key` registers a reusable named
+    * handler bound via `request(..., key: $key)` and removable via `forget()`.
+    *
+    * @param Event&BackedEnum $Event Must be a `HTTP_Client_CLI\Request\Events` case.
+    * @param Closure $Callback Handler closure (`(string, Response): mixed` for `Receive`, `(int): (null|string)` for `Send`).
+    * @param null|string $key Named handler key, or `null` for one-shot use.
+    *
+    * @return static
+    * @throws LogicException When called outside a live deferred context, while another context owns this resource, or on client-level events.
+    * @throws InvalidArgumentException On an unsupported event or empty string key.
+    */
+   public function on (
+      Event & BackedEnum $Event,
+      Closure $Callback,
+      null|string $key = null
+   ): static
+   {
+      $this->own();
+      $this->Client->on($Event, $Callback, $key);
+
+      return $this;
+   }
+
+   /**
+    * Remove registered per-request streaming event handler(s) from the embedded client.
+    *
+    * @param null|(Event&BackedEnum) $Event Specific `Request\Events` case, or `null` for all events of the key.
+    * @param null|string $key Named handler key, or `null` for pending one-shot handlers.
+    *
+    * @return static
+    * @throws LogicException When called outside a live deferred context or while another context owns this resource.
+    * @throws InvalidArgumentException On an unsupported event or empty string key.
+    */
+   public function forget (
+      null|(Event & BackedEnum) $Event = null,
+      null|string $key = null
+   ): static
+   {
+      $this->own();
+      $this->Client->forget($Event, $key);
+
+      return $this;
+   }
+
+   /**
     * Send one HTTP request through the embedded client.
     *
     * Outside `batch()` the deferred Fiber parks until the response completes.
     * Inside it the returned Response is filled later, by `drain()`.
     *
+    * Passing a `Generator` in `$body` streams request body chunks incrementally;
+    * registering `HTTP_Client_CLI\Request\Events::Receive` / `Send` via `on()`
+    * streams response chunks and/or credit-aware full-duplex request chunks on
+    * the deferred Fiber (one-shot when `$key === null`, or reusable via `$key`).
+    *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
     * @param array<string,string> $headers Additional headers.
-    * @param mixed $body Request body.
+    * @param mixed $body Request body (`string`, `array` for JSON, `Generator` for streamed upload, or `null`).
+    * @param null|string $key Optional named streaming handler key registered via `on()`.
     *
     * @return Response The upstream response (the client's `Request\Response`).
-    * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
-    * @throws InvalidArgumentException When method or URI cannot form a safe request-line.
+    * @throws LogicException When called outside a live deferred context, re-entered from a streaming callback, or while another context owns this resource.
+    * @throws InvalidArgumentException When method, URI, key, body/Send conflict, or framing headers are invalid.
     */
    public function request (
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
-      mixed $body = null
+      mixed $body = null,
+      null|string $key = null
    ): Response
    {
       $this->own();
 
-      $Response = $this->Client->request($method, $URI, $headers, $body);
+      try {
+         $Response = $this->Client->request(
+            $method,
+            $URI,
+            $headers,
+            $body,
+            $key
+         );
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->dispose();
+         }
+
+         throw $Throwable;
+      }
 
       // ? Event-driven mode is barred under reactor adoption — request()
       //   always yields the Response here
@@ -214,6 +303,26 @@ class HTTP extends Resource implements Scheduling
       }
 
       return $Response;
+   }
+
+   /**
+    * Cancel one active upstream call without disturbing sibling calls.
+    *
+    * On HTTP/2, sends `RST_STREAM(CANCEL)` keeping the connection and its
+    * connection-level flow-control window whole. On HTTP/1.1, closes only
+    * that call's connection.
+    *
+    * @param Response $Response The Response returned by `request()`.
+    *
+    * @return bool `true` when the call was active and cancelled; `false` if already settled or unknown.
+    * @throws LogicException When called outside a live deferred context, or while another one owns this resource.
+    */
+   public function cancel (Response $Response): bool
+   {
+      $this->own();
+
+      // :
+      return $this->Client->cancel($Response);
    }
 
    /**
@@ -238,7 +347,17 @@ class HTTP extends Resource implements Scheduling
    public function drain (): static
    {
       $this->own();
-      $this->Client->drain();
+
+      try {
+         $this->Client->drain();
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->dispose();
+         }
+
+         throw $Throwable;
+      }
 
       return $this;
    }
@@ -253,6 +372,37 @@ class HTTP extends Resource implements Scheduling
       // ? A parked wait needs a deferred Fiber to park
       if ($Fiber === null) {
          throw new LogicException('HTTP response resource must be used inside a live deferred context — call it from defer(), before handing off to SSE or a nested defer().');
+      }
+
+      // ? Deliver any postponed Eviction before dispatching outbound HTTP I/O;
+      //   if this context opened a batch inside a DB listener while Eviction
+      //   was postponed and that Eviction has now been delivered (here or by
+      //   another resource/wait), abort the unfinished batch so `finally` sees
+      //   a clean client instead of a poisoned batch queue.
+      if (Evictions::$pending > 0) {
+         try {
+            $postponed = Evictions::check($Fiber);
+         }
+         catch (Eviction $Eviction) {
+            if ($this->Fiber === $Fiber) {
+               $this->postponed = false;
+               $this->Client->dispose();
+            }
+
+            throw $Eviction;
+         }
+
+         if ($postponed) {
+            $this->postponed = true;
+         }
+         else if ($this->postponed && $this->Fiber === $Fiber) {
+            $this->postponed = false;
+            $this->Client->dispose();
+         }
+      }
+      else if ($this->postponed && $this->Fiber === $Fiber) {
+         $this->postponed = false;
+         $this->Client->dispose();
       }
 
       // ?: Already claimed by this context
@@ -274,8 +424,8 @@ class HTTP extends Resource implements Scheduling
 
       // ! The generation token proves the Fiber is a live deferred context —
       //   and it is the one lifecycle hook that fires whether the work
-      //   finishes or the peer leaves mid-wait (an evicted Fiber is never
-      //   resumed): either way the client is released, so no keep-alive
+      //   finishes or the peer leaves mid-wait (its wait throws, or its Fiber
+      //   is destroyed): either way the client is released, so no keep-alive
       //   connection outlives the deferral on the worker reactor
       // ? A handoff (SSE head, nested defer) settles the generation while its
       //   Fiber keeps running: settle() unpublishes the alias, so a settled
@@ -298,14 +448,16 @@ class HTTP extends Resource implements Scheduling
    private function release (): void
    {
       $this->Fiber = null;
+      $this->postponed = false;
 
-      // ! Every generation dials afresh: abort() closes the pooled keep-alive
-      //   connections too, so the next deferral pays one (parked) dial
-      $this->Client->abort();
-
-      // @ The generation has settled and its Fiber is never resumed — retire
-      //   the episode notifier it may still be parked on instead of leaving
-      //   two descriptors to the cycle collector
-      $this->Client->unpark();
+      // ! Every generation dials afresh: dispose() tears down pooled keep-alive
+      //   connections even when the deferred Fiber suspended inside `$Sink`/`$Source`,
+      //   and `unpark()` always runs in `finally` to retire the notifier socketpair.
+      try {
+         $this->Client->dispose();
+      }
+      finally {
+         $this->Client->unpark();
+      }
    }
 }

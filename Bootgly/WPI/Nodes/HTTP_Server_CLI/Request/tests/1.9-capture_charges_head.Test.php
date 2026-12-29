@@ -295,12 +295,12 @@ return new Test(
          ]);
 
          yield assert(
-            assertion: $generation >= 36_864
-               && $generation <= 40_960
+            assertion: $generation >= 27_648
+               && $generation <= 32_768
                && $misses === []
                && $charged > $count * $generation
                && $Held() === $before,
-            description: "Each capture charges the parked generation (36 to 40 KiB) once, beside the snapshot's own terms, and clean() returns it: {$generationEvidence}",
+            description: "Each capture charges the parked generation (27 to 32 KiB) once, beside the snapshot's own terms, and clean() returns it: {$generationEvidence}",
          );
 
          // # Body fields parsed before the snapshot (multipart text parts) are

@@ -184,12 +184,21 @@ return new Test(
 use Bootgly\ACI\Logs\Backlog;
 
 $Backlog = new Backlog(BOOTGLY_STORAGE_DIR . 'logs/');
-$scanned = $Backlog->scan();
-$records = iterator_to_array($Backlog->read());
+// ! The projects of this checkout may have real logs, which are discovered too:
+//   only what is behind the link counts, by the path of the link or by its target
+$lab = '/' . basename(dirname(BOOTGLY_STORAGE_DIR)) . '/';
+$scanned = array_values(array_filter(
+   $Backlog->scan(),
+   static fn (string $file): bool => str_contains($file, $lab)
+));
+$count = 0;
+foreach ($Backlog->read() as $Record) {
+   $count += str_contains((string) json_encode($Record), 'trapped-root-link') ? 1 : 0;
+}
 
 echo json_encode([
    'scanned' => $scanned,
-   'count' => count($records),
+   'count' => $count,
 ]);
 CODE);
 

@@ -12,12 +12,9 @@ return new Test(
    description: 'Coverage — Native route guards and instruments eligible files',
 
    test: new Assertions(Case: function (): Generator {
-      $file = dirname(__DIR__) . '/NativeRouteFixture.php';
-      $written = file_put_contents($file, "<?php\n\$value = 1;\n\$value++;\n");
-      if ($written === false) {
-         throw new RuntimeException('Could not write Native route fixture.');
-      }
-
+      // ! A source of the framework that only returns an array, read where it is: the driver
+      //   refuses a path with `/tmp/` in it, and the report leaves out what a `tests/` folder holds
+      $file = BOOTGLY_ROOT_DIR . 'Bootgly/ABI/Templates/Template/directives/0.1-break.directive.php';
       $file = str_replace('\\', '/', realpath($file) ?: $file);
       $active = Native::$active;
       $mode = Native::$mode;
@@ -86,10 +83,6 @@ return new Test(
          if ($isolated) {
             Coverage::reset();
             Universe::reset();
-         }
-
-         if (is_file($file)) {
-            unlink($file);
          }
       }
    })

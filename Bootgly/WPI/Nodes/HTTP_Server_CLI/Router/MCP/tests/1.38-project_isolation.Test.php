@@ -161,7 +161,10 @@ else if (trim((string) shell_exec('unshare --user --map-root-user true >/dev/nul
 }
 else {
    $Probe->answers['euidChecked'] = true;
+   // ! The storage of this process, which is a part of what is compared: one of the
+   //   environment is refused there below `/tmp`, whose owner that namespace does not map
    $script = <<<'PHP'
+   define("BOOTGLY_STORAGE_BASE", $argv[3]);
    require rtrim($argv[1], "/") . "/autoboot.php";
    use Bootgly\ABI\Context;
    use Bootgly\API\RPC;
@@ -187,6 +190,7 @@ else {
       'unshare --user --map-root-user ' . escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 -r ' . escapeshellarg($script)
       . ' ' . escapeshellarg(BOOTGLY_ROOT_BASE)
       . ' ' . escapeshellarg($projectA)
+      . ' ' . escapeshellarg(BOOTGLY_STORAGE_BASE)
       . ' 2>&1'
    ));
    $decoded = json_decode($out, true);

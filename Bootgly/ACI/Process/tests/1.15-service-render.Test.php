@@ -8,18 +8,17 @@ use function file_put_contents;
 use function is_file;
 use function is_link;
 use function is_string;
-use function mkdir;
 use function preg_match;
 use function rmdir;
 use function rtrim;
 use function str_contains;
 use function symlink;
-use function sys_get_temp_dir;
 use function uniqid;
 use function unlink;
 use InvalidArgumentException;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 /**
@@ -197,8 +196,7 @@ return new Test(
       );
 
       // # The stamp — installing and removing only what this project wrote
-      $scratch = sys_get_temp_dir() . '/bootgly-service-' . uniqid() . '/';
-      mkdir($scratch, 0700, true);
+      $scratch = Temporaries::reserve('service') . '/';
       $directory = Service::$directory;
       Service::$directory = $scratch;
       try {

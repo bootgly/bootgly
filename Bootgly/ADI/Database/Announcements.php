@@ -61,6 +61,12 @@ final class Announcements
     */
    private static array $contexts = [];
    /**
+    * Listeners told at once by `interject()`, per context, as `$contexts`.
+    *
+    * @var array<int,int>
+    */
+   private static array $interjected = [];
+   /**
     * Fibers destroyed while a delivery of theirs was suspended.
     *
     * @var null|WeakMap<object,true>
@@ -72,17 +78,22 @@ final class Announcements
    /**
     * Check whether the running code is being told of an end: an awaiter or a
     * listener, in this very context.
+    *
+    * @param bool $interjected Whether a listener of `interject()`, which prepares
+    *    a new session, counts too.
     */
-   public static function check (): bool
+   public static function check (bool $interjected = false): bool
    {
-      if (self::$contexts === []) {
+      if (self::$contexts === [] && ($interjected === false || self::$interjected === [])) {
          return false;
       }
 
       $Fiber = Fiber::getCurrent();
+      $context = $Fiber === null ? 0 : spl_object_id($Fiber);
 
       // :
-      return isset(self::$contexts[$Fiber === null ? 0 : spl_object_id($Fiber)]);
+      return isset(self::$contexts[$context])
+         || ($interjected && isset(self::$interjected[$context]));
    }
 
    /**
@@ -134,6 +145,11 @@ final class Announcements
       $Wakers = self::$Wakers;
       $Events = self::$Events;
 
+      $Fiber = Fiber::getCurrent();
+      $context = $Fiber === null ? 0 : spl_object_id($Fiber);
+      // ! As in deliver()
+      unset($Fiber);
+      self::$interjected[$context] = (self::$interjected[$context] ?? 0) + 1;
       self::$held = 0;
       self::$Wakers = [];
       self::$next = 0;
@@ -155,6 +171,10 @@ final class Announcements
          // ? Neither returned nor thrown: PHP is destroying this Fiber
          if ($ended === false) { // @phpstan-ignore identical.alwaysFalse
             self::bury();
+         }
+
+         if (--self::$interjected[$context] === 0) {
+            unset(self::$interjected[$context]);
          }
 
          // ! Added, not set: a Fiber destroyed here may unwind inside another call.

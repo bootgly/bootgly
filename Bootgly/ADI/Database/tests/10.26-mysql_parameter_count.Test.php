@@ -130,7 +130,7 @@ return new Test(
          assertion: $Missing->state === OperationStates::Failed
             && $Missing->error === 'MySQL statement expects 2 parameters, 1 given.'
             && $wire === ''
-            && isset($MySQL->statements[$SQL]),
+            && isset($MySQL->statements[$Surplus->statement]),
          description: 'A missing value is refused on a cache hit, and the statement stays cached'
       );
 
@@ -146,6 +146,53 @@ return new Test(
             && $Exact->error === null
             && $commands($wire) === ["\x17"],
          description: 'The matching count executes the cached statement'
+      );
+
+      // @ A refused call never executed: it says nothing of the types bound,
+      //   and names no statement of its own.
+      $Types = new ReflectionProperty(MySQL::class, 'types');
+      $before = $Types->getValue($MySQL);
+      $Few = $MySQL->query($SQL, ['x']);
+      $Many = $MySQL->query($SQL, [1, 2, 'x']);
+      $Nulls = $MySQL->query($SQL, [null, null, null]);
+
+      yield assert(
+         assertion: $Few->finished && $Many->finished && $Nulls->finished
+            && $Types->getValue($MySQL) === $before,
+         description: 'A call with a wrong count leaves the types of the statement as they are'
+      );
+
+      $Same = $MySQL->query($SQL, [3, null]);
+      $Other = $MySQL->query($SQL, [1, 'x']);
+
+      yield assert(
+         assertion: $Same->prepared && $Other->prepared === false && $Other->statement !== $Same->statement,
+         description: 'The types of the calls that ran still name the statement'
+      );
+
+      fclose($server);
+      $Connection->disconnect();
+
+      // # A wrong count that names the statement first
+      //   Another caller queues the right one behind it and is answered first:
+      //   the statement takes the types of the call that ran.
+      [$MySQL, $Connection, $server] = $connect();
+
+      $Wrong = $MySQL->query($SQL, [1, 2, 3]);
+      $Right = $MySQL->query($SQL, [1, 2]);
+      $MySQL->advance($Right);
+      $answer($MySQL, $server, 81, 2);
+      $MySQL->advance($Right);
+      fwrite($server, $MySQL->Encoder->frame($ok, 1));
+      $MySQL->advance($Right);
+      fread($server, 8192);
+
+      yield assert(
+         assertion: $Right->finished && $Right->error === null
+            && $Wrong->statement === $Right->statement
+            && $MySQL->query($SQL, [3, 'x'])->prepared === false
+            && $MySQL->query($SQL, [3, 4])->prepared,
+         description: 'A statement named by a wrong count keeps the types of the call that executed it'
       );
 
       fclose($server);

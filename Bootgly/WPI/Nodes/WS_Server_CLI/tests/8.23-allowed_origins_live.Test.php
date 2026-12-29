@@ -9,6 +9,7 @@
  */
 
 
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -124,12 +125,7 @@ $Server->configure(new Configs(
 PHP;
 
       $ReservePort = static function (): int {
-         $Socket = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Socket) ? (string) stream_socket_get_name($Socket, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Socket)) {
-            fclose($Socket);
-         }
+         $port = Ports::reserve('tcp');
 
          return $port;
       };
@@ -302,6 +298,7 @@ PHP;
          if (is_resource($Process)) {
             $Processes[] = $Process;
          }
+         Ports::await($port);
 
          return [$guardFile, $warnFile];
       };

@@ -8,7 +8,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'Cache(File): check() presence and idempotent delete()',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-cache-test-' . uniqid('', true);
       $Cache = new Cache(['driver' => 'file', 'path' => $dir, 'prefix' => 't:']);
 
       $Cache->store('k', 'v');

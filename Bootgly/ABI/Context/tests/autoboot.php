@@ -31,5 +31,7 @@ return new Suite(
       '1.3-share',
       // # 1.5.8: the commands a refusal names
       '1.4-remedy',
+      // # 1.6.0: explicit env BOOTGLY_STORAGE_DIR for mounted projects and full refusal chains
+      '1.5-env-storage-and-foreign-owner',
    ]
 );

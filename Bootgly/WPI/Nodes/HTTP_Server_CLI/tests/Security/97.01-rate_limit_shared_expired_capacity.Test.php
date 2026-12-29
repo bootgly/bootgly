@@ -109,7 +109,7 @@ $Requests[] = $Build(
 return new Test(
    description: 'Expired RateLimit records must release Shared-cache capacity automatically',
    Separator: new Separator(line: true),
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
 
    requests: $Requests,
    middlewares: [$Limit],

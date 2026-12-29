@@ -23,6 +23,7 @@ use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Modes;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Nulls;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Operators;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Orders;
+use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Waits;
 
 
 /**
@@ -42,6 +43,7 @@ final class Auxiliaries
       Nulls::class,
       Operators::class,
       Orders::class,
+      Waits::class,
    ];
 
    // * Data

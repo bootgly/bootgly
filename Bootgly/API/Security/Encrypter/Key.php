@@ -158,7 +158,7 @@ final class Key
     *
     * @return string The raw `IV ∥ ciphertext ∥ tag` bytes.
     */
-   public function seal (#[SensitiveParameter] string $plaintext, string $AAD): string
+   public function seal (#[SensitiveParameter] string $plaintext, #[SensitiveParameter] string $AAD): string
    {
       // ! Fresh nonce per seal.
       $IV = random_bytes(self::IV_LENGTH);
@@ -193,7 +193,7 @@ final class Key
     *
     * Returns null on any failure.
     */
-   public function open (string $sealed, string $AAD): null|string
+   public function open (string $sealed, #[SensitiveParameter] string $AAD): null|string
    {
       // ? Sealed payload must carry at least an IV and a full tag
       if (strlen($sealed) < self::IV_LENGTH + self::TAG_LENGTH) {

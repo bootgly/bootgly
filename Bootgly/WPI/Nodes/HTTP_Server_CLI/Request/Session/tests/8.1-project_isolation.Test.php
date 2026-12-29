@@ -274,7 +274,7 @@ return new Test(
 
          // # 4. Cache handler with `shared` SysV driver derives distinct segments
          //   per project (both with default keys and with identical explicit secret)
-         if (extension_loaded('sysvshm') && extension_loaded('sysvsem')) {
+         if (extension_loaded('shmop') && extension_loaded('sysvsem')) {
             Context::bind($projectA);
             $SharedA = new Cache(['driver' => 'shared', 'size' => 262_144]);
             $SharedAReflect = new ReflectionObject($SharedA);

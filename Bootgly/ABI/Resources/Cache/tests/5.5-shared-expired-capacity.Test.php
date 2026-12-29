@@ -9,7 +9,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 return new Test(
    description: 'Cache(Shared): expired counters release fixed segment capacity automatically',
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
    test: function () {
       $Clock = new Clock(4_000_000);
       $recovering = false;

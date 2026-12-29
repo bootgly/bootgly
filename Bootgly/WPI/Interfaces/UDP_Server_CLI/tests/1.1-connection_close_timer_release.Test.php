@@ -395,6 +395,7 @@ return new Test(
       H7ReentrantCloseMirror::$maxDepth = 0;
       H7CloseManagerOwner::$Nested = null;
       H7CloseManagerOwner::$error = '';
+      $completed = false;
 
       try {
          $Server = new UDP_Server_CLI(Modes::Test);
@@ -1072,46 +1073,52 @@ return new Test(
             $IPs(),
             $Count(),
          ];
-         $RebindClientA = stream_socket_server(
-            'udp://127.0.0.1:0',
-            $rebindCodeA,
-            $rebindMessageA,
-            STREAM_SERVER_BIND,
-         );
-         $RebindClientB = stream_socket_server(
-            'udp://127.0.0.1:0',
-            $rebindCodeB,
-            $rebindMessageB,
-            STREAM_SERVER_BIND,
-         );
+         /**
+          * An endpoint whose port no other socket holds. PHP sets SO_REUSEADDR
+          * on a `udp://` bind, and port 0 can then give two of them one port:
+          * the later one takes what is sent to the earlier.
+          *
+          * @return resource|false
+          */
+         $Open = static function () {
+            $Bound = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+
+            return socket_bind($Bound, '127.0.0.1', 0) ? socket_export_stream($Bound) : false;
+         };
+         $RebindClientA = $Open();
+         $RebindClientB = $Open();
          if ($RebindClientA === false || $RebindClientB === false) {
             throw new RuntimeException('Could not bind concrete-owner rebind controls.');
          }
          $rebindPeerA = (string) stream_socket_get_name($RebindClientA, false);
          $rebindPeerB = (string) stream_socket_get_name($RebindClientB, false);
          /**
+          * Everything sent to an endpoint: at least the datagrams it must get,
+          * waited for up to 10 s, then all that came before a last one sent
+          * from here — never a silence taken for the end.
+          *
           * @param resource $Client UDP endpoint drained by this assertion.
           *
           * @return array<string>
           */
-         $Receive = static function ($Client): array {
+         $Receive = static function ($Client, int $due) use ($Socket): array {
             $payloads = [];
-            while (count($payloads) < 8) {
+            $marked = false;
+            $deadline = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $deadline) {
+               if ($marked === false && count($payloads) >= $due) {
+                  stream_socket_sendto($Socket, 'end', 0, (string) stream_socket_get_name($Client, false));
+                  $marked = true;
+               }
                $read = [$Client];
                $write = null;
                $except = null;
-               $selected = stream_select(
-                  $read,
-                  $write,
-                  $except,
-                  0,
-                  $payloads === [] ? 200_000 : 50_000,
-               );
-               if ($selected !== 1) {
-                  break;
+               // ! `@`: the timers' alarm interrupts a wait of a second or more
+               if (@stream_select($read, $write, $except, 0, 100_000) !== 1) {
+                  continue;
                }
-               $payload = stream_socket_recvfrom($Client, 65_535);
-               if ($payload === false) {
+               $payload = (string) stream_socket_recvfrom($Client, 65_535);
+               if ($payload === 'end') {
                   break;
                }
                $payloads[] = $payload;
@@ -1139,8 +1146,8 @@ return new Test(
          $rebindWrite = $RebindA->write($Socket);
          $rebindWriting = $RebindA->writing($Socket, 9, 'writing-A');
          $RebindA->reject('reject-A');
-         $rebindPayloadsA = $Receive($RebindClientA);
-         $rebindPayloadsB = $Receive($RebindClientB);
+         $rebindPayloadsA = $Receive($RebindClientA, 3);
+         $rebindPayloadsB = $Receive($RebindClientB, 0);
          yield new Assertion(description: 'concrete write and reject stay bound to self after owner rebind')
             ->expect(
                [
@@ -2164,6 +2171,7 @@ return new Test(
          if ($GCEnabled === false) {
             gc_disable();
          }
+         $completed = true;
       }
       finally {
          H7MirrorReplacementOwner::$Replacement = null;
@@ -2232,7 +2240,9 @@ return new Test(
             gc_enable();
          }
          Display::show($segments);
-         if ($clean === false) {
+         // ? A failed assertion keeps the peers of its frame alive: what they
+         //   hold is no leak, and an error thrown here would hide the failure
+         if ($clean === false && $completed) {
             $CleanupJSON = json_encode([
                'IPs' => $IPProperty->getValue(),
                'peers' => count($PeersProperty->getValue()),

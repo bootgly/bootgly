@@ -42,6 +42,7 @@ use function rename;
 use function rewind;
 use function scandir;
 use function serialize;
+use function sort;
 use function sprintf;
 use function str_ends_with;
 use function str_starts_with;
@@ -50,7 +51,6 @@ use function strlen;
 use function time;
 use function umask;
 use function unlink;
-use function unserialize;
 use RuntimeException;
 
 use Bootgly\ABI\Context;
@@ -655,6 +655,39 @@ class File extends Driver
       return $cleared;
    }
 
+   /**
+    * Enumerate queue directories under `Config::$path`.
+    *
+    * @return list<string>
+    */
+   public function list (): array
+   {
+      $path = $this->Config->path;
+      if (is_dir($path) === false) {
+         return [];
+      }
+
+      $entries = @scandir($path);
+      if ($entries === false) {
+         return [];
+      }
+
+      $names = [];
+      foreach ($entries as $entry) {
+         if ($entry === '.' || $entry === '..') {
+            continue;
+         }
+         if (is_dir("{$path}/{$entry}") === true) {
+            $names[] = $entry;
+         }
+      }
+
+      sort($names);
+
+      // :
+      return $names;
+   }
+
    // ---
 
    /**
@@ -899,23 +932,5 @@ class File extends Driver
 
       // :
       return $this->decode($bytes);
-   }
-
-   /**
-    * Unserialize raw job bytes restricted to `Job` only; null on empty or corrupt input.
-    */
-   private function decode (string $bytes): null|Job
-   {
-      // ?
-      if ($bytes === '') {
-         return null;
-      }
-
-      // ! Restrict deserialization to Job only — never run object-injection gadgets
-      //   from a tampered store; payloads are scalars/arrays by contract
-      $Job = @unserialize($bytes, ['allowed_classes' => [Job::class]]);
-
-      // :
-      return $Job instanceof Job ? $Job : null;
    }
 }

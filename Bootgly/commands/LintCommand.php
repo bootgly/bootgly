@@ -17,9 +17,12 @@ use const JSON_UNESCAPED_SLASHES;
 use const JSON_UNESCAPED_UNICODE;
 use const PHP_BINARY;
 use const PHP_EOL;
+use function array_keys;
 use function array_map;
 use function array_slice;
+use function array_values;
 use function basename;
+use function closedir;
 use function constant;
 use function count;
 use function defined;
@@ -38,8 +41,10 @@ use function is_link;
 use function is_writable;
 use function json_encode;
 use function lstat;
+use function opendir;
 use function proc_close;
 use function proc_open;
+use function readdir;
 use function realpath;
 use function rtrim;
 use function sort;
@@ -50,11 +55,10 @@ use function str_replace;
 use function str_starts_with;
 use function stream_get_contents;
 use function strlen;
+use function strpbrk;
 use function strrpos;
 use function substr;
 use function ucfirst;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
 use Throwable;
 
 use const Bootgly\CLI;
@@ -71,6 +75,7 @@ use Bootgly\ABI\Syntax\Lint\Scope;
 use Bootgly\ABI\Syntax\Methods;
 use Bootgly\ABI\Syntax\Nullables;
 use Bootgly\ABI\Syntax\Promotions;
+use Bootgly\ABI\Syntax\Relaxations;
 use Bootgly\ABI\Syntax\Sections;
 use Bootgly\ABI\Syntax\Spacing;
 use Bootgly\API\Environment\Agent;
@@ -156,13 +161,14 @@ class LintCommand extends Command
     * @var array<string,array{class-string<Analyzers>,bool}>
     */
    private const array FACADES = [
-      'imports'    => [Imports::class, true],
-      'nullables'  => [Nullables::class, true],
-      'promotions' => [Promotions::class, false],
-      'methods'    => [Methods::class, false],
-      'spacing'    => [Spacing::class, true],
-      'casing'     => [Casing::class, false],
-      'sections'   => [Sections::class, false],
+      'imports'     => [Imports::class, true],
+      'nullables'   => [Nullables::class, true],
+      'promotions'  => [Promotions::class, false],
+      'methods'     => [Methods::class, false],
+      'spacing'     => [Spacing::class, true],
+      'casing'      => [Casing::class, false],
+      'sections'    => [Sections::class, false],
+      'relaxations' => [Relaxations::class, false],
    ];
 
 
@@ -253,6 +259,23 @@ class LintCommand extends Command
          $mode = 'check';
       }
 
+      // ? At most one path argument — extra positional paths must never be
+      //   dropped in silence (a false green for everything after the first)
+      if (count($arguments) > 1) {
+         $extra = implode(', ', array_map(
+            static fn (string $argument): string => "'{$argument}'",
+            array_slice($arguments, 1)
+         ));
+         $verb = $only !== null ? $only->value : 'check';
+
+         return $this->refuse(
+            $Agent,
+            $head,
+            $mode,
+            "Unexpected extra path argument(s): {$extra} — `bootgly lint {$verb}` accepts at most one path."
+         );
+      }
+
       // ! Path — in a kit it follows the working directory; elsewhere the
       //   working base, with the framework source as the default
       $path = $arguments[0] ?? null;
@@ -311,6 +334,24 @@ class LintCommand extends Command
          return $this->refuse($Agent, $head, $mode, $message);
       }
 
+      // ! Relative target scopes for narrowed staleness judgment (SYN-13)
+      /** @var array<int,array{string,bool}> $targetLocals */
+      $targetLocals = [];
+      if ($Lint !== null) {
+         $normalizedBase = $this->normalize((string) $base);
+         foreach ($targets as $target) {
+            $normalizedTarget = $this->normalize($target);
+            if ($normalizedTarget === $normalizedBase) {
+               $targetLocals[] = ['', true];
+               continue;
+            }
+            $targetLocal = $this->relate($target, $base);
+            if ($targetLocal !== null) {
+               $targetLocals[] = [$targetLocal, is_dir($target)];
+            }
+         }
+      }
+
       // @ Collect PHP files — each with the real directory a rewrite must
       //   still land in: the tree it was collected from
       /** @var array<string,null|string> $files file => scope */
@@ -352,7 +393,7 @@ class LintCommand extends Command
          $notFound = $missing !== [];
          // ! No file checked: on a full check, no exemption matched one
          $stale = ($Lint !== null && $notFound === false)
-            ? $this->stale($Lint, $rules, [], [], $only === null && $narrowed === false)
+            ? $this->stale($Lint, $rules, [], [], $only === null && $narrowed === false, $targetLocals, [])
             : [];
          $failed = $notFound || $stale !== [];
 
@@ -383,6 +424,30 @@ class LintCommand extends Command
          return $failed === false;
       }
 
+      // ! Analyzers — one per rule; imports resolves builtins, relaxations indexes declarations first
+      /** @var array<string,Analyzers> $Facades */
+      $Facades = [];
+      foreach ($rules as $Rule) {
+         $class = self::FACADES[$Rule->value][0];
+         $Facade = new $class;
+         $Facades[$Rule->value] = $Facade;
+         if ($Rule === Rules::Imports) {
+            Builtins::load();
+         }
+         else if ($Rule === Rules::Relaxations && $Facade instanceof Relaxations) {
+            $precollected = ($only === null && $narrowed === false) ? array_keys($files) : null;
+            $Facade->index($this->gather($Lint, $base, $kit, $targets, $precollected));
+            if ($Facade->declarations === 0) {
+               return $this->refuse(
+                  $Agent,
+                  $head,
+                  $mode,
+                  "Relaxations rule found no #[Relaxation] declarations in the configured paths or running framework ({$this->framework}) — refusing to pass in silence."
+               );
+            }
+         }
+      }
+
       // @ Section title (human output)
       if (!$Agent->detected) {
          $title = $only !== null
@@ -406,17 +471,6 @@ class LintCommand extends Command
          }
       }
 
-      // ! Analyzers — one per rule; imports resolves names against PHP's builtins
-      /** @var array<string,Analyzers> $Facades */
-      $Facades = [];
-      foreach ($rules as $Rule) {
-         $class = self::FACADES[$Rule->value][0];
-         $Facades[$Rule->value] = new $class;
-         if ($Rule === Rules::Imports) {
-            Builtins::load();
-         }
-      }
-
       // @ Analyze
       $totalIssues = 0;
       $totalFiles = 0;
@@ -425,11 +479,14 @@ class LintCommand extends Command
       //   --fix (a comment in its import block, a rewrite that would not
       //   parse), a --dry-run or a plain check keeps its issues unresolved
       $unresolved = 0;
-      // ! Exemptions: the ones a checked file fell under, the ones that waived something
+      // ! Exemptions: the ones a checked file fell under, the ones that waived something,
+      //   and the ones touching a skipped/declined file that cannot be proved stale
       /** @var array<int,true> */
       $judged = [];
       /** @var array<int,true> */
       $applied = [];
+      /** @var array<int,true> */
+      $uncertain = [];
       $exempted = 0;
       // ! The trees --fix never rewrites, whatever the paths and excludes say
       $pins = ($fix || $dryRun) ? $this->pin() : [];
@@ -451,6 +508,16 @@ class LintCommand extends Command
                ? 'A link — not analyzed (name its target)'
                : 'No longer a regular file — not analyzed';
             $skipped[] = ['file' => $relativePath, 'notice' => $notice];
+            if ($Lint !== null) {
+               $skippedLocal = $this->relate($file, $base);
+               if ($skippedLocal !== null) {
+                  foreach ($rules as $Rule) {
+                     foreach ($Lint->select($Rule, $skippedLocal) as $index => $Exemption) {
+                        $uncertain[$index] = true;
+                     }
+                  }
+               }
+            }
             if (!$Agent->detected) {
                $Output->render("@.;@#White: {$relativePath} @;\n  @#Yellow: ! @; {$notice}\n");
             }
@@ -475,6 +542,16 @@ class LintCommand extends Command
          };
          if ($notice !== null) {
             $skipped[] = ['file' => $relativePath, 'notice' => $notice];
+            if ($Lint !== null) {
+               $skippedLocal = $this->relate($file, $base);
+               if ($skippedLocal !== null) {
+                  foreach ($rules as $Rule) {
+                     foreach ($Lint->select($Rule, $skippedLocal) as $index => $Exemption) {
+                        $uncertain[$index] = true;
+                     }
+                  }
+               }
+            }
             if (!$Agent->detected) {
                $Output->render("@.;@#White: {$relativePath} @;\n  @#Yellow: ! @; {$notice}\n");
             }
@@ -496,6 +573,11 @@ class LintCommand extends Command
             //   whatever issues came with the notice are still reported below
             if ($Result->notice !== null) {
                $skipped[] = ['file' => $relativePath, 'notice' => $Result->notice];
+               if ($Lint !== null && $local !== null) {
+                  foreach ($Lint->select($Rule, $local) as $index => $Exemption) {
+                     $uncertain[$index] = true;
+                  }
+               }
                if (!$Agent->detected) {
                   $Output->render("@.;@#White: {$relativePath} @;\n  @#Yellow: ! @; {$Result->notice}\n");
                }
@@ -703,7 +785,9 @@ class LintCommand extends Command
       }
 
       // @ Stale exemptions
-      $stale = $Lint !== null ? $this->stale($Lint, $rules, $judged, $applied, $only === null && $narrowed === false) : [];
+      $stale = $Lint !== null
+         ? $this->stale($Lint, $rules, $judged, $applied, $only === null && $narrowed === false, $targetLocals, $uncertain)
+         : [];
       $passed = $unresolved === 0 && $stale === [];
 
       // @ Output
@@ -771,28 +855,44 @@ class LintCommand extends Command
    }
 
    /**
-    * List the stale exemptions of the rules run: judged and waiving nothing;
-    * on a full `check`, also the ones no checked file fell under (a glob that
-    * matches nothing).
+    * List the stale exemptions of the rules run: on a full `check`, every
+    * unapplied exemption (waiving nothing or matching no file); on a narrowed
+    * run, only unapplied exemptions whose pattern is fully covered by the
+    * scanned target(s) and had no skipped/declined matching file.
     *
     * @param Lint $Lint
     * @param array<int,Rules> $rules The rules run
     * @param array<int,true> $judged Exemptions a checked file fell under, by index
     * @param array<int,true> $applied Exemptions that waived an issue, by index
     * @param bool $full Whether every configured path was checked
+    * @param array<int,array{string,bool}> $targets Relative target scopes `[localPath, isDirectory]`
+    * @param array<int,true> $uncertain Exemptions that matched a skipped or declined file, by index
     *
     * @return array<int,array{rule:string,path:string,symbol:null|string,reason:string,why:string}>
     */
-   private function stale (Lint $Lint, array $rules, array $judged, array $applied, bool $full): array
+   private function stale (
+      Lint $Lint,
+      array $rules,
+      array $judged,
+      array $applied,
+      bool $full,
+      array $targets = [],
+      array $uncertain = []
+   ): array
    {
       $stale = [];
       foreach ($Lint->Exemptions as $index => $Exemption) {
-         if (in_array($Exemption->rule, $rules, true) === false || isset($applied[$index])) {
+         if (in_array($Exemption->rule, $rules, true) === false
+            || isset($applied[$index])
+            || isset($uncertain[$index])
+         ) {
             continue;
          }
          $why = match (true) {
-            isset($judged[$index]) => 'waives nothing in the files it matches',
-            $full => 'matches no checked file',
+            isset($judged[$index]) && ($full || $this->cover($Exemption->path, $targets))
+               => 'waives nothing in the files it matches',
+            $full
+               => 'matches no checked file',
             default => null
          };
          if ($why === null) {
@@ -808,6 +908,361 @@ class LintCommand extends Command
       }
 
       return $stale;
+   }
+
+   /**
+    * Tell whether the narrowed target(s) cover every path an exemption glob
+    * can possibly match — so staleness is never judged on a partial slice of
+    * a broader glob (such as `Bootgly/**\/tests/**`).
+    *
+    * @param string $pattern The exemption path pattern relative to bootgly.Lint.php
+    * @param array<int,array{string,bool}> $targets Relative target scopes `[localPath, isDirectory]`
+    */
+   private function cover (string $pattern, array $targets): bool
+   {
+      $normalized = str_starts_with($pattern, './') ? substr($pattern, 2) : $pattern;
+
+      // ?: Exact single-file pattern — no wildcards and no trailing directory slash
+      if (str_ends_with($normalized, '/') === false && strpbrk($normalized, '*?') === false) {
+         foreach ($targets as [$local, $directory]) {
+            if ($directory === false && $local === $normalized) {
+               return true;
+            }
+            if ($directory === true && ($local === '' || str_starts_with($normalized, "{$local}/"))) {
+               return true;
+            }
+         }
+
+         return false;
+      }
+
+      // ! Directory or wildcard glob: fixed directory prefix before the first wildcard
+      $trimmed = rtrim($normalized, '/');
+      $segments = explode('/', $trimmed);
+      $fixed = [];
+      foreach ($segments as $segment) {
+         if (strpbrk($segment, '*?') !== false) {
+            break;
+         }
+         $fixed[] = $segment;
+      }
+
+      // ?: Root-wide glob (`**\/tests/**`, `*.php`) — covered only when the config root itself is scanned
+      if ($fixed === []) {
+         foreach ($targets as [$local, $directory]) {
+            if ($directory === true && $local === '') {
+               return true;
+            }
+         }
+
+         return false;
+      }
+
+      $prefix = implode('/', $fixed);
+      foreach ($targets as [$local, $directory]) {
+         if ($directory === false) {
+            continue;
+         }
+         if ($local === '' || $local === $prefix || str_starts_with("{$prefix}/", "{$local}/")) {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
+   /**
+    * Gather PHP files for Pass 1 (`Rules::Relaxations` declaration scan): the
+    * full configured trees (never narrowed) plus the running framework and any
+    * installed platforms, read-only and deduplicated by real path.
+    *
+    * @param null|Lint $Lint
+    * @param null|string $base Configuration directory
+    * @param bool $kit Whether running inside a kit workspace
+    * @param array<int,string> $targets Fallback targets when no configuration is loaded
+    * @param null|array<int,string> $precollected Files already walked for an un-narrowed full run
+    *
+    * @return array<int,string>
+    */
+   private function gather (null|Lint $Lint, null|string $base, bool $kit, array $targets, null|array $precollected = null): array
+   {
+      /** @var array<string,string> $seen canonical => pathname */
+      $seen = [];
+      /** @var array<int,array{string,null|string}> $coveredDirs [canonical dir prefix ending in `/`, config-relative local prefix ending in `/` or `''` or null] */
+      $coveredDirs = [];
+
+      $Register = static function (string $file, string $treePrefix, string $realPrefix) use (&$seen): void {
+         $canonical = $realPrefix . substr($file, strlen($treePrefix));
+         if (isset($seen[$canonical])) {
+            return;
+         }
+         $seen[$canonical] = $file;
+      };
+
+      // @ 1. Configured trees (un-narrowed), honoring configured excludes;
+      //   reuse the already-walked file list on a full check to avoid walking twice
+      if ($Lint !== null && $base !== null) {
+         $basePrefix = rtrim($base, '/') . '/';
+         if ($precollected !== null) {
+            /** @var array<int,array{string,string}> $prefixMap */
+            $prefixMap = [];
+            foreach ($Lint->paths as $entry) {
+               $normalized = $this->normalize($entry);
+               $tree = $normalized === '' ? $base : "{$base}/{$normalized}";
+               $realTree = realpath($tree);
+               if ($realTree === false) {
+                  continue;
+               }
+               if (is_dir($tree)) {
+                  $treePrefix = rtrim($tree, '/') . '/';
+                  $realPrefix = rtrim($realTree, '/') . '/';
+                  $treeLocal = str_starts_with($treePrefix, $basePrefix)
+                     ? substr($treePrefix, strlen($basePrefix))
+                     : ($normalized === '' ? '' : null);
+                  $coveredDirs[] = [$realPrefix, $treeLocal];
+                  $prefixMap[] = [$treePrefix, $realPrefix];
+               }
+            }
+            foreach ($precollected as $collected) {
+               $matched = false;
+               foreach ($prefixMap as [$treePrefix, $realPrefix]) {
+                  if (str_starts_with($collected, $treePrefix)) {
+                     $Register($collected, $treePrefix, $realPrefix);
+                     $matched = true;
+                     break;
+                  }
+               }
+               if ($matched === false) {
+                  $realFile = realpath($collected);
+                  $seen[$realFile !== false ? $realFile : $collected] ??= $collected;
+               }
+            }
+         }
+         else {
+            foreach ($Lint->paths as $entry) {
+               $normalized = $this->normalize($entry);
+               $tree = $normalized === '' ? $base : "{$base}/{$normalized}";
+               if (is_dir($tree) === false && is_file($tree) === false) {
+                  continue;
+               }
+               $realTree = realpath($tree);
+               if ($realTree === false) {
+                  continue;
+               }
+               if (is_file($tree)) {
+                  $local = $this->relate($tree, $base);
+                  if ($local === null || $Lint->exclude($local) === false) {
+                     $seen[$realTree] ??= $tree;
+                  }
+                  continue;
+               }
+               $treePrefix = rtrim($tree, '/') . '/';
+               $realPrefix = rtrim($realTree, '/') . '/';
+               $localBase = str_starts_with($treePrefix, $basePrefix)
+                  ? substr($treePrefix, strlen($basePrefix))
+                  : ($normalized === '' ? '' : null);
+               $coveredDirs[] = [$realPrefix, $localBase];
+               foreach ($this->collect($tree, false, false) as $collected) {
+                  if ($localBase !== null) {
+                     $local = $localBase . substr($collected, strlen($treePrefix));
+                     if ($Lint->exclude($local)) {
+                        continue;
+                     }
+                  }
+                  $Register($collected, $treePrefix, $realPrefix);
+               }
+            }
+         }
+      }
+      else {
+         foreach ($targets as $target) {
+            $realTarget = realpath($target);
+            if ($realTarget === false) {
+               continue;
+            }
+            if (is_file($target)) {
+               $seen[$realTarget] ??= $target;
+               continue;
+            }
+            $treePrefix = rtrim($target, '/') . '/';
+            $realPrefix = rtrim($realTarget, '/') . '/';
+            $coveredDirs[] = [$realPrefix, null];
+            foreach ($this->collect($target, true, false) as $collected) {
+               $Register($collected, $treePrefix, $realPrefix);
+            }
+         }
+      }
+
+      // @ 2. Running framework + installed platforms (read-only, source trees only;
+      //   skip any root already covered by an unexcluded configured tree walk)
+      $roots = ["{$this->framework}/Bootgly"];
+      foreach (['CONSOLE_ROOT_BASE' => 'Console', 'WEB_ROOT_BASE' => 'Web'] as $constant => $subdir) {
+         if (defined($constant) === true) {
+            $root = rtrim((string) constant($constant), '/');
+            $roots[] = "{$root}/{$subdir}";
+            $roots[] = "{$root}/{$subdir}.php";
+         }
+      }
+      if ($kit === true) {
+         foreach (['Console', 'Web'] as $platform) {
+            $roots[] = BOOTGLY_WORKING_DIR . "{$platform}/{$platform}";
+            $roots[] = BOOTGLY_WORKING_DIR . "{$platform}/{$platform}.php";
+         }
+      }
+
+      $realBase = $base !== null ? realpath($base) : false;
+      $realBasePrefix = $realBase !== false ? rtrim($realBase, '/') . '/' : null;
+
+      foreach ($roots as $root) {
+         if (is_link($root)) {
+            continue;
+         }
+         $realRoot = realpath($root);
+         if ($realRoot === false) {
+            continue;
+         }
+         if (is_file($root) && str_ends_with($root, '.php')) {
+            $seen[$realRoot] ??= $root;
+            continue;
+         }
+         if (is_dir($root) === false) {
+            continue;
+         }
+
+         $realPrefix = rtrim($realRoot, '/') . '/';
+         $covered = false;
+         $coveringLocal = null;
+         foreach ($coveredDirs as [$dirPrefix, $dirLocal]) {
+            if (str_starts_with($realPrefix, $dirPrefix)) {
+               $covered = true;
+               $coveringLocal = $dirLocal !== null
+                  ? $dirLocal . substr($realPrefix, strlen($dirPrefix))
+                  : null;
+               break;
+            }
+         }
+         // ? Even if covered by a parent configured tree (e.g. `paths: ['.']` or
+         //   `paths: ['Bootgly']`), re-scan whenever any exclude pattern in `$Lint`
+         //   can hide non-ignored source files inside this framework/platform root
+         if ($covered && $Lint !== null) {
+            $rootLocal = ($realBasePrefix !== null && str_starts_with($realPrefix, $realBasePrefix))
+               ? substr($realPrefix, strlen($realBasePrefix))
+               : null;
+            if (($rootLocal !== null && $this->mask($Lint, $rootLocal))
+               || ($coveringLocal !== null && $this->mask($Lint, $coveringLocal))
+            ) {
+               $covered = false;
+            }
+         }
+         if ($covered) {
+            continue;
+         }
+
+         $coveredDirs[] = [$realPrefix, null];
+         $treePrefix = rtrim($root, '/') . '/';
+         foreach ($this->collect($root, true, false) as $collected) {
+            $relative = '/' . substr($collected, strlen($treePrefix));
+            if (str_contains($relative, '/tests/')
+               || str_contains($relative, '/node_modules/')
+               || str_contains($relative, '/projects/')
+               || str_contains($relative, '/storage/')
+            ) {
+               continue;
+            }
+            $Register($collected, $treePrefix, $realPrefix);
+         }
+      }
+
+      // :
+      return array_values($seen);
+   }
+
+   /**
+    * Tell whether any exclude pattern in `$Lint` can hide non-ignored source
+    * files inside `$prefix` (beyond the directories Pass 1's framework/platform
+    * walk already skips: `vendor`, `examples`, `vs`, `tests`, `node_modules`,
+    * `projects`, `storage`).
+    *
+    * @param Lint $Lint
+    * @param string $prefix Directory prefix relative to `bootgly.Lint.php` (ending in `/`, or `''` for root)
+    */
+   private function mask (Lint $Lint, string $prefix): bool
+   {
+      if ($prefix !== '' && ($Lint->exclude($prefix) || $Lint->exclude("{$prefix}__probe__.php"))) {
+         return true;
+      }
+
+      $ignored = [
+         'vendor'       => true,
+         'examples'     => true,
+         'vs'           => true,
+         'tests'        => true,
+         'node_modules' => true,
+         'projects'     => true,
+         'storage'      => true,
+      ];
+      $prefixSegments = $prefix === '' ? [] : explode('/', rtrim($prefix, '/'));
+      $prefixDepth = count($prefixSegments);
+
+      foreach ($Lint->excludes as $raw) {
+         $pattern = str_starts_with($raw, './') ? substr($raw, 2) : $raw;
+         $trailingSlash = str_ends_with($pattern, '/');
+         $trimmed = rtrim($pattern, '/');
+         if ($trimmed === '') {
+            return true;
+         }
+
+         $segments = explode('/', $trimmed);
+
+         // ? A pattern with a fixed directory prefix disjoint from `$prefix` cannot touch it
+         if ($prefix !== '') {
+            $fixed = [];
+            foreach ($segments as $segment) {
+               if (strpbrk($segment, '*?[') !== false) {
+                  break;
+               }
+               $fixed[] = $segment;
+            }
+            if ($fixed !== []) {
+               $fixedPrefix = implode('/', $fixed) . '/';
+               if (str_starts_with($fixedPrefix, $prefix) === false
+                  && str_starts_with($prefix, $fixedPrefix) === false
+               ) {
+                  continue;
+               }
+            }
+         }
+
+         // ? Pattern targets only a directory subtree strictly inside `$prefix` that section 2 already skips (R3S-01)
+         $last = count($segments) - 1;
+         $skippedOnly = false;
+         $seenGlobstar = false;
+         foreach ($segments as $index => $segment) {
+            if ($segment === '..') {
+               return true;
+            }
+            if ($segment === '**') {
+               $seenGlobstar = true;
+               continue;
+            }
+            if (strpbrk($segment, '*?[') !== false) {
+               continue;
+            }
+            if (isset($ignored[$segment]) && ($index < $last || $trailingSlash)
+               && ($seenGlobstar ? in_array($segment, $prefixSegments, true) === false : $index >= $prefixDepth)
+            ) {
+               $skippedOnly = true;
+               break;
+            }
+         }
+         if ($skippedOnly) {
+            continue;
+         }
+
+         return true;
+      }
+
+      return false;
    }
 
    /**
@@ -1380,10 +1835,11 @@ class LintCommand extends Command
     * @param string $path File or directory path
     * @param bool $defaults Whether the built-in skips apply (no bootgly.Lint.php):
     *                       `vendor/`, `examples/` and `vs/` inside the scanned path
+    * @param bool $ordered Whether to sort collected paths alphabetically
     *
     * @return array<int,string>
     */
-   private function collect (string $path, bool $defaults = true): array
+   private function collect (string $path, bool $defaults = true, bool $ordered = true): array
    {
       if (is_file($path)) {
          return [$path];
@@ -1394,39 +1850,42 @@ class LintCommand extends Command
       }
 
       $files = [];
-      /** @var RecursiveIteratorIterator<RecursiveDirectoryIterator> $Iterator */
-      $Iterator = new RecursiveIteratorIterator(
-         new RecursiveDirectoryIterator($path)
-      );
-
-      $root = rtrim($path, '/') . '/';
-      /** @var \SplFileInfo $file */
-      foreach ($Iterator as $file) {
-         // ? A link is scanned where it points, never through the name that
-         //   points — `--fix` must never write outside the tree it was given
-         if ($file->isLink()) {
-            continue;
+      $root = rtrim($path, '/');
+      $Walk = static function (string $dir) use (&$Walk, &$files, $defaults): void {
+         $handle = @opendir($dir);
+         if ($handle === false) {
+            return;
          }
-         if ($file->isFile() && str_ends_with($file->getPathname(), '.php')) {
-            $pathname = $file->getPathname();
-
-            // @ Without a bootgly.Lint.php, skip vendor, examples and vs INSIDE
-            //   the scanned path — tests are code and are linted too; what the
-            //   caller named is scanned whatever its ancestors are called. A
-            //   configuration says what it excludes instead
-            $relative = '/' . substr($pathname, strlen($root));
-            if ($defaults && (str_contains($relative, '/vendor/')
-               || str_contains($relative, '/examples/')
-               || str_contains($relative, '/vs/')
-            )) {
+         while (($entry = readdir($handle)) !== false) {
+            if ($entry === '.' || $entry === '..') {
                continue;
             }
-
-            $files[] = $pathname;
+            $pathname = "{$dir}/{$entry}";
+            // ? A link is scanned where it points, never through the name that
+            //   points — `--fix` must never write outside the tree it was given
+            if (is_link($pathname)) {
+               continue;
+            }
+            if (is_dir($pathname)) {
+               // @ Without a bootgly.Lint.php, prune vendor, examples and vs INSIDE
+               //   the scanned path — tests are code and are linted too
+               if ($defaults && ($entry === 'vendor' || $entry === 'examples' || $entry === 'vs')) {
+                  continue;
+               }
+               $Walk($pathname);
+               continue;
+            }
+            if (str_ends_with($entry, '.php') && is_file($pathname)) {
+               $files[] = $pathname;
+            }
          }
-      }
+         closedir($handle);
+      };
+      $Walk($root);
 
-      sort($files);
+      if ($ordered) {
+         sort($files);
+      }
 
       return $files;
    }

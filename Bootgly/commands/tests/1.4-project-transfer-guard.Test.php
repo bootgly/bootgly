@@ -24,6 +24,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'It should never erase a user-level project copy it cannot replace',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       // ! transfer() is the wizard's platform-import step: it refreshes an
       //   existing user-level copy by ERASING it and importing the platform
       //   source over it. Both refusals below used to come AFTER that erase.

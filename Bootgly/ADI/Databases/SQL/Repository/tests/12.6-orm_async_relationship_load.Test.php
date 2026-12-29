@@ -170,172 +170,191 @@ return new Test(
          'password' => getenv('DB_PASS') ?: '',
          'secure' => ['mode' => 'disable'],
          'pool' => ['min' => 0, 'max' => 1],
-         'timeout' => 5.0,
+         'timeout' => 35.0,
       ]);
 
-      foreach ([
-         'DROP TABLE IF EXISTS orm_async_relation_memberships',
-         'DROP TABLE IF EXISTS orm_async_relation_posts',
-         'DROP TABLE IF EXISTS orm_async_relation_profiles',
-         'DROP TABLE IF EXISTS orm_async_relation_groups',
-         'DROP TABLE IF EXISTS orm_async_relation_users',
-         'CREATE TABLE orm_async_relation_users (id integer PRIMARY KEY, name text NOT NULL)',
-         'CREATE TABLE orm_async_relation_posts (id integer PRIMARY KEY, user_id integer NOT NULL, title text NOT NULL)',
-         'CREATE TABLE orm_async_relation_profiles (id integer PRIMARY KEY, user_id integer NOT NULL, bio text NOT NULL)',
-         'CREATE TABLE orm_async_relation_groups (id integer PRIMARY KEY, name text NOT NULL)',
-         'CREATE TABLE orm_async_relation_memberships (user_id integer NOT NULL, group_id integer NOT NULL)',
-         "INSERT INTO orm_async_relation_users (id, name) VALUES (1, 'Async Ada'), (2, 'Async Grace')",
-         "INSERT INTO orm_async_relation_posts (id, user_id, title) VALUES (10, 1, 'Analytical engine notes'), (11, 1, 'Symbolic computation'), (12, 2, 'Compiler operations')",
-         "INSERT INTO orm_async_relation_profiles (id, user_id, bio) VALUES (20, 1, 'First programmer'), (21, 2, 'Compiler pioneer')",
-         "INSERT INTO orm_async_relation_groups (id, name) VALUES (30, 'Computing'), (31, 'Mathematics')",
-         'INSERT INTO orm_async_relation_memberships (user_id, group_id) VALUES (1, 30), (1, 31), (2, 30)',
-      ] as $statement) {
-         $await($Database, $Database->query($statement));
-      }
+      // @ Serialize concurrent runs sharing fixed table names on one PostgreSQL server (REPO-20).
+      $await($Database, $Database->query('SELECT pg_advisory_lock(712006)'));
 
-      $readiness = false;
-      $Repository = $Database->map(AsyncRelationUser::class);
-      [$Operation, $ready] = $await(
-         $Database,
-         $Repository->fetch(
-            $Repository
-               ->select()
-               ->load('posts', 'profile', 'groups')
-         )
-      );
-      $readiness = $readiness || $ready;
-      $Mapped = $Repository->hydrate($Operation);
+      try {
+         foreach ([
+            'DROP TABLE IF EXISTS orm_async_relation_memberships',
+            'DROP TABLE IF EXISTS orm_async_relation_posts',
+            'DROP TABLE IF EXISTS orm_async_relation_profiles',
+            'DROP TABLE IF EXISTS orm_async_relation_groups',
+            'DROP TABLE IF EXISTS orm_async_relation_users',
+            'CREATE TABLE orm_async_relation_users (id integer PRIMARY KEY, name text NOT NULL)',
+            'CREATE TABLE orm_async_relation_posts (id integer PRIMARY KEY, user_id integer NOT NULL, title text NOT NULL)',
+            'CREATE TABLE orm_async_relation_profiles (id integer PRIMARY KEY, user_id integer NOT NULL, bio text NOT NULL)',
+            'CREATE TABLE orm_async_relation_groups (id integer PRIMARY KEY, name text NOT NULL)',
+            'CREATE TABLE orm_async_relation_memberships (user_id integer NOT NULL, group_id integer NOT NULL)',
+            "INSERT INTO orm_async_relation_users (id, name) VALUES (1, 'Async Ada'), (2, 'Async Grace')",
+            "INSERT INTO orm_async_relation_posts (id, user_id, title) VALUES (10, 1, 'Analytical engine notes'), (11, 1, 'Symbolic computation'), (12, 2, 'Compiler operations')",
+            "INSERT INTO orm_async_relation_profiles (id, user_id, bio) VALUES (20, 1, 'First programmer'), (21, 2, 'Compiler pioneer')",
+            "INSERT INTO orm_async_relation_groups (id, name) VALUES (30, 'Computing'), (31, 'Mathematics')",
+            'INSERT INTO orm_async_relation_memberships (user_id, group_id) VALUES (1, 30), (1, 31), (2, 30)',
+         ] as $statement) {
+            $await($Database, $Database->query($statement));
+         }
 
-      yield assert(
-         assertion: count($Mapped->entities) === 2
-            && isset($Mapped->loads['posts'], $Mapped->loads['profile'], $Mapped->loads['groups'])
-            && count($Mapped->loads) === 3,
-         description: 'Repository::hydrate exposes one deferred Operation per requested relation after a real root fetch'
-      );
-
-      foreach ($Mapped->loads as $relation => $Operation) {
-         [$Operation, $ready] = $await($Database, $Operation);
+         $readiness = false;
+         $Repository = $Database->map(AsyncRelationUser::class);
+         [$Operation, $ready] = $await(
+            $Database,
+            $Repository->fetch(
+               $Repository
+                  ->select()
+                  ->load('posts', 'profile', 'groups')
+            )
+         );
          $readiness = $readiness || $ready;
-         $Repository->attach($Mapped->entities, $relation, $Operation);
-      }
+         $Mapped = $Repository->hydrate($Operation);
 
-      $users = [];
-      foreach ($Mapped->entities as $Entity) {
-         if ($Entity instanceof AsyncRelationUser && $Entity->id !== null) {
-            $users[$Entity->id] = $Entity;
+         yield assert(
+            assertion: count($Mapped->entities) === 2
+               && isset($Mapped->loads['posts'], $Mapped->loads['profile'], $Mapped->loads['groups'])
+               && count($Mapped->loads) === 3,
+            description: 'Repository::hydrate exposes one deferred Operation per requested relation after a real root fetch'
+         );
+
+         foreach ($Mapped->loads as $relation => $Operation) {
+            [$Operation, $ready] = $await($Database, $Operation);
+            $readiness = $readiness || $ready;
+            $Repository->attach($Mapped->entities, $relation, $Operation);
          }
-      }
 
-      $Ada = $users[1] ?? null;
-      $Grace = $users[2] ?? null;
-
-      yield assert(
-         assertion: $Ada instanceof AsyncRelationUser
-            && $Grace instanceof AsyncRelationUser
-            && count($Ada->posts) === 2
-            && $Ada->posts[0] instanceof AsyncRelationPost
-            && $Ada->posts[0]->user === 1
-            && $Ada->profile instanceof AsyncRelationProfile
-            && $Ada->profile->bio === 'First programmer'
-            && count($Ada->groups) === 2
-            && $Ada->groups[0] instanceof AsyncRelationGroup
-            && count($Grace->posts) === 1
-            && $Grace->profile instanceof AsyncRelationProfile
-            && count($Grace->groups) === 1
-            && $readiness,
-         description: 'Repository::attach materializes hasMany hasOne and belongsToMany relations after real async waits'
-      );
-
-      $EagerRepository = $Database->map(AsyncRelationUser::class, Awaiting: $Database);
-      [$EagerOperation, $ready] = $await(
-         $Database,
-         $EagerRepository->fetch(
-            $EagerRepository
-               ->select()
-               ->load('posts', 'profile', 'groups')
-         )
-      );
-      $readiness = $readiness || $ready;
-      $EagerMapped = $EagerRepository->hydrate($EagerOperation);
-
-      $eagerUsers = [];
-      foreach ($EagerMapped->entities as $Entity) {
-         if ($Entity instanceof AsyncRelationUser && $Entity->id !== null) {
-            $eagerUsers[$Entity->id] = $Entity;
+         $users = [];
+         foreach ($Mapped->entities as $Entity) {
+            if ($Entity instanceof AsyncRelationUser && $Entity->id !== null) {
+               $users[$Entity->id] = $Entity;
+            }
          }
-      }
 
-      $EagerAda = $eagerUsers[1] ?? null;
-      $EagerGrace = $eagerUsers[2] ?? null;
+         $Ada = $users[1] ?? null;
+         $Grace = $users[2] ?? null;
 
-      yield assert(
-         assertion: $EagerMapped->loads === []
-            && $EagerAda instanceof AsyncRelationUser
-            && $EagerGrace instanceof AsyncRelationUser
-            && count($EagerAda->posts) === 2
-            && $EagerAda->profile instanceof AsyncRelationProfile
-            && count($EagerAda->groups) === 2
-            && count($EagerGrace->posts) === 1
-            && $EagerGrace->profile instanceof AsyncRelationProfile
-            && count($EagerGrace->groups) === 1,
-         description: 'Repository::hydrate eagerly awaits and attaches real relation operations when SQL is injected as await bridge'
-      );
+         yield assert(
+            assertion: $Ada instanceof AsyncRelationUser
+               && $Grace instanceof AsyncRelationUser
+               && count($Ada->posts) === 2
+               && $Ada->posts[0] instanceof AsyncRelationPost
+               && $Ada->posts[0]->user === 1
+               && $Ada->profile instanceof AsyncRelationProfile
+               && $Ada->profile->bio === 'First programmer'
+               && count($Ada->groups) === 2
+               && $Ada->groups[0] instanceof AsyncRelationGroup
+               && count($Grace->posts) === 1
+               && $Grace->profile instanceof AsyncRelationProfile
+               && count($Grace->groups) === 1
+               && $readiness,
+            description: 'Repository::attach materializes hasMany hasOne and belongsToMany relations after real async waits'
+         );
 
-      $LazyRepository = $Database->map(AsyncLazyUser::class, Awaiting: $Database);
-      [$LazyOperation, $ready] = $await($Database, $LazyRepository->fetch());
-      $readiness = $readiness || $ready;
-      $LazyMapped = $LazyRepository->hydrate($LazyOperation);
+         $EagerRepository = $Database->map(AsyncRelationUser::class, Awaiting: $Database);
+         [$EagerOperation, $ready] = $await(
+            $Database,
+            $EagerRepository->fetch(
+               $EagerRepository
+                  ->select()
+                  ->load('posts', 'profile', 'groups')
+            )
+         );
+         $readiness = $readiness || $ready;
+         $EagerMapped = $EagerRepository->hydrate($EagerOperation);
 
-      $lazyUsers = [];
-      foreach ($LazyMapped->entities as $Entity) {
-         if ($Entity instanceof AsyncLazyUser && $Entity->id !== null) {
-            $lazyUsers[$Entity->id] = $Entity;
+         $eagerUsers = [];
+         foreach ($EagerMapped->entities as $Entity) {
+            if ($Entity instanceof AsyncRelationUser && $Entity->id !== null) {
+               $eagerUsers[$Entity->id] = $Entity;
+            }
          }
+
+         $EagerAda = $eagerUsers[1] ?? null;
+         $EagerGrace = $eagerUsers[2] ?? null;
+
+         yield assert(
+            assertion: $EagerMapped->loads === []
+               && $EagerAda instanceof AsyncRelationUser
+               && $EagerGrace instanceof AsyncRelationUser
+               && count($EagerAda->posts) === 2
+               && $EagerAda->profile instanceof AsyncRelationProfile
+               && count($EagerAda->groups) === 2
+               && count($EagerGrace->posts) === 1
+               && $EagerGrace->profile instanceof AsyncRelationProfile
+               && count($EagerGrace->groups) === 1,
+            description: 'Repository::hydrate eagerly awaits and attaches real relation operations when SQL is injected as await bridge'
+         );
+
+         $LazyRepository = $Database->map(AsyncLazyUser::class, Awaiting: $Database);
+         [$LazyOperation, $ready] = $await($Database, $LazyRepository->fetch());
+         $readiness = $readiness || $ready;
+         $LazyMapped = $LazyRepository->hydrate($LazyOperation);
+
+         $lazyUsers = [];
+         foreach ($LazyMapped->entities as $Entity) {
+            if ($Entity instanceof AsyncLazyUser && $Entity->id !== null) {
+               $lazyUsers[$Entity->id] = $Entity;
+            }
+         }
+
+         $LazyAda = $lazyUsers[1] ?? null;
+         $LazyGrace = $lazyUsers[2] ?? null;
+         $LazyAdaProfile = $LazyAda instanceof AsyncLazyUser ? $LazyAda->profile->fetch() : null;
+
+         yield assert(
+            assertion: $LazyMapped->loads === []
+               && $LazyAda instanceof AsyncLazyUser
+               && $LazyGrace instanceof AsyncLazyUser
+               && $LazyAda->posts instanceof LazyCollection
+               && count($LazyAda->posts) === 2
+               && $LazyAda->posts[0] instanceof AsyncLazyPost
+               && $LazyAda->posts[0]->title === 'Analytical engine notes'
+               && count($LazyGrace->posts) === 1
+               && $LazyAdaProfile instanceof AsyncLazyProfile
+               && $LazyAdaProfile->bio === 'First programmer'
+               && count($LazyAda->groups) === 2
+               && $LazyAda->groups[0] instanceof AsyncLazyGroup
+               && count($LazyGrace->groups) === 1,
+            description: 'Lazy ORM relations batch-load and materialize through the real async PostgreSQL driver'
+         );
+
+         $LazyPostRepository = $Database->map(AsyncLazyPost::class, Awaiting: $Database);
+         [$LazyPostOperation, $ready] = $await($Database, $LazyPostRepository->fetch());
+         $readiness = $readiness || $ready;
+         $LazyPosts = $LazyPostRepository->hydrate($LazyPostOperation);
+         /** @var AsyncLazyPost $LazyPost */
+         $LazyPost = $LazyPosts->entities[0];
+         $LazyAuthor = $LazyPost->author->fetch();
+
+         yield assert(
+            assertion: $LazyAuthor instanceof AsyncLazyUser
+               && $LazyAuthor->name === 'Async Ada',
+            description: 'Lazy ORM belongsTo references resolve through the real async PostgreSQL driver'
+         );
       }
-
-      $LazyAda = $lazyUsers[1] ?? null;
-      $LazyGrace = $lazyUsers[2] ?? null;
-      $LazyAdaProfile = $LazyAda instanceof AsyncLazyUser ? $LazyAda->profile->fetch() : null;
-
-      yield assert(
-         assertion: $LazyMapped->loads === []
-            && $LazyAda instanceof AsyncLazyUser
-            && $LazyGrace instanceof AsyncLazyUser
-            && $LazyAda->posts instanceof LazyCollection
-            && count($LazyAda->posts) === 2
-            && $LazyAda->posts[0] instanceof AsyncLazyPost
-            && $LazyAda->posts[0]->title === 'Analytical engine notes'
-            && count($LazyGrace->posts) === 1
-            && $LazyAdaProfile instanceof AsyncLazyProfile
-            && $LazyAdaProfile->bio === 'First programmer'
-            && count($LazyAda->groups) === 2
-            && $LazyAda->groups[0] instanceof AsyncLazyGroup
-            && count($LazyGrace->groups) === 1,
-         description: 'Lazy ORM relations batch-load and materialize through the real async PostgreSQL driver'
-      );
-
-      $LazyPostRepository = $Database->map(AsyncLazyPost::class, Awaiting: $Database);
-      [$LazyPostOperation, $ready] = $await($Database, $LazyPostRepository->fetch());
-      $readiness = $readiness || $ready;
-      $LazyPosts = $LazyPostRepository->hydrate($LazyPostOperation);
-      /** @var AsyncLazyPost $LazyPost */
-      $LazyPost = $LazyPosts->entities[0];
-      $LazyAuthor = $LazyPost->author->fetch();
-
-      yield assert(
-         assertion: $LazyAuthor instanceof AsyncLazyUser
-            && $LazyAuthor->name === 'Async Ada',
-         description: 'Lazy ORM belongsTo references resolve through the real async PostgreSQL driver'
-      );
-
-      foreach ([
-         'DROP TABLE IF EXISTS orm_async_relation_memberships',
-         'DROP TABLE IF EXISTS orm_async_relation_posts',
-         'DROP TABLE IF EXISTS orm_async_relation_profiles',
-         'DROP TABLE IF EXISTS orm_async_relation_groups',
-         'DROP TABLE IF EXISTS orm_async_relation_users',
-      ] as $statement) {
-         $await($Database, $Database->query($statement));
+      finally {
+         try {
+            foreach ([
+               'DROP TABLE IF EXISTS orm_async_relation_memberships',
+               'DROP TABLE IF EXISTS orm_async_relation_posts',
+               'DROP TABLE IF EXISTS orm_async_relation_profiles',
+               'DROP TABLE IF EXISTS orm_async_relation_groups',
+               'DROP TABLE IF EXISTS orm_async_relation_users',
+            ] as $statement) {
+               $await($Database, $Database->query($statement));
+            }
+         }
+         catch (RuntimeException) {
+            // @ Ignore cleanup errors so an earlier test failure is not masked.
+         }
+         finally {
+            try {
+               $await($Database, $Database->query('SELECT pg_advisory_unlock(712006)'));
+            }
+            catch (RuntimeException) {
+               // @ Connection closed releases the session advisory lock automatically.
+            }
+         }
       }
    }
 );

@@ -3,6 +3,7 @@
 
 use Bootgly\ABI\Resources\Storage;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 require_once __DIR__ . '/disk.php';
 
@@ -11,10 +12,8 @@ return new Test(
    description: 'Storage(Local): a symlink inside the root cannot read/write/list/clear outside it',
    skip: DIRECTORY_SEPARATOR === '\\',   // symlinks are unreliable on Windows
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
-      $outside = sys_get_temp_dir() . '/bootgly-outside-' . uniqid();
-      mkdir($root, 0775, true);
-      mkdir($outside, 0775, true);
+      $root = Temporaries::reserve('storage');
+      $outside = Temporaries::reserve('outside');
       file_put_contents($outside . '/secret.txt', 'TOPSECRET');
       symlink($outside, $root . '/link');   // escaping symlink planted inside the root
 

@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -194,16 +195,6 @@ PHP;
          && str_starts_with($Real, "{$Root}/")
          && $Real !== $Root;
 
-      /** A free loopback port. */
-      $Reserve = static function (): int {
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
       /**
        * A client socket, TLS when asked (verification off: the localhost
        * certificate), or false.
@@ -421,7 +412,7 @@ PHP;
 
          // @ Boot both nodes
          foreach (['tls' => true, 'plain' => false] as $name => $TLS) {
-            $port = $Reserve();
+            $port = Ports::reserve('tcp');
             [$Process, $pid] = $Spawn($Server, [
                'PEERS_AUTOBOOT' => BOOTGLY_ROOT_DIR . 'autoboot.php',
                'BOOTGLY_STORAGE_DIR' => "{$Real}/",

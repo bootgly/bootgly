@@ -22,6 +22,8 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Packages;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\WS_Server_CLI;
 
 
@@ -211,6 +213,96 @@ return new Test(
             'WebSocket, recycle' => $Shed(WS_Server_CLI::class, false),
             'raw TCP, reload' => $Shed(TCP_Server_CLI::class, true),
          ];
+
+         // @@ TCP-114: HTTP/2 already-retired zero-stream connection sending
+         //    PINGs (fresh writes + readable PING frame) is closed on the next
+         //    pass, while an open stream stays and a first-pass fresh connection
+         //    still gets its GOAWAY and one pass.
+         $MakeH2 = static function (
+            bool $retired,
+            int $opened,
+            int $writes,
+            string $waiting = '',
+            string $pendingBuffer = '',
+            bool $writeRegistered = false
+         ) use (&$Pairs): array {
+            $Pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            if ($Pair === false) {
+               throw new RuntimeException('Could not open a socket pair.');
+            }
+            $Pairs[] = $Pair;
+            $waiting === '' || fwrite($Pair[1], $waiting);
+            $Connection = new class ($Pair[0], $writes, $pendingBuffer, $writeRegistered) extends Connection {
+               public bool $closed = false;
+               public bool $finished = false;
+
+               /** @param resource $Socket */
+               public function __construct (mixed &$Socket, int $writes, string $pendingBuffer, bool $writeRegistered)
+               {
+                  $this->Socket = $Socket;
+                  $this->timers = [];
+                  $this->status = Connections::STATUS_ESTABLISHED;
+                  $this->handshaking = false;
+                  $this->writes = $writes;
+                  $this->expiredWrites = $writes - 1;
+                  $this->used = time();
+                  $this->pendingBuffer = $pendingBuffer;
+                  $this->writeRegistered = $writeRegistered;
+               }
+
+               public function finish (): void
+               {
+                  $this->finished = true;
+               }
+
+               public function close (): true
+               {
+                  $this->closed = true;
+                  $this->status = Connections::STATUS_CLOSED;
+
+                  return true;
+               }
+            };
+            $Decoder = new Decoder_HTTP2;
+            Closure::bind(function () use ($Connection, $retired, $opened): void {
+               $this->Package = $Connection;
+               $this->retired = $retired;
+               $this->closing = $retired;
+               $this->opened = $opened;
+            }, $Decoder, Decoder_HTTP2::class)();
+            $Connection->Decoder = $Decoder;
+
+            return [$Connection, $Decoder];
+         };
+         $pingFrame = "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678";
+         [$H2RetiredPing, $DecRetiredPing] = $MakeH2(retired: true, opened: 0, writes: 5, waiting: $pingFrame);
+         [$H2RetiredOpen, $DecRetiredOpen] = $MakeH2(retired: true, opened: 1, writes: 5, waiting: $pingFrame);
+         [$H2FirstPass, $DecFirstPass] = $MakeH2(retired: false, opened: 0, writes: 2, waiting: $pingFrame);
+         [$H2RetiredPending, $DecRetiredPending] = $MakeH2(retired: true, opened: 0, writes: 5, waiting: $pingFrame, pendingBuffer: 'goaway');
+         [$H2RetiredWriteReg, $DecRetiredWriteReg] = $MakeH2(retired: true, opened: 0, writes: 5, waiting: $pingFrame, writeRegistered: true);
+         Connections::$Connections = [
+            10 => $H2RetiredPing,
+            11 => $H2RetiredOpen,
+            12 => $H2FirstPass,
+            13 => $H2RetiredPending,
+            14 => $H2RetiredWriteReg,
+         ];
+         $HTTPNode = (new ReflectionClass(HTTP_Server_CLI::class))->newInstanceWithoutConstructor();
+         Closure::bind(function (): void {
+            $this->reloading = true;
+         }, $HTTPNode, TCP_Server_CLI::class)();
+         Closure::bind(function (): void {
+            $this->passed = [10 => 4, 11 => 4, 12 => 1, 13 => 4, 14 => 4];
+            $this->shed();
+         }, $HTTPNode, HTTP_Server_CLI::class)();
+         $H2Shed = [
+            'retired zero-stream with PING writes & readable PING closed' => $H2RetiredPing->closed,
+            'retired with open stream kept' => $H2RetiredOpen->closed,
+            'first-pass fresh connection kept one pass' => $H2FirstPass->closed,
+            'first-pass received GOAWAY' => $DecFirstPass->retired,
+            'retired zero-stream with pending output kept' => $H2RetiredPending->closed === false && $H2RetiredPending->finished === false,
+            'retired zero-stream with writeRegistered kept' => $H2RetiredWriteReg->closed === false && $H2RetiredWriteReg->finished === false,
+         ];
       }
       finally {
          Display::show($segments);
@@ -253,6 +345,17 @@ return new Test(
             'WebSocket, reload' => ['silent for long', 'silent for long, over TLS'],
             'WebSocket, recycle' => [],
             'raw TCP, reload' => [],
+         ])
+         ->assert();
+
+      yield new Assertion(description: 'TCP-114: an already-retired zero-stream HTTP/2 connection cannot hold a reload with PING traffic')
+         ->expect($H2Shed, Op::Identical, [
+            'retired zero-stream with PING writes & readable PING closed' => true,
+            'retired with open stream kept' => false,
+            'first-pass fresh connection kept one pass' => false,
+            'first-pass received GOAWAY' => true,
+            'retired zero-stream with pending output kept' => true,
+            'retired zero-stream with writeRegistered kept' => true,
          ])
          ->assert();
    })

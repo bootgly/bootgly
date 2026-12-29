@@ -45,6 +45,8 @@ return new Suite(
       // # 1.5.9: the headers of one origin never reconnect to another
       '8.2-reconnect_origin',
       // # 1.5.9: a dial that fails in the TLS handshake schedules one reconnection
-      '8.3-reconnect_once'
+      '8.3-reconnect_once',
+      // # 1.6.0 (E5): $Resolution port + opt-in $resolveLiterals on WS_Client_CLI
+      '8.4-resolution_literals_and_port'
    ]
 );

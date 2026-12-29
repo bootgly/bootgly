@@ -39,10 +39,7 @@ use function rmdir;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
-use function stream_socket_get_name;
 use function stream_socket_server;
-use function strrpos;
-use function substr;
 use function unlink;
 use function usleep;
 use InvalidArgumentException;
@@ -50,6 +47,7 @@ use ReflectionProperty;
 use RuntimeException;
 
 use Bootgly\ACI\Tests\Assertion;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -63,12 +61,9 @@ return new Test(
          if (is_resource($Probe) === false) {
             return 0;
          }
-         $name = (string) stream_socket_get_name($Probe, false);
-         $pos = strrpos($name, ':');
-         $port = $pos !== false ? (int) substr($name, $pos + 1) : 0;
          fclose($Probe);
 
-         return $port;
+         return Ports::reserve();
       };
 
       // # 1. Empty waiter succeeds immediately, and timeout: 0.0 runs one full pass over all targets

@@ -30,14 +30,13 @@ use function stream_socket_get_name;
 use function stream_socket_server;
 use function strrpos;
 use function substr;
-use function sys_get_temp_dir;
 use function trim;
-use function uniqid;
 use function unlink;
 
 use const Bootgly\CLI;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\CLI\Terminal\Output;
 
 
@@ -100,7 +99,7 @@ return new Test(
 
       // # The real flow (mount + list) — BOOTGLY_PROJECT is once-per-process,
       //   so it runs in a child over a scratch working base
-      $base = sys_get_temp_dir() . '/bootgly-schedule-' . uniqid();
+      $base = Temporaries::reserve('schedule');
       $removeTree = static function (string $path) use (&$removeTree): void {
          if (is_link($path) || is_file($path)) {
             @unlink($path);

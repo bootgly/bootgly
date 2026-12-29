@@ -10,7 +10,7 @@ require_once __DIR__ . '/disk.php';
 return new Test(
    description: 'Storage(Local): make() creates directories; clear() empties a path or the whole disk',
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
+      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
       $Storage = new Storage(['disks' => ['local' => ['driver' => 'local', 'root' => $root]]]);
 
       yield assert(

@@ -134,5 +134,21 @@ return new Suite(
       '11.6-h2-held_request',
       // # 1.5.9: the same between any two steps of a call, where only a signal handler can come
       '7.10-configure-by_signal',
+      // # 1.6.0 (Phase 3): case-insensitive headers, chunk extensions/trailers, per-call cancel,
+      //   HTTP/1.1 + HTTP/2 streaming, idleTimeout, re-entrancy, HCLI-49 TLS truncation, HCLI-12
+      'Request/Raw/2.8-header-case_insensitive',
+      'Response/Decoders/6.9-decoder_chunked-extensions_trailers',
+      '15.1-streaming-cancel',
+      '15.2-streaming-h1_sink_source_backpressure',
+      '15.3-streaming-h2_flow_pingpong_trailers',
+      '15.4-streaming-errors_idle_reentrancy_replay',
+      '15.5-tls-unclean_eof_and_hcli12',
+      // # 1.6.0 (E5): $Resolution port + opt-in $resolveLiterals enforced across redirect hops
+      '10.11-redirect-resolution_literals_and_port',
+      // # 1.6.0 (HCLI-35, HCLI-56): early final responses, Expect without 100, and parked H2 TLS close_notify
+      '15.6-early_response_expect_and_h2_parked_close',
+      // # 1.6.0: Outbound SSRF Guard, per-hop redirect veto, typed refusal & peer address
+      '16.1-guard-unit_and_pre_dns',
+      '16.2-guard-ssrf_redirects_pinning',
    ]
 );

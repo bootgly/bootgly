@@ -53,6 +53,15 @@ abstract class Driver
    public bool $detached {
       get => false;
    }
+   /**
+    * The unfinished operation that holds the write stream with its request half
+    * written, if any. Whoever is handed the connection meanwhile waits behind
+    * it, whatever room the socket has. Drivers that never let another
+    * operation wait to write keep it null.
+    */
+   public null|Operation $Writer {
+      get => null;
+   }
 
 
    public function __construct (Config $Config, Connection $Connection)

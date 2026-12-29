@@ -48,5 +48,9 @@ return new Suite(
       '3.5-tls_small_send_buffer',
       // # 1.5.9: a dial belongs to the origin it started for: another one configured meanwhile ends it
       '5.10-dial_configured',
+      // # 1.6.0 (E5): $Resolution receives the target port and vets IP literals when $resolveLiterals is true
+      '5.11-dial_literals_and_port',
+      // # 1.6.0 (HCLI-35): Pool::check() drains parked TLS close_notify on multiplexed connections
+      '2.4-pool_check_tls_close_notify',
    ]
 );

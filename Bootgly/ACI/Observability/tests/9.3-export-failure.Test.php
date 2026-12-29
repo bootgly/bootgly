@@ -4,6 +4,7 @@ use Bootgly\ACI\Observability;
 use Bootgly\ACI\Observability\Exporters\JSON;
 use Bootgly\ACI\Observability\Metrics\Gauge;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
@@ -20,8 +21,7 @@ return new Test(
       );
 
       // # dump() must keep a previous good snapshot rather than overwrite it with garbage
-      $dir = sys_get_temp_dir() . '/bootgly-obs-m2-' . uniqid();
-      mkdir($dir, 0775, true);
+      $dir = Temporaries::reserve('obs-m2');
       $path = "$dir/worker.json";
       file_put_contents($path, '{"good":true}');
 

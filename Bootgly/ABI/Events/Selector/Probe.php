@@ -12,6 +12,8 @@ namespace Bootgly\ABI\Events\Selector;
 
 
 use const E_WARNING;
+use const STREAM_PEEK;
+use function feof;
 use function fstat;
 use function is_array;
 use function is_callable;
@@ -19,7 +21,9 @@ use function is_resource;
 use function restore_error_handler;
 use function set_error_handler;
 use function str_contains;
+use function stream_get_meta_data;
 use function stream_select;
+use function stream_socket_recvfrom;
 use Throwable;
 use TypeError;
 use ValueError;
@@ -29,10 +33,12 @@ use ValueError;
  * Shared stream readiness probing and classification helpers used by both
  * `Selector::poll()` and `Bootgly\WPI\Events\Poll`.
  *
- * Centralizes two PHP 8.6 `Io\Poll` boundary adaptations:
+ * Centralizes three PHP 8.6 `Io\Poll` boundary adaptations:
  * - `surface()`: moves bytes already decrypted inside OpenSSL (`SSL_pending()`)
  *   into PHP's stream read buffer via a zero-time `stream_select()`, because
  *   `Io\Poll` does not query OpenSSL (`.docs/PHP/BUGS.md` `PHP-2`, `PHP-4`).
+ * - `end()`: asks a stream for its EOF as `feof()` does, without moving a TLS
+ *   record into OpenSSL, where no `Io\Poll` wait would report it.
  * - `classify()`: distinguishes always-ready regular files and character
  *   devices (`/dev/null`, `php://temp`) from truly invalid handles after
  *   `Io\Poll` refuses them with `ERROR_NOSUPPORT` (`.docs/PHP/IMPROVEMENTS.md` `PHP-2`).
@@ -109,6 +115,43 @@ final class Probe
       finally {
          restore_error_handler();
       }
+   }
+
+   /**
+    * Tell whether the peer ended a stream, as `feof()` does, without touching
+    * the bytes that wait on it.
+    *
+    * On a crypto stream `feof()` calls OpenSSL's `SSL_peek()` when the socket is
+    * readable: a record that has just arrived leaves the kernel queue for
+    * OpenSSL, `Io\Poll` never reports it, and its connection waits for the next
+    * bytes of its peer. This asks for what the last read met, then peeks the
+    * socket below OpenSSL. An end behind bytes that wait (a TLS `close_notify`
+    * too) and a reset are not told here: the loop reports the socket for them,
+    * and the read that follows meets the end. A crypto stream must be
+    * non-blocking: on a blocking one the peek waits for a byte.
+    *
+    * Ask only when OpenSSL holds nothing: after an empty read, or after one that
+    * asked for a whole record (16 KiB) or more. The rest of a record read in
+    * parts is not seen here, and an end behind it would be told too early.
+    *
+    * @param resource $Stream
+    */
+   public static function end (mixed $Stream): bool
+   {
+      $meta = stream_get_meta_data($Stream);
+      // ? A plain stream has nowhere to hide a byte
+      if (isSet($meta['crypto']) === false) {
+         return feof($Stream);
+      }
+      if ($meta['unread_bytes'] > 0) {
+         return false;
+      }
+      if ($meta['eof']) {
+         return true;
+      }
+
+      // : Nothing but an ended peer answers an empty string (`false`: no byte yet)
+      return @stream_socket_recvfrom($Stream, 1, STREAM_PEEK) === '';
    }
 
    /**

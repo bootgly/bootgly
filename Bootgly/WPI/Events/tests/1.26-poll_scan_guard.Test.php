@@ -90,36 +90,33 @@ return new Test(
       };
       $getKernel = static fn (Poll $Loop): Kernel => (fn (): Kernel => $this->Kernel)->call($Loop);
 
-      $measureKernel = static function (Kernel $Kernel, int $samples = 3000): int {
-         $Zero = Duration::fromNanoseconds(0);
+      // ! The quietest of six rounds: other work on the machine slows some of
+      //   them, and a ratio takes the two sides from different moments
+      $measure = static function (Closure $Wait, int $rounds = 6, int $samples = 500): int {
          for ($i = 0; $i < 200; $i++) {
-            $Kernel->poll($Zero);
+            $Wait();
          }
-         $times = [];
-         for ($i = 0; $i < $samples; $i++) {
-            $t0 = hrtime(true);
-            $Kernel->poll($Zero);
-            $times[] = hrtime(true) - $t0;
+         $medians = [];
+         for ($round = 0; $round < $rounds; $round++) {
+            $times = [];
+            for ($i = 0; $i < $samples; $i++) {
+               $t0 = hrtime(true);
+               $Wait();
+               $times[] = hrtime(true) - $t0;
+            }
+            sort($times);
+            $medians[] = $times[(int) ($samples / 2)];
          }
-         sort($times);
 
-         return $times[(int) ($samples / 2)];
+         return min($medians);
       };
-      $measureContext = static function (Context $Context, int $samples = 3000): int {
-         $Zero = Duration::fromNanoseconds(0);
-         for ($i = 0; $i < 200; $i++) {
-            $Context->wait($Zero);
-         }
-         $times = [];
-         for ($i = 0; $i < $samples; $i++) {
-            $t0 = hrtime(true);
-            $Context->wait($Zero);
-            $times[] = hrtime(true) - $t0;
-         }
-         sort($times);
-
-         return $times[(int) ($samples / 2)];
-      };
+      $Zero = Duration::fromNanoseconds(0);
+      $measureKernel = static fn (Kernel $Kernel): int => $measure(static function () use ($Kernel, $Zero): void {
+         $Kernel->poll($Zero);
+      });
+      $measureContext = static fn (Context $Context): int => $measure(static function () use ($Context, $Zero): void {
+         $Context->wait($Zero);
+      });
 
       $Pairs = [];
       $Stray = null;

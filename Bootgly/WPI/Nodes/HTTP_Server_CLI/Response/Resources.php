@@ -28,6 +28,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Negotiation;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Plaintext;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Pre;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\SSE;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Stream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\XML;
 
@@ -106,6 +107,7 @@ class Resources
       Plaintext::class => true,
       Pre::class => true,
       SSE::class => true,
+      Stream::class => true,
       View::class => true,
       XML::class => true,
    ];
@@ -132,6 +134,7 @@ class Resources
             'Plaintext' => static fn (object $Context): Plaintext => new Plaintext(self::guard($Context)),
             'Pre' => static fn (object $Context): Pre => new Pre(self::guard($Context)),
             'SSE' => static fn (object $Context): SSE => new SSE(self::guard($Context)),
+            'Stream' => static fn (object $Context): Stream => new Stream(self::guard($Context)),
             'View' => static fn (object $Context): View => new View(self::guard($Context)),
             'XML' => static fn (object $Context): XML => new XML(self::guard($Context)),
          ];
@@ -403,6 +406,9 @@ class Resources
             $Resource = new View($Context);
             $this->Scoped[spl_object_id($Resource)] = $Resource;
             $this->resettable = true;
+         }
+         else if ($name === 'Stream') {
+            $Resource = $this->attach(new Stream($Context));
          }
          else {
             $Resource = $this->attach(new SSE($Context));

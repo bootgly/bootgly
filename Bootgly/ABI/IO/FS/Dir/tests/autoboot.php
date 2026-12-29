@@ -20,6 +20,7 @@ return new Suite(
       '2.x-dynamic_get-properties-permissions',
 
       '3.x-dynamic_set-properties-permissions',
+      '3.x-dynamic_set-properties-permissions_refused',
 
       '4.x-dynamic_call-methods-scan',
    ]

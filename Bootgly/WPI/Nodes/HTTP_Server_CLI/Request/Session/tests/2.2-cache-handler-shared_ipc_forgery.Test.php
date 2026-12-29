@@ -2,6 +2,7 @@
 
 use Bootgly\ABI\Resources\Cache as CacheResource;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler;
@@ -15,7 +16,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Session 
  * or reach PHP object construction.
  */
 
-$available = extension_loaded('sysvshm')
+$available = extension_loaded('shmop')
    && extension_loaded('sysvsem')
    && function_exists('pcntl_fork')
    && function_exists('openssl_encrypt')
@@ -28,14 +29,27 @@ return new Test(
    skip: $available === false,
 
    test: function () {
-      // ! The Shared driver keeps records as opaque serialized strings so the
-      //   extension has nothing to reconstruct on its own. A raw attacker reads
-      //   that format directly — teaching it to is what keeps this a real
-      //   attacker rather than one defeated by an encoding change.
-      $Peek = static function (mixed $Segment, int $id): mixed {
-         $stored = shm_get_var($Segment, $id);
+      // ! A raw attacker knows the format of the segment: it walks the index and
+      //   the records itself, with no help from the driver. Teaching it to is
+      //   what keeps this a real attacker rather than one defeated by an
+      //   encoding change.
+      $Walk = static function (Segment $Segment): array {
+         return (function (): array {
+            $records = [];
+            for ($bucket = 0; $bucket < $this->buckets; $bucket++) {
+               $block = $this->follow($bucket, 0);
+               while ($block !== 0 && ($Record = $this->load($block)) !== null) {
+                  $key = (string) $this->read($Record, 0, $Record->key);
+                  $records[$key] = @unserialize(
+                     (string) $this->extract($Record),
+                     ['allowed_classes' => false]
+                  );
+                  $block = $Record->next;
+               }
+            }
 
-         return is_string($stored) ? @unserialize($stored, ['allowed_classes' => false]) : $stored;
+            return $records;
+         })->call($Segment);
       };
 
       $Find = static function (string $path, int $key): null|array {
@@ -71,9 +85,7 @@ return new Test(
       $childReaped = false;
 
       try {
-         // @ The shipped default is the File driver, which owns no IPC at all —
-         //   ext-sysvshm rebuilds a record inside shm_get_var() before any
-         //   Bootgly code can refuse it, so sessions do not ride it by default.
+         // @ The shipped default is the File driver, which owns no IPC at all.
          //   Everything below still exercises the shared backend, because a
          //   deployment may still ask for it, and asks for it explicitly.
          $ShippedHandler = new Cache();
@@ -150,7 +162,7 @@ return new Test(
                   throw new RuntimeException('Attacker did not receive the victim-ready signal.');
                }
 
-               $AttackerSegment = shm_attach($segment, 262_144, 0666);
+               $AttackerSegment = shmop_open($segment, 'w', 0, 0);
                $AttackerSemaphore = sem_get($segment, 1, 0666, true);
                if ($AttackerSegment === false || $AttackerSemaphore === false) {
                   throw new RuntimeException('Raw attacker could not attach to SysV IPC.');
@@ -163,37 +175,17 @@ return new Test(
                   $records = [];
                   $captured = null;
 
-                  for ($bucket = 0; $bucket < 256; $bucket++) {
-                     $bucketID = 4_294_967_296 + $bucket;
-                     if (shm_has_var($AttackerSegment, $bucketID) === false) {
-                        continue;
-                     }
-
-                     $index = $Peek($AttackerSegment, $bucketID);
-                     if (is_array($index) === false) {
-                        continue;
-                     }
-
-                     foreach (array_keys($index) as $recordID) {
-                        $recordID = (int) $recordID;
-                        if (shm_has_var($AttackerSegment, $recordID) === false) {
-                           continue;
-                        }
-
-                        $record = $Peek($AttackerSegment, $recordID);
-                        if (is_array($record) === false) {
-                           continue;
-                        }
-
-                        $recordKey = $record['k'] ?? null;
-                        $recordValue = $record['v'] ?? null;
-                        $sealed = is_array($recordValue)
-                           ? ($recordValue['sealed'] ?? null)
-                           : $recordValue;
-                        if (is_string($recordKey) && is_string($sealed)) {
-                           $records[$recordKey] = base64_encode($sealed);
-                           $captured ??= $recordValue;
-                        }
+                  $Raw = new Segment($AttackerSegment);
+                  if ($Raw->open() === false) {
+                     throw new RuntimeException('Raw attacker does not know this segment format.');
+                  }
+                  foreach ($Walk($Raw) as $recordKey => $recordValue) {
+                     $sealed = is_array($recordValue)
+                        ? ($recordValue['sealed'] ?? null)
+                        : $recordValue;
+                     if (is_string($sealed)) {
+                        $records[$recordKey] = base64_encode($sealed);
+                        $captured ??= $recordValue;
                      }
                   }
 
@@ -201,36 +193,25 @@ return new Test(
                      throw new RuntimeException('Raw attacker found no victim ciphertext.');
                   }
 
-                  $Inject = static function (
-                     SysvSharedMemory $Segment,
-                     string $key,
-                     mixed $value
-                  ) use ($Peek): void {
-                     $recordID = crc32($key);
-                     shm_put_var($Segment, $recordID, serialize([
-                        'k' => $key,
-                        'e' => time() + 3_600,
-                        'v' => $value,
-                     ]));
-
-                     $bucketID = 4_294_967_296 + ($recordID % 256);
-                     $index = shm_has_var($Segment, $bucketID)
-                        ? $Peek($Segment, $bucketID)
-                        : [];
-                     if (is_array($index) === false) {
-                        $index = [];
+                  $Inject = static function (string $key, mixed $value) use ($Raw): void {
+                     $written = $Raw->write(
+                        $key,
+                        strlen('session:'),
+                        '',
+                        serialize($value),
+                        time() + 3_600,
+                        $Raw->find($key)
+                     );
+                     if ($written === false) {
+                        throw new RuntimeException('Raw attacker could not plant a record.');
                      }
-                     $index[$recordID] = true;
-                     shm_put_var($Segment, $bucketID, serialize($index));
                   };
 
                   $Inject(
-                     $AttackerSegment,
                      "session:{$rawForgedID}",
                      $rawForgedPayload
                   );
                   $Inject(
-                     $AttackerSegment,
                      "session:{$replayID}",
                      $captured
                   );
@@ -251,7 +232,6 @@ return new Test(
                      $tampered = $tamperedSealed;
                   }
                   $Inject(
-                     $AttackerSegment,
                      "session:{$tamperedID}",
                      $tampered
                   );
@@ -265,7 +245,6 @@ return new Test(
                }
                finally {
                   sem_release($AttackerSemaphore);
-                  shm_detach($AttackerSegment);
                }
             }
             catch (Throwable $Throwable) {

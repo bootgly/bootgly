@@ -16,7 +16,6 @@ use function count;
 use function ctype_digit;
 use function explode;
 use function is_string;
-use function preg_match;
 use function strcasecmp;
 use function strcspn;
 use function stripos;
@@ -949,23 +948,136 @@ final class Frame
     */
    public static function delimit (string $type): string
    {
-      if (preg_match('/boundary="?(\S+)"?/', $type, $matches) !== 1) {
+      $length = strlen($type);
+      $offset = 0;
+
+      // ! Skip the media-type prefix (`multipart/form-data`) when present:
+      //   everything after the first `;` is a `;`-separated parameter list
+      //   (RFC 9110 §5.6.6). A bare `boundary=...` fragment still scans from 0.
+      $semi = strpos($type, ';');
+      $eq = strpos($type, '=');
+      if ($semi !== false && ($eq === false || $semi < $eq)) {
+         $offset = $semi + 1;
+      }
+
+      // ! `tchar` (RFC 9110 §5.6.2) for parameter names; RFC 7578 §4.1 /
+      //   RFC 2046 §5.1.1 `bcharsnospace` (and `bchars` with internal space
+      //   when quoted; never trailing space) for boundary values.
+      static $tchars =
+         "!#$%&'*+-.^_`|~"
+         . "0123456789"
+         . "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+         . "abcdefghijklmnopqrstuvwxyz";
+      static $bcharsNoSpace =
+         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+         . "0123456789'()+_,-./:=?";
+      static $bchars =
+         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+         . "0123456789'()+_,-./:=? ";
+
+      $boundary = null;
+      $quoted = false;
+
+      // @@ Walk `;`-separated parameters in linear time (zero regex backtracking)
+      while ($offset < $length) {
+         $offset += strspn($type, " \t;", $offset);
+         if ($offset >= $length) {
+            break;
+         }
+
+         // @ Parameter name = token
+         $nameLength = strspn($type, $tchars, $offset);
+         if ($nameLength === 0 || ($type[$offset + $nameLength] ?? '') !== '=') {
+            return '';
+         }
+         $isBoundary = $nameLength === 8
+            && strncasecmp(substr($type, $offset, 8), 'boundary', 8) === 0;
+         $offset += $nameLength + 1;
+
+         // @ Parameter value = quoted-string | unquoted value
+         if (($type[$offset] ?? '') === '"') {
+            $offset++;
+            $start = $offset;
+            $closed = false;
+            $hasBackslash = false;
+
+            while ($offset < $length) {
+               $offset += strcspn($type, '"\\', $offset);
+               $octet = $type[$offset] ?? '';
+
+               if ($octet === '"') {
+                  $closed = true;
+                  break;
+               }
+               if ($octet === '\\') {
+                  $hasBackslash = true;
+                  if ($offset + 1 >= $length) {
+                     return '';
+                  }
+                  $offset += 2;
+                  continue;
+               }
+            }
+
+            // ? Unterminated quoted-string
+            if ($closed === false) {
+               return '';
+            }
+
+            $value = substr($type, $start, $offset - $start);
+            $offset++;
+
+            // ? Only OWS may trail a closing quote before `;` or end
+            $offset += strspn($type, " \t", $offset);
+            if ($offset < $length && $type[$offset] !== ';') {
+               return '';
+            }
+
+            if ($isBoundary) {
+               // ? Duplicate boundary parameter or backslash escape inside boundary
+               if ($boundary !== null || $hasBackslash) {
+                  return '';
+               }
+               $boundary = $value;
+               $quoted = true;
+            }
+         }
+         else {
+            // @ Unquoted value: stops at `;` or OWS; stray `"` is malformed
+            $valueLength = strcspn($type, "; \t\"", $offset);
+            if ($valueLength === 0) {
+               return '';
+            }
+            $value = substr($type, $offset, $valueLength);
+            $offset += $valueLength;
+
+            $offset += strspn($type, " \t", $offset);
+            if ($offset < $length && $type[$offset] !== ';') {
+               return '';
+            }
+
+            if ($isBoundary) {
+               if ($boundary !== null) {
+                  return '';
+               }
+               $boundary = $value;
+               $quoted = false;
+            }
+         }
+      }
+
+      if ($boundary === null) {
          return '';
       }
 
-      $boundary = $matches[1];
-      $length = strlen($boundary);
-      // ! Strip a trailing `"` left by the greedy `\S+` capture when the value
-      //   was quoted (`boundary="foo"`).
-      if ($boundary[$length - 1] === '"') {
-         $boundary = substr($boundary, 0, -1);
-         $length--;
-      }
-      // ? RFC 7578 §4.1 / RFC 2046 §5.1.1: bchars + length 1..70.
-      static $characters =
-         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-         . "0123456789'()+_,-./:=?";
-      if ($length < 1 || $length > 70 || strspn($boundary, $characters) !== $length) {
+      $boundaryLength = strlen($boundary);
+      $allowed = $quoted ? $bchars : $bcharsNoSpace;
+      if (
+         $boundaryLength < 1
+         || $boundaryLength > 70
+         || strspn($boundary, $allowed) !== $boundaryLength
+         || ($quoted && $boundary[$boundaryLength - 1] === ' ')
+      ) {
          return '';
       }
 

@@ -5,6 +5,8 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Type;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\SecureHeaders;
 
 
@@ -93,6 +95,131 @@ return new Test(
       )
          ->expect($Result->Header->get('Content-Security-Policy'))
          ->to->be("default-src 'self'; script-src 'self' cdn.example.com")
+         ->assert();
+
+      // @ Test 5: Positional 3-arg callers preserve the default Permissions-Policy
+      [$Request, $Response] = $createMocks();
+      $SecureHeaders = new SecureHeaders("default-src 'none'", false, 600);
+      $Result = $SecureHeaders->process($Request, $Response, $passthrough);
+      yield new Assertion(
+         description: 'Positional 3-arg constructor keeps the default Permissions-Policy',
+      )
+         ->expect([
+            $SecureHeaders->permissionsPolicy,
+            $Result->Header->get('Permissions-Policy'),
+            $Result->Header->get('Content-Security-Policy'),
+            $Result->Header->get('Strict-Transport-Security'),
+         ])
+         ->to->be([
+            'camera=(), microphone=(), geolocation=()',
+            'camera=(), microphone=(), geolocation=()',
+            "default-src 'none'",
+            null,
+         ])
+         ->assert();
+
+      // @ Test 6: Custom Permissions-Policy (named and 4th positional)
+      [$Request, $Response] = $createMocks();
+      $policy = 'camera=(self), microphone=(), geolocation=(self "https://maps.example.com")';
+      $SecureHeaders = new SecureHeaders(permissionsPolicy: $policy);
+      $Result = $SecureHeaders->process($Request, $Response, $passthrough);
+      yield new Assertion(
+         description: 'Custom permissionsPolicy is exposed and stamped verbatim',
+      )
+         ->expect([
+            $SecureHeaders->permissionsPolicy,
+            $Result->Header->get('Permissions-Policy'),
+         ])
+         ->to->be([$policy, $policy])
+         ->assert();
+
+      [$Request, $Response] = $createMocks();
+      $SecureHeaders = new SecureHeaders("default-src 'self'", true, 31536000, 'fullscreen=(self)');
+      $Result = $SecureHeaders->process($Request, $Response, $passthrough);
+      yield new Assertion(
+         description: 'Fourth positional argument configures permissionsPolicy',
+      )
+         ->expect($Result->Header->get('Permissions-Policy'))
+         ->to->be('fullscreen=(self)')
+         ->assert();
+
+      // @ Test 7: Deferred seal() stamps the configured Permissions-Policy
+      $RealRequest = new Request;
+      $RealResponse = new Response;
+      $SecureHeaders = new SecureHeaders(permissionsPolicy: 'autoplay=(self)');
+      $SecureHeaders->seal($RealRequest, $RealResponse);
+      yield new Assertion(
+         description: 'Deferred seal() stamps the configured Permissions-Policy',
+      )
+         ->expect($RealResponse->Header->get('Permissions-Policy'))
+         ->to->be('autoplay=(self)')
+         ->assert();
+
+      // @ Test 8: Embedded HTAB is allowed; empty, whitespace-only, leading/trailing OWS, C0, DEL, and non-ASCII obs-text are refused
+      [$Request, $Response] = $createMocks();
+      $htabPolicy = "camera=(),\tmicrophone=()";
+      $SecureHeaders = new SecureHeaders(permissionsPolicy: $htabPolicy);
+      $Result = $SecureHeaders->process($Request, $Response, $passthrough);
+      yield new Assertion(
+         description: 'Embedded HTAB inside a visible ASCII Permissions-Policy is accepted verbatim',
+      )
+         ->expect($Result->Header->get('Permissions-Policy'))
+         ->to->be($htabPolicy)
+         ->assert();
+
+      $rejected = [];
+      foreach ([
+         'empty' => '',
+         'spaces' => '   ',
+         'tab' => "\t",
+         'leading_space' => ' camera=()',
+         'trailing_space' => 'camera=() ',
+         'leading_trailing_tab' => "\tcamera=()\t",
+         'cr' => "camera=()\r",
+         'lf' => "camera=()\n",
+         'crlf' => "camera=()\r\nX-Injected: 1",
+         'nul' => "camera=()\0",
+         'soh' => "camera=()\x01",
+         'vtab' => "camera=()\x0b",
+         'ff' => "camera=()\x0c",
+         'esc' => "camera=()\x1b",
+         'del' => "camera=()\x7f",
+         'nbsp_utf8' => "\xC2\xA0",
+         'obs_text_80' => "camera=()\x80",
+         'obs_text_ff' => "camera=()\xFF",
+      ] as $label => $bad) {
+         try {
+            new SecureHeaders(permissionsPolicy: $bad);
+            $rejected[$label] = 'accepted';
+         }
+         catch (InvalidArgumentException) {
+            $rejected[$label] = 'rejected';
+         }
+      }
+      yield new Assertion(
+         description: 'Empty, padded, C0/CR/LF/NUL/DEL, and non-ASCII obs-text values throw InvalidArgumentException',
+      )
+         ->expect($rejected)
+         ->to->be([
+            'empty' => 'rejected',
+            'spaces' => 'rejected',
+            'tab' => 'rejected',
+            'leading_space' => 'rejected',
+            'trailing_space' => 'rejected',
+            'leading_trailing_tab' => 'rejected',
+            'cr' => 'rejected',
+            'lf' => 'rejected',
+            'crlf' => 'rejected',
+            'nul' => 'rejected',
+            'soh' => 'rejected',
+            'vtab' => 'rejected',
+            'ff' => 'rejected',
+            'esc' => 'rejected',
+            'del' => 'rejected',
+            'nbsp_utf8' => 'rejected',
+            'obs_text_80' => 'rejected',
+            'obs_text_ff' => 'rejected',
+         ])
          ->assert();
    })
 );

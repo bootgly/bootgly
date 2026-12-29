@@ -352,16 +352,18 @@ class Decoder_Chunked extends Decoders implements Disconnecting, Feeding
     * Has the absolute body or trailer decode deadline been reached? (audit F-6,
     * H-HSC-14, H-HSC-19)
     *
-    * Anchored to `$decoded` (`BODY_DEADLINE` = 30 s, set once in `init()`) and
-    * `$trailerStarted` (`TRAILER_DEADLINE` = 5 s, set once on the terminal zero
-    * chunk), so slow drips cannot push either deadline back. Polled once a
-    * second by `Connection::inspect()` so silent peers release worker `Bodies`
-    * memory and receive `408 Request Timeout` without sending another byte.
+    * Anchored to `$decoded` (`Request::$maxBodyTime ?? BODY_DEADLINE`, default
+    * 30 s, set once in `init()`) and `$trailerStarted` (`TRAILER_DEADLINE` =
+    * 5 s, set once on the terminal zero chunk), so slow drips cannot push
+    * either deadline back. Polled once a second by `Connection::inspect()` so
+    * silent peers release worker `Bodies` memory and receive `408 Request
+    * Timeout` without sending another byte.
     */
    public function expire (null|Packages $Package = null): bool
    {
       $now = time();
-      $expired = ($this->decoded !== 0 && ($now - $this->decoded) >= self::BODY_DEADLINE)
+      $deadline = max(1, Request::$maxBodyTime ?? self::BODY_DEADLINE);
+      $expired = ($this->decoded !== 0 && ($now - $this->decoded) >= $deadline)
          || ($this->trailerStarted !== 0 && ($now - $this->trailerStarted) >= self::TRAILER_DEADLINE);
 
       if ($expired === false) {

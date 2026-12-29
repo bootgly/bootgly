@@ -18,6 +18,8 @@ define('BOOTGLY_STORAGE_BASE', $storage);
 $_SERVER['SCRIPT_FILENAME'] = '';
 require rtrim($root, '/') . '/autoboot.php';
 
+// ! No certifier without a ready helper: one that starts late is waited for
+new ReflectionProperty(HTTP_Server_CLI::class, 'helperAckTimeout')->setValue(null, 30.0);
 $Server = new HTTP_Server_CLI;
 $Server->configure(new HTTP_Server_CLI\Configs(
    host: '127.0.0.1',

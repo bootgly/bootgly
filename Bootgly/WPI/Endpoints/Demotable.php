@@ -173,6 +173,22 @@ trait Demotable
       }
       // ? Nothing to install
       if ($Sinks === null) {
+         // ? A storage this identity refuses: said here, on the launch, or
+         //   nowhere. A root launch that will demote checks in settle() once
+         //   running as the runtime identity
+         if (
+            (posix_getuid() !== 0 || $this->user === null)
+            && Context::prepare(create: false) === false
+         ) {
+            $reason = Context::$reason;
+            $this->issue = "{$this->prefix()} is refused, and no session or upload is kept there: {$reason}@.;";
+            $this->notice = $this->issue;
+            if ($starting) {
+               $this->Logger->log(notice: $this->notice);
+               $this->notice = null;
+            }
+         }
+
          return;
       }
       // ? Not root, or root that stays root: the identity that installs the
@@ -524,7 +540,7 @@ trait Demotable
          $isLocal = $cursor === $localBase;
          $label = $isLocal ? 'directory' : 'ancestor';
          if (is_array($state) && ((int) $state['mode'] & 0170000) === 0120000) {
-            return ["{$label} {$cursor} is a symbolic link", null];
+            return [implode('; ', [...$loose, "{$label} {$cursor} is a symbolic link"]), null];
          }
          if ($isLocal === true) {
             if (is_array($state) === false) {
@@ -536,16 +552,16 @@ trait Demotable
          }
          if ($localMissing === false) {
             if (is_array($state) === false) {
-               return ["{$label} {$cursor} could not be inspected", null];
+               return [implode('; ', [...$loose, "{$label} {$cursor} could not be inspected"]), null];
             }
             $mode = (int) $state['mode'];
             $type = $mode & 0170000;
             if ($type !== 0040000) {
-               return ["{$label} {$cursor} is not a directory", null];
+               return [implode('; ', [...$loose, "{$label} {$cursor} is not a directory"]), null];
             }
             $owner = (int) $state['uid'];
             if (in_array($owner, [0, $rootUID, $UID], true) === false) {
-               return ["{$label} {$cursor} is owned by uid {$owner} (expected root or {$this->user})", null];
+               $loose[] = "{$label} {$cursor} is owned by uid {$owner} (expected root or {$this->user})";
             }
             if ($UID !== 0 && $owner === $UID) {
                $sawRuntimeOwner = true;
@@ -1420,6 +1436,18 @@ trait Demotable
       $this->retire();
       $Sinks = $this->Sinks;
       if ($Sinks === null) {
+         // ? Foreground root launch that demoted with no global sinks:
+         //   store() deferred the storage check until running as the runtime identity
+         if (
+            $this->issue === null
+            && $this->Process->level === 'master'
+            && Context::prepare(create: false) === false
+         ) {
+            $reason = Context::$reason;
+            $this->issue = "{$this->prefix()} is refused, and no session or upload is kept there: {$reason}@.;";
+            $this->Logger->log(notice: $this->issue);
+         }
+
          return;
       }
 

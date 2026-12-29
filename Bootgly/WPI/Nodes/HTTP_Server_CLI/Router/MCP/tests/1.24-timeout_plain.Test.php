@@ -21,6 +21,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -48,8 +49,8 @@ $Server = new RPC\MCP(
    },
    stateless: true
 );
-$Bounded = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.24-bounded:']), timeout: 3);
-$Default = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.24-default:']));
+$Bounded = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.24-bounded:']), timeout: 3);
+$Default = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.24-default:']));
 // ! The server default, for this route only — restored after it
 $Harness = new class implements Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middleware {
    public function process (object $Request, object $Response, Closure $Next): object

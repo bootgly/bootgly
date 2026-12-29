@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -41,7 +42,7 @@ $Server = new RPC\MCP(
    stateless: true
 );
 // ! A store that counts every access to an index key
-$Counting = static fn (string $prefix): Cache => new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => $prefix]) extends Cache {
+$Counting = static fn (string $prefix): Cache => new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => $prefix]) extends Cache {
    private function count (string $key): void
    {
       if (str_starts_with($key, 'principal:')) {
@@ -85,7 +86,7 @@ $Counting = static fn (string $prefix): Cache => new class(['driver' => 'shared'
       return parent::check($key);
    }
 };
-$Bounded = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.26-bounded:']), sessions: 2);
+$Bounded = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.26-bounded:']), sessions: 2);
 $Unbounded = new MCP($Server, Cache: $Counting('mcp-spec-1.26-unbounded:'));
 $Sessionless = new MCP($Server, Cache: $Counting('mcp-spec-1.26-sessionless:'), sessions: 2);
 $Probe = new class {
@@ -110,7 +111,7 @@ return new Test(
       $Use = static function (string $route, null|string $user, string $session) use ($hostPort, $testIndex, $list, $Who): int {
          return Client::call($hostPort, $testIndex, $list, $Who($route, $user) + ['Mcp-Session-Id' => $session])['code'];
       };
-      $Store = static fn (string $prefix): Cache => new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => $prefix]);
+      $Store = static fn (string $prefix): Cache => new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => $prefix]);
       try {
          $A = [];
 

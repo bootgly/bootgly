@@ -141,7 +141,7 @@ function clean (string $path): void
 return new Test(
    description: 'Database: SQL seed runner wraps transactional dialect seeders atomically',
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-transactions-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-transactions-' . uniqid('', true);
       $Database = new RecordingSQL;
       $Runner = new Runner($Database, $path, "{$path}.lock");
 

@@ -80,6 +80,13 @@ class Compression implements Middleware, Sealing
     */
    private function compress (object $Request, object $Response): void
    {
+      // ? Never stamp Content-Encoding on a low-level streaming head (`Response::open()`):
+      //   chunks are written incrementally through `Response\Writer` after the head leaves.
+      // @phpstan-ignore instanceof.alwaysTrue (unit tests pass mock Response doubles)
+      if ($Response instanceof Response && ($Response->opening || $Response->committed)) {
+         return;
+      }
+
       // ? Only compress cacheable responses (audit F-11): 2xx success / 3xx
       //   redirect. Skip 4xx/5xx error and auth-challenge bodies — they should
       //   not be re-encoded (keeps error representations out of the

@@ -60,6 +60,8 @@ use function usleep;
 use RuntimeException;
 use Throwable;
 
+use Bootgly\ABI\IO\Resolver;
+use Bootgly\ABI\IO\Resolver\Scopes;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Environment\Agent;
@@ -315,6 +317,8 @@ final class Destination extends \Bootgly\API\Security\JWT\Remote
    public array $lookups = [];
    /** @var array<int,string> Addresses declared public for the test */
    public array $publics = [];
+   /** @var array<int,string> Public addresses explicitly denied by this subclass */
+   public array $denied = [];
 
    protected function discover (string $host): array
    {
@@ -330,12 +334,21 @@ final class Destination extends \Bootgly\API\Security\JWT\Remote
 
    protected function permit (string $IP): bool
    {
+      if (in_array($IP, $this->denied, true)) {
+         return false;
+      }
+
       return in_array($IP, $this->publics, true) || parent::permit($IP);
    }
 
    public function check (string $IP): bool
    {
       return parent::permit($IP);
+   }
+
+   public function evaluate (string $IP): bool
+   {
+      return $this->permit($IP);
    }
 }
 
@@ -415,6 +428,7 @@ $results = [
 ];
 
 $table = [];
+$nat64Override = [];
 try {
    $Probe = new Destination('https://jwks.example/keys');
    foreach ([
@@ -429,13 +443,21 @@ try {
    ] as $IP) {
       $table[$IP] = $Probe->check($IP);
    }
+   $Probe->publics = [$public];
+   $Probe->denied = ['8.8.8.8'];
+   $nat64Override = [
+      'deny_v4' => $Probe->evaluate('8.8.8.8'),
+      'deny_nat64' => $Probe->evaluate('64:ff9b::808:808'),
+      'allow_other_nat64' => $Probe->evaluate('64:ff9b::101:101'),
+      'allow_override_nat64' => $Probe->evaluate('64:ff9b::7f00:9'),
+   ];
 }
 catch (Throwable $Throwable) {
    $class = $Throwable::class;
    $table = ['error' => "{$class}: {$Throwable->getMessage()}"];
 }
 
-echo json_encode(['results' => $results, 'table' => $table], JSON_THROW_ON_ERROR);
+echo json_encode(['results' => $results, 'table' => $table, 'nat64Override' => $nat64Override], JSON_THROW_ON_ERROR);
 PHP;
       $environment = getenv();
       unset($environment['AI_AGENT'], $environment['BOOTGLY_AGENT_STDOUT_REDIRECTED']);
@@ -494,6 +516,7 @@ PHP;
          return [
             'results' => is_array($report) && is_array($report['results'] ?? null) ? $report['results'] : [],
             'table' => is_array($report) && is_array($report['table'] ?? null) ? $report['table'] : [],
+            'nat64Override' => is_array($report) && is_array($report['nat64Override'] ?? null) ? $report['nat64Override'] : [],
             'exit' => $exit,
             'error' => "{$exception}{$error}",
          ];
@@ -721,15 +744,29 @@ PHP;
 
       $public = ['8.8.8.8', '1.1.1.1', '2606:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808'];
       $classified = true;
+      $resolverMatch = true;
       foreach ($table as $IP => $verdict) {
-         if ($verdict !== in_array((string) $IP, $public, true)) {
+         $expected = in_array((string) $IP, $public, true);
+         if ($verdict !== $expected) {
             $classified = false;
+         }
+         if ((Resolver::classify((string) $IP) === Scopes::Public) !== $verdict) {
+            $resolverMatch = false;
          }
       }
       $verdicts = (string) json_encode($table);
       yield assert(
-         assertion: $classified && isset($table['error']) === false && count($table) === 40,
-         description: "The classifier admits only public unicast addresses: {$verdicts}"
+         assertion: $classified && $resolverMatch && isset($table['error']) === false && count($table) === 40,
+         description: "The classifier admits only public unicast addresses and matches Resolver::classify(): {$verdicts}"
+      );
+
+      $nat64 = $trusted['nat64Override'];
+      yield assert(
+         assertion: ($nat64['deny_v4'] ?? null) === false
+            && ($nat64['deny_nat64'] ?? null) === false
+            && ($nat64['allow_other_nat64'] ?? null) === true
+            && ($nat64['allow_override_nat64'] ?? null) === true,
+         description: 'JWT\\Remote::permit() preserves subclass IPv4 allow/deny overrides over NAT64 64:ff9b::/96'
       );
    }
 );

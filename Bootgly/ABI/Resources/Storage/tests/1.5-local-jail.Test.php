@@ -10,7 +10,7 @@ require_once __DIR__ . '/disk.php';
 return new Test(
    description: 'Storage(Local): path traversal is normalized and clamped inside the disk root',
    test: function () {
-      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
+      $root = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
       $Storage = new Storage(['disks' => ['local' => ['driver' => 'local', 'root' => $root]]]);
 
       $Storage->write('../escape.txt', source('pwned'));

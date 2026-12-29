@@ -20,7 +20,7 @@ return new Test(
       $Emitter = Emitter::$Instance;
 
       // ! Real (file) session handler so the constructor can read/establish
-      $dir = sys_get_temp_dir() . '/bootgly-session-events-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-session-events-' . uniqid('', true);
       Handler::$instance = new Cache(new CacheResource([
          'driver' => 'file',
          'path' => $dir,

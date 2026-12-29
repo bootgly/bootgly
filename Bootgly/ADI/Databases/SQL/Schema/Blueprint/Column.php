@@ -43,6 +43,7 @@ class Column
       }
    }
    public private(set) bool $generated = false;
+   public private(set) bool $always = false;
    public private(set) bool $primary = false;
    public private(set) bool $unique = false;
    public private(set) bool $defaulted = false;
@@ -75,8 +76,10 @@ class Column
    }
    /** Default string length; dialect compilers ignore it for fixed-size types. */
    public private(set) int $length = 255;
+   public private(set) bool $limited = false;
    public private(set) int $precision = 0;
    public private(set) int $scale = 0;
+   public private(set) bool $sized = false;
    public private(set) null|Reference $Reference = null;
    /** @var array<int,string|Expression> */
    public private(set) array $checks = [];
@@ -100,27 +103,36 @@ class Column
    public function limit (int $length): self
    {
       $this->length = $length;
+      $this->limited = true;
 
       return $this;
    }
 
    /**
-    * Set numeric precision and scale where supported by the dialect.
+    * Set numeric precision and scale, or temporal fractional seconds precision
+    * (`0`–`6` with scale `0` on `Types::Time`, `Types::Timestamp`, and
+    * `Types::Timestamptz`), where supported by the dialect.
     */
    public function size (int $precision, int $scale = 0): self
    {
       $this->precision = $precision;
       $this->scale = $scale;
+      $this->sized = true;
 
       return $this;
    }
 
    /**
     * Generate values with the dialect's identity/autoincrement mechanism.
+    *
+    * When `$always` is `true`, PostgreSQL compiles `GENERATED ALWAYS AS IDENTITY`
+    * (refusing explicit values unless `OVERRIDING SYSTEM VALUE` is used);
+    * MySQL and SQLite refuse the option.
     */
-   public function generate (): self
+   public function generate (bool $always = false): self
    {
       $this->generated = true;
+      $this->always = $always;
 
       return $this;
    }

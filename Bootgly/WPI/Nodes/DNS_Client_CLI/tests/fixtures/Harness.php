@@ -37,9 +37,10 @@ use Bootgly\WPI\Nodes\DNS_Client_CLI\State;
 
 
 /**
- * Shared setup of the resolver specs: a fake nameserver in a temporary
- * directory, Configs that never read the machine's files, and a worker-like
- * event loop installed where the resolver looks for it.
+ * Shared setup of the resolver specs: a fake nameserver, a temporary
+ * directory for the files a case writes, Configs that never read the
+ * machine's files, and a worker-like event loop installed where the resolver
+ * looks for it.
  */
 final class Harness
 {
@@ -64,12 +65,12 @@ final class Harness
    }
 
    /**
-    * Start a fake nameserver in a fresh temporary directory.
+    * Start a fake nameserver, beside a fresh temporary directory.
     */
    public static function start (string $label): self
    {
       $directory = Temporaries::reserve($label);
-      $Nameserver = Nameserver::start("{$directory}/");
+      $Nameserver = Nameserver::start();
 
       return new self($Nameserver, $directory);
    }

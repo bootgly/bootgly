@@ -61,6 +61,16 @@ class Connection extends Packages
    // # Remote
    public string $address;
    public int $port;
+   // # State
+   /**
+    * Whether the owner of this connection has ended it and only the queued
+    * output is left: it closes the connection when that is written, so the end
+    * of the peer behind the last bytes read does not. A read hook that queues
+    * a last answer sets it, stops watching `EVENT_READ` and closes once the
+    * answer is written. While it is false, an ended peer ends the connection,
+    * and the output still queued is dropped.
+    */
+   public bool $draining = false;
 
    // * Metadata
    public int $id;
@@ -132,7 +142,7 @@ class Connection extends Packages
 
       // @ Set Remote Data if possible
       // IP:port
-      $peer = stream_socket_get_name($Socket, false);
+      $peer = @stream_socket_get_name($Socket, true);
       if ($peer === false) {
          $this->close();
          return;

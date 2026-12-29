@@ -30,12 +30,15 @@ use function str_repeat;
 use function var_export;
 use function wipe;
 use Closure;
+use LogicException;
 use ReflectionProperty;
 
 use Bootgly\ABI\Resources\Storage\Drivers\S3\Writer;
 use Bootgly\ABI\Resources\Storage\tests\fixtures\S3 as Fake;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
+use Bootgly\WPI\Events\Cancellation;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\S3;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Timeout;
 
@@ -45,7 +48,8 @@ require_once __DIR__ . '/s3.php';
 
 /**
  * A write that ends before its store answered leaves no open upload and no budget behind: a
- * deferral `Timeout` thrown into it aborts the upload before the throw leaves it, and a request
+ * deferral `Timeout` thrown into it, or the `Eviction` of a client that left, aborts the upload
+ * before the throw leaves it, and a request
  * destroyed while it waits leaves its upload to the next claim of a resource of the same disk.
  * After the throw, `$Failure` says what it left of the object: null only when the store shows
  * the object stored (a cut completion the store took), else nothing stored or its outcome unknown.
@@ -337,6 +341,45 @@ return new Test(
                description: "A context whose first call is {$call}() aborts the upload left open, found: " . var_export($left, true)
             );
          }
+
+         // # The client left: its generation settled, the budget with it, and its Fiber is told
+         //   under another one, still able to wait
+         $Fake->delay('UploadPart', 3.0);
+         $Fake->delay('AbortMultipartUpload', 1.0);
+         $baseline = count($Fake->log());
+         $Job = launch(static fn (): bool => $S3->write('big/left.bin', $bytes));
+         $told = false;
+         $budget = null;
+         $Other = null;
+         spin($Rig, [$Job], 8.0, static function (float $elapsed) use ($Job, $S3, $Fake, $baseline, &$told, &$budget, &$Other): void {
+            $Operations = array_slice(array_column($Fake->log(), 'operation'), $baseline);
+            // ? Another request asks for this resource while the upload is aborted
+            if ($Other === null && in_array('AbortMultipartUpload', $Operations, true)) {
+               $Other = launch(static fn (): bool => $S3->check('big/left.bin'));
+            }
+            if (
+               $told === false
+               && $Job->Fiber->isSuspended() === true
+               && in_array('UploadPart', $Operations, true)
+            ) {
+               $told = true;
+               $Job->Token->cancel();
+               $budget = measure();
+               $Job->Token = Cancellation::open($Job->Fiber);
+               $Job->Fiber->throw(new Eviction);
+            }
+         });
+         $Operations = array_column($Fake->log(), 'operation');
+         yield assert(
+            assertion: $told === true
+               && $budget === 0
+               && $Job->result instanceof Eviction
+               && $Other?->result instanceof LogicException
+               && $Fake->list() === []
+               && $Fake->fetch('big/left.bin') === null
+               && measure() === 0,
+            description: 'A write whose client left aborts its own upload, its resource still its own meanwhile, found: ' . var_export([$told, $budget, $Job->result instanceof Eviction, $Other?->result instanceof LogicException, $Fake->list(), array_slice($Operations, $baseline), measure()], true)
+         );
 
          // # A request destroyed while its parts wait: its generation settles, its Fiber is collected
          $Fake->delay('UploadPart', 3.0);

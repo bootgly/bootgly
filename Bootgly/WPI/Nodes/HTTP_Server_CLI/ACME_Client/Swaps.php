@@ -59,6 +59,7 @@ use function scandir;
 use function sort;
 use function str_contains;
 use function str_ends_with;
+use function str_repeat;
 use function str_starts_with;
 use function stream_get_contents;
 use function strlen;
@@ -1022,24 +1023,24 @@ final class Swaps
       if (
          is_resource($Handle) === false
          || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1
-         || ftruncate($Handle, 0) === false
-         || rewind($Handle) === false
+         || @ftruncate($Handle, 0) === false
+         || @rewind($Handle) === false
       ) {
          return false;
       }
 
       $offset = 0;
       while ($offset < 64) {
-         $written = fwrite($Handle, substr($token, $offset));
+         $written = @fwrite($Handle, substr($token, $offset));
          if ($written === false || $written === 0) {
             return false;
          }
          $offset += $written;
       }
 
-      return fflush($Handle)
-         && (!function_exists('fsync') || fsync($Handle))
-         && rewind($Handle);
+      return @fflush($Handle)
+         && (!function_exists('fsync') || @fsync($Handle))
+         && @rewind($Handle);
    }
 
    /** Read one exact ownership token from an open lease. */
@@ -1430,6 +1431,50 @@ final class Swaps
       }
    }
 
+   /**
+    * Whether this namespace can currently accept a write, distinguishing an
+    * unwritable/full rendezvous store from silent or wedged workers.
+    */
+   public function probe (): bool
+   {
+      if ($this->enter(false) === false || $this->validate($this->path) === false) {
+         return false;
+      }
+
+      try {
+         $temporary = "{$this->path}.probe-" . bin2hex(random_bytes(8)) . '.tmp';
+      }
+      catch (Throwable) {
+         return false;
+      }
+
+      $previousMask = umask(0077);
+      try {
+         $Handle = @fopen($temporary, 'x+b');
+      }
+      finally {
+         umask($previousMask);
+      }
+      if ($Handle === false) {
+         return false;
+      }
+
+      $payload = str_repeat('1', 512);
+      $ok = false;
+      try {
+         $ok = @fwrite($Handle, $payload) === 512
+            && @fflush($Handle)
+            && (!function_exists('fsync') || @fsync($Handle));
+      }
+      finally {
+         fclose($Handle);
+         @unlink($temporary);
+      }
+
+      // :
+      return $ok;
+   }
+
    /** @param array<string,mixed> $record */
    private function write (string $file, array $record): bool
    {
@@ -1449,7 +1494,7 @@ final class Swaps
          }
       }
       // @phpstan-ignore identical.alwaysFalse (intentional post-mkdir TOCTOU recheck)
-      if ($this->validate($directory) === false || chmod($directory, 0700) === false) {
+      if ($this->validate($directory) === false || @chmod($directory, 0700) === false) {
          return false;
       }
 
@@ -1471,37 +1516,39 @@ final class Swaps
       if ($Handle === false) {
          return false;
       }
-      $written = false;
+      $committed = false;
       try {
-         $length = strlen($JSON);
-         $offset = 0;
-         while ($offset < $length) {
-            $bytes = fwrite($Handle, substr($JSON, $offset));
-            if ($bytes === false || $bytes === 0) {
-               break;
+         $written = false;
+         try {
+            $length = strlen($JSON);
+            $offset = 0;
+            while ($offset < $length) {
+               $bytes = @fwrite($Handle, substr($JSON, $offset));
+               if ($bytes === false || $bytes === 0) {
+                  break;
+               }
+               $offset += $bytes;
             }
-            $offset += $bytes;
+            $written = $offset === $length
+               && @fflush($Handle)
+               && (!function_exists('fsync') || @fsync($Handle));
          }
-         $written = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+         finally {
+            fclose($Handle);
+         }
+
+         if ($written && @rename($temporary, $file)) {
+            $committed = true;
+         }
       }
       finally {
-         fclose($Handle);
-         if ($written === false) {
+         if ($committed === false) {
             @unlink($temporary);
          }
       }
 
-      if ($written === false) {
-         return false;
-      }
-      if (rename($temporary, $file) === false) {
-         @unlink($temporary);
-         return false;
-      }
-
-      return true;
+      // :
+      return $committed;
    }
 
    /** @return null|array<string,mixed> */
@@ -1515,7 +1562,7 @@ final class Swaps
       ) {
          return null;
       }
-      $JSON = file_get_contents($file, false, null, 0, 65537);
+      $JSON = @file_get_contents($file, false, null, 0, 65537);
       if (is_string($JSON) === false || strlen($JSON) > 65536) {
          return null;
       }

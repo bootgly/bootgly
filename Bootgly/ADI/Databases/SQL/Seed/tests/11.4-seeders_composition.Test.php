@@ -74,7 +74,7 @@ PHP;
 
       // # The order the queries reach the wire
 
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-composition-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-composition-' . uniqid('', true);
       $Database = new RecordingSQL;
       $Runner = new Runner($Database, $path, "{$path}.lock");
 
@@ -121,7 +121,7 @@ PHP;
          return;
       }
 
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-composition-live-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-composition-live-' . uniqid('', true);
       $Live = new SQL(['driver' => 'sqlite', 'database' => ':memory:', 'timeout' => 5.0]);
 
       try {

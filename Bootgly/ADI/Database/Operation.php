@@ -44,7 +44,7 @@ class Operation
    public null|Driver $Protocol = null;
    public OperationStates $state = OperationStates::Pending;
    public private(set) null|Readiness $Readiness = null;
-   public private(set) null|Result $Result = null;
+   public protected(set) null|Result $Result = null;
    public private(set) null|string $error = null;
    public private(set) bool $finished = false;
    /** Keep the assigned pool connection reserved after this operation completes. */
@@ -75,6 +75,8 @@ class Operation
 
    // * Metadata
    public private(set) float $deadline;
+   /** Monotonic retry counter incremented by `retry()`. */
+   public private(set) int $attempts = 0;
    /** Another pool may still run it, should it fail. */
    public bool $retriable {
       get => $this->FallbackPool !== null
@@ -175,6 +177,7 @@ class Operation
       $this->quarantine = false;
       $this->state = OperationStates::Pending;
       $this->deadline = $this->timeout > 0.0 ? microtime(true) + $this->timeout : 0.0;
+      $this->attempts++;
 
       return $this;
    }

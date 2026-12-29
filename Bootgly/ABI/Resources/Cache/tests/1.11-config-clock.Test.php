@@ -41,7 +41,7 @@ return new Test(
       // ! APCu and Redis are left out on purpose: they expire entries on their
       //   own (server) clock, which no Config Clock can move
       $drivers = ['memory', 'file'];
-      if (extension_loaded('sysvshm') && extension_loaded('sysvsem')) {
+      if (extension_loaded('shmop') && extension_loaded('sysvsem')) {
          $drivers[] = 'shared';
       }
 

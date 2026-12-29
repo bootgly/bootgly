@@ -70,5 +70,21 @@ return new Suite(
       '1.17-project-isolation',
       '5.10-shared-project-isolation',
       '1.18-config-root-and-warn',
+      // # 1.6.0: Shared keeps raw bytes (ext-shmop), decoded under the allow-list
+      '5.11-shared-segment-format',
+      '5.12-shared-killed-writer',
+      '5.13-shared-format-switch',
+      '5.14-shared-prefix-scope',
+      '7.8-security-enum-autoload',
+      '7.9-security-shared-corrupt-bytes',
+      '5.15-shared-lock-lifecycle',
+      '5.16-shared-decode-unlocked',
+      '5.17-shared-known-records',
+      // # 1.6.0: a class that was not declared is a miss inside private state too
+      '7.10-security-refused-nested',
+      // # 1.6.0: native Redis lane drops stale idle sockets before writing the next command
+      '5.18-redis-stale-socket-reconnect',
+      // # 1.6.0: Cache::__construct() accepts an injected Driver without registry lookup
+      '5.19-custom-driver-injection',
    ]
 );

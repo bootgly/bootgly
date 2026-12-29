@@ -22,6 +22,7 @@ use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Results;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\ACI\Tests\Suites\Durations;
+use Bootgly\ACI\Tests\Suites\Retries;
 
 
 class Suites
@@ -51,12 +52,21 @@ class Suites
          return $this->Logger;
       }
    }
+   /**
+    * What this run runs again — the failed suites (`--retry`) and the failed
+    * cases that ask for it (`Test->retry`) — `null` when it runs nothing twice.
+    */
+   public null|Retries $Retries = null;
 
    // * Metadata
    // # Status
    public int $failed;
    public int $passed;
    public int $skipped;
+   /** Suites that failed and then passed when what had failed ran again, alone — in none of the other counters. */
+   public int $flaky {
+      get => $this->Retries->recovered ?? 0;
+   }
    // # Stats
    public static int $count = 0;
    public int $total;
@@ -189,6 +199,8 @@ class Suites
       $failed = '@:error:' . $this->failed . ' failed @;';
       $skipped = '@:notice:' . $this->skipped . ' skipped @;';
       $passed = '@:success:' . $this->passed . ' passed @;';
+      // ? Named only when there is one
+      $flaky = $this->flaky > 0 ? ', @:notice:' . $this->flaky . ' flaky @;' : '';
       // # Stats
       $cases = '@:info:' . Assertions::$count . ' @;';
       $total = '@:info:' . $this->total . ' @;';
@@ -218,7 +230,7 @@ class Suites
       $this->Logger->log(debug: <<<TESTS
 
       @#white:============================================================ @;
-      @#white:Test Suites: @; {$failed}, {$skipped}, {$passed}
+      @#white:Test Suites: @; {$failed}, {$skipped}, {$passed}{$flaky}
       @#white:# of Test Suites: @; {$total}
       @#white:# of Test Cases: @; {$cases}
       @#white:Total Duration: @; {$duration}

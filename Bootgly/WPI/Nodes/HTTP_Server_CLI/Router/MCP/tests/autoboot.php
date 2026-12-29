@@ -26,6 +26,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 
 
 /**
@@ -42,7 +43,8 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -80,9 +82,19 @@ return new Suite(
          $scope = BOOTGLY_WORKING_DIR;
       }
       $EUID = function_exists('posix_geteuid') === true ? (string) posix_geteuid() : '';
-      $Segments = [0x4d435053 => 16_777_216, 0x4d435054 => 32_768, 0x4d435055 => 32_768, 0x4d435056 => 8_192];
-      foreach ([[0x4d435054, 'mcp-spec-1.11:'], [0x4d435055, 'mcp-spec-1.12:'], [0x4d435053, 'mcp-spec-1.29-refuse:']] as [$filled, $prefix]) {
-         $stampSegment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$EUID}\0shared\0{$filled}\0{$prefix}") & 0x7fffffff;
+      $Segments = [
+         Segments::derive() => 16_777_216,
+         Segments::derive(Segments::CAPACITY) => 32_768,
+         Segments::derive(Segments::STREAMS) => 32_768,
+         Segments::derive(Segments::REFUSAL) => 8_192,
+      ];
+      $filled = [
+         [Segments::derive(Segments::CAPACITY), 'mcp-spec-1.11:'],
+         [Segments::derive(Segments::STREAMS), 'mcp-spec-1.12:'],
+         [Segments::derive(), 'mcp-spec-1.29-refuse:'],
+      ];
+      foreach ($filled as [$segment, $prefix]) {
+         $stampSegment = crc32("bootgly.mcp.sweeps\0{$scope}\0{$EUID}\0shared\0{$segment}\0{$prefix}") & 0x7fffffff;
          $Segments[$stampSegment > 0 ? $stampSegment : 1] = 65_536;
       }
       foreach ($Segments as $segment => $size) {
@@ -156,5 +168,7 @@ return new Suite(
       '1.37-identity_rows',
       // # 1.5.0: project and EUID isolation for default MCP session/stamp stores
       '1.38-project_isolation',
+      // # 1.6.0: Eviction stops a JSON-RPC/MCP batch without running later calls or calling Reporter
+      '1.39-eviction_batch',
    ]
 );

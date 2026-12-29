@@ -110,5 +110,23 @@ return new Suite(
       '13.2-project-queue-and-startup-units',
       // # 1.5.0: end-to-end two-project kit isolation across all 9 acceptance criteria
       '14.1-multi-project-isolation-e2e',
+      // # test: the runners a run starts keep the prepend file and the trace arguments it was given
+      '12.3-test-command-settings',
+      // # 1.6.0: test --retry=N, a failed suite again, alone — or a case that declares it
+      '12.4-test-command-retry',
+      '12.5-test-command-retry-processes',
+      '12.6-test-command-retry-declared',
+      // # 1.6.0: test: a signal to the launcher of an agent's run ends the whole run
+      '12.7-test-command-launcher',
+      // # 1.6.0: test: a serial run ends what its suites left
+      '12.8-test-command-leftovers',
+      // # 1.6.0: Phase 9 — queue list over DB/unsupported drivers, migrate/seed fixes & --template generator
+      '13.3-queue-list-and-migrate-fixes',
+      // # 1.6.0: Phase 11d — lint check extra path refusal (SYN-14/CMD-38), narrowed stale scoping (SYN-13), Rules::Relaxations
+      '10.6-lint-relaxations-and-guards',
+      // # 1.6.0: SQL lock permission STDERR, honest seed --dry-run, and ScheduleCommand job failure logging
+      '13.4-sql-lock-dryrun-and-schedule-failed',
+      // # 1.6.0: ScheduleCommand logs exception class, file, and line with redaction/escaping (even on empty message)
+      '5.3-schedule-error-context',
    ]
 );

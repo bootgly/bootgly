@@ -27,6 +27,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -56,7 +57,7 @@ $Server = new RPC\MCP(
       return ['content' => [['type' => 'text', 'text' => 'done']], 'isError' => false];
    }
 );
-$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435333, 'prefix' => 'mcp-spec-1.33:']), timeout: 1);
+$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.33:']), timeout: 1);
 // ! The server's log, tapped into a file both processes know
 $directory = Temporaries::reserve('mcp-spec-timeout-answer');
 $log = "{$directory}/server.log";

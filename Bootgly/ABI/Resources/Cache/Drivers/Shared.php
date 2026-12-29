@@ -13,16 +13,15 @@ namespace Bootgly\ABI\Resources\Cache\Drivers;
 
 use const FILE_IGNORE_NEW_LINES;
 use const FILE_SKIP_EMPTY_LINES;
-use function array_key_exists;
-use function array_key_first;
-use function array_keys;
-use function count;
+use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 use function crc32;
 use function extension_loaded;
 use function file;
 use function function_exists;
-use function in_array;
+use function getmypid;
 use function is_array;
+use function is_bool;
 use function is_int;
 use function is_readable;
 use function is_string;
@@ -34,138 +33,129 @@ use function sem_get;
 use function sem_release;
 use function sem_remove;
 use function serialize;
-use function shm_attach;
-use function shm_detach;
-use function shm_get_var;
-use function shm_has_var;
-use function shm_put_var;
-use function shm_remove;
-use function shm_remove_var;
-use function str_repeat;
+use function shmop_delete;
+use function shmop_open;
+use function shmop_size;
+use function str_starts_with;
+use function strcmp;
+use function strlen;
+use function strpos;
 use function trim;
+use Closure;
 use RuntimeException;
 use SysvSemaphore;
-use SysvSharedMemory;
 use Throwable;
 
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Cache\Atomic;
 use Bootgly\ABI\Resources\Cache\Driver;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Record;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
 
 
 /**
  * Shared-memory cache driver (per-host, cross-worker).
  *
- * Backed by a System V shared-memory segment (sysvshm) guarded by a System V
- * semaphore (sysvsem): every forked worker on the host sees the same data, so
- * this is the canonical shared backend for the multi-worker rate limiter.
- * increment() is atomic under the semaphore. A reserved index var enumerates
- * live keys for clear()/purge(); the index is touched only on key creation and
- * deletion, never on plain increments, keeping the hot path cheap.
+ * Backed by a System V shared-memory segment read and written as raw bytes
+ * (ext-shmop), guarded by a System V semaphore (ext-sysvsem): every forked
+ * worker on the host sees the same data, so this is the canonical shared
+ * backend for the multi-worker rate limiter. `increment()` is atomic under the
+ * semaphore. The segment is fixed-size, so Redis remains the choice for
+ * unbounded caches.
  *
- * crc32(key) selects a compact shared-memory slot, while the full key identifies
- * a record inside that slot. Non-colliding slots retain the single-record hot
- * path; a real collision promotes the slot to a full-key bucket so reads,
- * writes, counters, deletion, expiry and tag invalidation remain independent.
- * Reads hold the semaphore because the SysV variable table is mutated in-place.
- * The segment is fixed-size, so Redis remains the choice for unbounded caches.
+ * `Segment` owns the format: a hash index over blocks of memory, where the full
+ * key identifies a record, so two keys never share one. This class owns what
+ * the cache means — the lock, the clock, expiry, the values.
  *
- * **Deserialization caveat.** Records are kept as opaque strings so this
- * driver's own writes can never carry an object graph, and reads are decoded
- * under `Config::$classes`. That is defence in depth, not containment:
- * `shm_get_var()` reconstructs whatever the segment holds before any code here
- * runs, and ext-sysvshm exposes no read that does not. A process able to write
- * the segment can still fire a planted `__wakeup`/`__destruct`. The boundary is
- * the segment's `permissions` (default `0600`) — keep it there.
+ * **The bytes are not trusted.** Another process of the same user can write the
+ * segment. Its bytes are bounds-checked and handed to `decode()`, so nothing is
+ * rebuilt from them that `Config::$classes` does not name — an enum included —
+ * and a corrupt structure empties the segment. What such a process can still do
+ * is to change or remove the values themselves: keep `permissions` at `0600`.
+ *
+ * **The lock is held for bounded work.** `purge()`, `invalidate()`, `clear()`
+ * under a prefix and the automatic reclaim of `increment()` visit the whole
+ * segment, but a few hundred records per lock: another worker waits for those.
+ * No value is decoded under it either: that can run application code, which may
+ * use this very cache.
  */
 class Shared extends Driver implements Atomic
 {
-   private const int BUCKET_VERSION = 1;
-   /**
-    * Base key (just past the crc32 range) for the sharded live-key index.
-    * The index is split across INDEX_BUCKETS vars keyed INDEX_BAND + (id % N),
-    * so creating or deleting a key rewrites only one small bucket instead of
-    * the whole key set — turning an O(N) hot path into O(N / INDEX_BUCKETS).
-    */
-   private const int INDEX_BAND = 4294967296;
-   private const int INDEX_BUCKETS = 256;
-   /**
-    * Key band (outside the crc32 + index range) separating tag sets from values.
-    */
-   private const int TAG_BAND = 8589934592;
+   use Redactable;
+
+
+   /** An enum obeys `Config::$classes` in this format, loaded or not. */
+   protected const bool ENUMS = false;
    /** Internal RuntimeException code identifying fixed-segment capacity. */
    private const int CAPACITY_ERROR = 1;
-   /**
-    * Base variable id for the record-format marker. Sits above every band the
-    * driver derives from a key hash, so it can never collide with a record.
-    */
-   private const int FORMAT_BAND = 12884901888;
-   /**
-    * Current stored-record format. Bump it whenever the representation changes:
-    * a segment that does not carry this exact marker is discarded on attach.
-    *
-    * The version is part of the marker's ID rather than its value, so telling
-    * the formats apart is a `shm_has_var()` and never a read. Reading it would
-    * mean deserializing a variable an attacker can write — the check meant to
-    * decide whether the segment is trustworthy would be the thing that fires a
-    * planted destructor.
-    */
-   private const int FORMAT = 2;
-   /**
-    * Dedicated variable id for `probe()`'s non-destructive write+remove check.
-    * Sits above `FORMAT_BAND` and every hash/index/tag band so it can never
-    * collide with live entries, tags, index buckets or the format marker.
-    */
-   private const int PROBE_BAND = 17179869184;
+   /** Times the pair is attached again when another process removes it meanwhile. */
+   private const int ATTEMPTS = 16;
+   /** Longest value whose bytes are kept to spare decoding them again. */
+   private const int PROOF = 4096;
 
    // * Metadata
-   /** @var array<int,int> Last automatic reclaim tick per segment in this worker. */
+   /** @var array<int,int> Last complete reclaim tick per segment in this worker. */
    private static array $reclaimed = [];
-   private SysvSharedMemory $Segment;
-   private SysvSemaphore $Semaphore;
-   private int $segment;
    /**
-    * Current Unix timestamp, in whole seconds, from the configured Clock.
+    * The semaphore of each key, one for the whole process.
+    *
+    * PHP counts who uses a semaphore, 32,767 at most over all processes. With no
+    * auto release only the end of the process lowers that count, and past its end
+    * `sem_get()` waits for ever: so a cache never takes a handle of its own.
+    *
+    * @var array<int,SysvSemaphore>
     */
-   private int $now {
-      get => $this->Config->Clock->time;
-   }
+   private static array $Semaphores = [];
+   /** Process that took them: a fork inherits them, uncounted. */
+   private static int $owner = 0;
+   private Segment $Segment;
+   private SysvSemaphore $Semaphore;
+   /** The SysV key, as the 32 signed bits the kernel keeps. */
+   private int $segment;
+   /** Process that attached: a fork inherits the handles, and must not use them. */
+   private int $PID = 0;
+   /** The bytes this object decoded last with success, when they are few. */
+   #[Secret]
+   private null|string $proven = null;
 
 
    public function fetch (string $key): mixed
    {
-      $this->attach();
-
-      $id = crc32($key);
-
-      // ! Reads must hold the semaphore: a concurrent shm_put_var /
-      //   shm_remove_var from another worker mutates the segment's variable
-      //   table mid-read, making shm_get_var fail with corrupted data.
-      sem_acquire($this->Semaphore);
+      $this->lock();
       try {
-         // ?
-         if (shm_has_var($this->Segment, $id) === false) {
+         $Record = $this->Segment->find($key);
+         // ? Missing, or expired (lazy — purge() reclaims space)
+         if ($Record === null || $Record->deadline <= $this->Config->Clock->time) {
             return null;
          }
+         // ?:
+         if ($Record->integer) {
+            return $Record->value;
+         }
 
-         $stored = $this->load($id);
+         $bytes = $this->Segment->extract($Record);
       }
       finally {
          sem_release($this->Semaphore);
       }
 
-      // ? Missing or expired (lazy — purge() reclaims space)
-      $record = $this->find($stored, $key);
-      if ($record === null) {
-         return null;
-      }
-      $expiry = $record['e'];
-      if ($expiry !== 0 && $expiry <= $this->now) {
+      // ? Corrupt
+      if ($bytes === null) {
          return null;
       }
 
+      // @ With the lock released: it can run application code
+      // ! `restore()`, without its call: this is the path of every hit
+      $value = $this->decode($bytes);
+      if ($value === false && $bytes !== 'b:0;') {
+         return null;
+      }
+      $this->proven = strlen($bytes) <= self::PROOF ? $bytes : null;
+
       // :
-      return $record['v'] ?? null;
+      return $value;
    }
 
    /**
@@ -191,57 +181,34 @@ class Shared extends Driver implements Atomic
       array $tags = [],
    ): bool
    {
-      return $this->persist($key, $value, $TTL, $tags, false, $expected);
+      // ! Outside the lock: it can run application code, and throw
+      $bytes = is_int($value) ? $value : serialize($value);
+
+      return $this->alter($key, $expected, $bytes, $TTL, $tags === [] ? '' : Segment::join($tags));
    }
 
    /**
     * @param array<int,string> $tags
+    * @param bool $create Whether a live record refuses the write.
     */
-   private function persist (
-      string $key,
-      mixed $value,
-      int $TTL,
-      array $tags,
-      null|bool $create = null,
-      mixed $expected = null,
-   ): bool
+   private function persist (string $key, mixed $value, int $TTL, array $tags, bool $create = false): bool
    {
-      $this->attach();
+      // ! Outside the lock: it can run application code, and throw
+      $bytes = is_int($value) ? $value : serialize($value);
+      $list = $tags === [] ? '' : Segment::join($tags);
 
-      $id = crc32($key);
-
-      if (sem_acquire($this->Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
-      }
+      $this->lock();
       try {
-         $now = $this->now;
+         $now = $this->Config->Clock->time;
          $expiry = $TTL > 0 ? $now + $TTL : 0;
-         $existed = shm_has_var($this->Segment, $id);
-         $stored = $existed === true
-            ? $this->load($id)
-            : null;
-         $current = $this->find($stored, $key);
-         $live = $current !== null
-            && ($current['e'] === 0 || $current['e'] > $now);
-         if (
-            ($create === true && $live)
-            || (
-               $create === false
-               && ($live === false || $current['v'] !== $expected)
-            )
-         ) {
+         $Record = $this->Segment->find($key);
+         // ?
+         if ($create && $Record !== null && $Record->deadline > $now) {
             return false;
          }
 
-         $record = ['e' => $expiry, 'v' => $value, 't' => $tags];
-         $this->put($id, $this->write($stored, $key, $record));
-
-         if ($existed === false) {
-            $this->track($id);
-         }
-
-         foreach ($tags as $tag) {
-            $this->bind($tag, $id);
+         if ($this->Segment->write($key, $this->measure($key), $list, $bytes, $expiry, $Record) === false) {
+            throw $this->exhaust($key);
          }
       }
       finally {
@@ -253,98 +220,59 @@ class Shared extends Driver implements Atomic
 
    public function evict (string $key, mixed $expected): bool
    {
-      $this->attach();
-
-      $id = crc32($key);
-
-      if (sem_acquire($this->Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
-      }
-      try {
-         $now = $this->now;
-         if (shm_has_var($this->Segment, $id) === false) {
-            return false;
-         }
-
-         $stored = $this->load($id);
-         $record = $this->find($stored, $key);
-         if (
-            $record === null
-            || ($record['e'] !== 0 && $record['e'] <= $now)
-            || $record['v'] !== $expected
-         ) {
-            return false;
-         }
-
-         $updated = $this->erase($stored, $key);
-         if ($updated === null) {
-            $this->drop($id);
-            $this->untrack($id);
-         }
-         else {
-            $this->put($id, $updated);
-         }
-      }
-      finally {
-         sem_release($this->Semaphore);
-      }
-
-      return true;
+      return $this->alter($key, $expected, null);
    }
 
    public function renew (string $key, int $TTL = 0): bool
    {
-      $this->attach();
+      $judged = null;
 
-      $id = crc32($key);
+      // @@ As in `alter()`: judged with the lock released, changed under it
+      while (true) {
+         $this->lock();
+         try {
+            $now = $this->Config->Clock->time;
+            $Record = $this->Segment->find($key);
+            // ? Missing or expired
+            if ($Record === null || $Record->deadline <= $now) {
+               return false;
+            }
 
-      if (sem_acquire($this->Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
-      }
-      try {
-         $now = $this->now;
-         if (shm_has_var($this->Segment, $id) === false) {
+            $bytes = $Record->integer ? null : $this->Segment->extract($Record);
+            // ?:
+            if (
+               $Record->integer
+               || (
+                  $bytes !== null
+                  // ! `strcmp()`: on a large value it costs a small part of `===`
+                  && ($judged === null ? $this->recall($bytes) : strcmp($bytes, $judged) === 0)
+               )
+            ) {
+               $this->Segment->renew($Record, $TTL > 0 ? $now + $TTL : 0);
+
+               return true;
+            }
+         }
+         finally {
+            sem_release($this->Semaphore);
+         }
+
+         // ? Corrupt, or a value this cache cannot decode: a miss here too
+         if ($bytes === null || $this->prove($bytes) === false) {
             return false;
          }
 
-         $stored = $this->load($id);
-         $record = $this->find($stored, $key);
-         if (
-            $record === null
-            || ($record['e'] !== 0 && $record['e'] <= $now)
-         ) {
-            return false;
-         }
-
-         $record['e'] = $TTL > 0 ? $now + $TTL : 0;
-         $this->put($id, $this->write($stored, $key, $record));
+         $judged = $bytes;
       }
-      finally {
-         sem_release($this->Semaphore);
-      }
-
-      return true;
    }
 
    public function delete (string $key): bool
    {
-      $this->attach();
-
-      $id = crc32($key);
-
-      sem_acquire($this->Semaphore);
+      $this->lock();
       try {
-         if (shm_has_var($this->Segment, $id) === true) {
-            $stored = $this->load($id);
-            $updated = $this->erase($stored, $key);
-
-            if ($updated === null) {
-               $this->drop($id);
-               $this->untrack($id);
-            }
-            else {
-               $this->put($id, $updated);
-            }
+         $Record = $this->Segment->find($key, false);
+         if ($Record !== null) {
+            $this->Segment->remove($Record);
          }
       }
       finally {
@@ -354,247 +282,138 @@ class Shared extends Driver implements Atomic
       return true;
    }
 
+   /**
+    * Remove every key under this cache's prefix.
+    *
+    * A cache with an empty prefix empties the whole segment. Under a prefix the
+    * segment is visited in batches: a key another worker stores meanwhile may
+    * stay, as one stored right after would.
+    */
    public function clear (): bool
    {
-      $this->attach();
-
-      sem_acquire($this->Semaphore);
-      try {
-         for ($b = 0; $b < self::INDEX_BUCKETS; $b++) {
-            $bucketId = self::INDEX_BAND + $b;
-            if (shm_has_var($this->Segment, $bucketId) === false) {
-               continue;
-            }
-
-            $bucket = $this->load($bucketId);
-            if (is_array($bucket) === true) {
-               foreach (array_keys($bucket) as $id) {
-                  $id = (int) $id;
-                  if (shm_has_var($this->Segment, $id) === true) {
-                     $this->drop($id);
-                  }
-               }
-            }
-
-            $this->drop($bucketId);
+      $prefix = $this->Config->prefix;
+      // ?: The whole store
+      if ($prefix === '') {
+         $this->lock();
+         try {
+            $this->Segment->format();
          }
+         finally {
+            sem_release($this->Semaphore);
+         }
+
+         return true;
       }
-      finally {
-         sem_release($this->Semaphore);
-      }
+
+      $this->sweep($prefix);
 
       return true;
    }
 
    public function check (string $key): bool
    {
-      $this->attach();
-
-      $id = crc32($key);
-
-      // ! Locked read — see fetch()
-      sem_acquire($this->Semaphore);
+      $this->lock();
       try {
-         // ?
-         if (shm_has_var($this->Segment, $id) === false) {
+         $Record = $this->Segment->find($key);
+         if ($Record === null || $Record->deadline <= $this->Config->Clock->time) {
             return false;
          }
+         // ?:
+         if ($Record->integer) {
+            return true;
+         }
 
-         $stored = $this->load($id);
+         $bytes = $this->Segment->extract($Record);
       }
       finally {
          sem_release($this->Semaphore);
       }
 
-      $record = $this->find($stored, $key);
-      if ($record === null) {
-         return false;
-      }
-      $expiry = $record['e'];
-
-      // :
-      return $expiry === 0 || $expiry > $this->now;
+      // : A value this cache cannot decode is a miss here too
+      return $bytes !== null && $this->prove($bytes);
    }
 
+   /**
+    * Atomically increase an integer counter (see `Driver::increment()`).
+    *
+    * When the segment is full, the expired records of all caches in it are
+    * removed until the counter fits. A result past the integer range stays at
+    * its end instead of wrapping.
+    *
+    * @throws RuntimeException When the segment is full of live records.
+    */
    public function increment (string $key, int $by = 1, int $TTL = 0): int
    {
-      $this->attach();
-
-      if (sem_acquire($this->Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
+      $value = $this->advance($key, $by, $TTL);
+      if ($value !== null) {
+         return $value;
       }
-      try {
-         $now = $this->now;
-         try {
-            return $this->advance($key, $by, $TTL, $now);
-         }
-         catch (RuntimeException $Exception) {
-            if ($Exception->getCode() !== self::CAPACITY_ERROR) {
-               throw $Exception;
-            }
 
-            // ! Reclaim only after proven capacity pressure. Stamp before the
-            //   O(N) sweep so one hostile full segment can trigger at most one
-            //   scan per clock tick in each worker, even when nothing expired.
-            $now = $this->now;
-            if ((self::$reclaimed[$this->segment] ?? null) === $now) {
-               throw $Exception;
-            }
-            self::$reclaimed[$this->segment] = $now;
+      // ! Reclaim only after proven capacity pressure. Each attempt reads the
+      //   counter and the clock again, so shared state another worker changed
+      //   meanwhile is never overwritten, and a short window cannot get an
+      //   expiry already elapsed.
+      $value = $this->reclaim(
+         fn (bool $resume): null|int => $this->advance($key, $by, $TTL, $resume)
+      );
 
-            if ($this->reclaim($now) < 1) {
-               throw $Exception;
-            }
-
-            // @ The failed mutation was rolled back before reclaim(). Re-read
-            //   shared state and execute it once, so collision buckets or
-            //   index cleanup cannot be overwritten by a stale serialized value.
-            //   Re-sample after the O(N) sweep so a short window cannot receive
-            //   an expiry timestamp that already elapsed while the lock was held.
-            return $this->advance($key, $by, $TTL, $this->now);
-         }
-      }
-      finally {
-         sem_release($this->Semaphore);
-      }
+      // :
+      return $value ?? throw $this->exhaust($key);
    }
 
    public function remain (string $key): int
    {
-      $this->attach();
-
-      $now = $this->now;
-      $id = crc32($key);
-
-      // ! Locked read — see fetch()
-      sem_acquire($this->Semaphore);
+      $this->lock();
       try {
-         // ?
-         if (shm_has_var($this->Segment, $id) === false) {
+         $now = $this->Config->Clock->time;
+         $Record = $this->Segment->find($key);
+         // ? Missing or expired
+         if ($Record === null || $Record->deadline <= $now) {
             return -2;
          }
 
-         $stored = $this->load($id);
+         $deadline = $Record->deadline;
+         $integer = $Record->integer;
+         $bytes = $integer ? '' : $this->Segment->extract($Record);
       }
       finally {
          sem_release($this->Semaphore);
       }
 
-      $record = $this->find($stored, $key);
-      if ($record === null) {
+      // ? A value this cache cannot decode is a miss here too
+      if ($integer === false && ($bytes === null || $this->prove($bytes) === false)) {
          return -2;
       }
 
-      $expiry = $record['e'];
-      // ?: No expiry
-      if ($expiry === 0) {
-         return -1;
-      }
-      // ? Expired
-      if ($expiry <= $now) {
-         return -2;
-      }
-
-      // :
-      return $expiry - $now;
+      // : -1 when it never expires
+      return $deadline === PHP_INT_MAX ? -1 : $deadline - $now;
    }
 
+   /**
+    * Remove every key a cache of this same prefix stored under a tag.
+    *
+    * The segment is visited in batches, as by `clear()`.
+    */
    public function invalidate (string $tag): bool
    {
-      $this->attach();
-
-      $tagId = self::TAG_BAND + crc32($tag);
-
-      sem_acquire($this->Semaphore);
-      try {
-         if (shm_has_var($this->Segment, $tagId) === true) {
-            $storedTags = $this->load($tagId);
-            $tagBuckets = null;
-            if (
-               is_array($storedTags) === true
-               && ($storedTags['b'] ?? null) === self::BUCKET_VERSION
-               && is_array($storedTags['t'] ?? null) === true
-            ) {
-               $tagBuckets = $storedTags['t'];
-               $memberSet = $tagBuckets[$tag] ?? [];
-               $members = is_array($memberSet) === true
-                  ? array_keys($memberSet)
-                  : [];
-            }
-            else {
-               // @ Legacy tag records stored a plain list of value-slot ids.
-               $members = is_array($storedTags) === true ? $storedTags : [];
-            }
-
-            foreach ($members as $member) {
-               // ? Member ids are always integers
-               if (
-                  is_int($member) === false
-                  || shm_has_var($this->Segment, $member) === false
-               ) {
-                  continue;
-               }
-
-               $stored = $this->load($member);
-               $records = $this->expand($stored);
-               foreach ($records as $key => $record) {
-                  $tags = $record['t'] ?? null;
-                  // @ A record without tag metadata is a legacy single-value
-                  //   entry referenced by the legacy member list.
-                  if (is_array($tags) === false || in_array($tag, $tags, true) === true) {
-                     unset($records[$key]);
-                  }
-               }
-
-               $updated = $this->collapse($records);
-               if ($updated === null) {
-                  $this->drop($member);
-                  $this->untrack($member);
-               }
-               else {
-                  $this->put($member, $updated);
-               }
-            }
-
-            if ($tagBuckets !== null) {
-               unset($tagBuckets[$tag]);
-               if ($tagBuckets === []) {
-                  $this->untrack($tagId);
-                  $this->drop($tagId);
-               }
-               else {
-                  $this->put($tagId, [
-                     'b' => self::BUCKET_VERSION,
-                     't' => $tagBuckets,
-                  ]);
-               }
-            }
-            else {
-               $this->untrack($tagId);
-               $this->drop($tagId);
-            }
-         }
-      }
-      finally {
-         sem_release($this->Semaphore);
-      }
+      $this->sweep($this->Config->prefix, $tag);
 
       return true;
    }
 
+   /**
+    * Remove the expired records of every cache in the segment.
+    */
    public function purge (): int
    {
-      $this->attach();
-
-      sem_acquire($this->Semaphore);
-      try {
-         $now = $this->now;
-         $count = $this->reclaim($now);
-         self::$reclaimed[$this->segment] = $now;
+      $now = $this->Config->Clock->time;
+      [$count, $kept] = $this->sweep();
+      // ? What is left takes just the blocks that are not free: the count in the
+      //   header is right. Else it is spoiled, or somebody wrote meanwhile
+      if ($kept !== $this->Segment->blocks - $this->Segment->free) {
+         $this->recount();
       }
-      finally {
-         sem_release($this->Semaphore);
-      }
+      self::$reclaimed[$this->segment] = $now;
 
       return $count;
    }
@@ -602,57 +421,39 @@ class Shared extends Driver implements Atomic
    /**
     * Eagerly attach and verify the shared-memory segment, semaphore and capacity.
     *
-    * Performs a non-destructive write+remove of a small probe payload in
-    * `PROBE_BAND` under the semaphore so startup preflights surface missing
-    * extensions, SysV permission or ownership mismatches, attach failures and
-    * exhausted segments before serving live traffic. Attempts one `reclaim()`
-    * on capacity failure before throwing with `CAPACITY_ERROR`.
+    * Writes a small payload into free memory under the semaphore, and reads it
+    * back, so startup preflights surface missing extensions, SysV permission or
+    * ownership mismatches, attach failures and exhausted segments before serving
+    * live traffic. No record is created. Attempts one reclaim on capacity
+    * failure before throwing with `CAPACITY_ERROR`.
     *
     * @throws RuntimeException When extensions are missing, SysV attach/guard fails, or the segment has no writable capacity.
     */
    public function probe (): void
    {
-      $this->attach();
-
-      if (sem_acquire($this->Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
-      }
-
-      $payload = str_repeat('p', 64);
-      try {
-         // @ Remove any stale probe left behind by an abruptly killed process
-         if (shm_has_var($this->Segment, self::PROBE_BAND) === true) {
-            $this->drop(self::PROBE_BAND);
-         }
-
-         if ($this->commit(self::PROBE_BAND, $payload) === false) {
-            // @ Attempt one expired-entry reclaim before reporting exhaustion
-            $now = $this->now;
-            if ((self::$reclaimed[$this->segment] ?? null) === $now) {
-               throw new RuntimeException(
-                  'Shared-memory capacity exhausted during probe.',
-                  self::CAPACITY_ERROR,
-               );
-            }
-            self::$reclaimed[$this->segment] = $now;
-
-            if ($this->reclaim($now) < 1 || $this->commit(self::PROBE_BAND, $payload) === false) {
-               throw new RuntimeException(
-                  'Shared-memory capacity exhausted during probe.',
-                  self::CAPACITY_ERROR,
-               );
-            }
-         }
-      }
-      finally {
+      $attempt = function (bool $resume): null|int {
+         $this->lock();
          try {
-            if (shm_has_var($this->Segment, self::PROBE_BAND) === true) {
-               $this->drop(self::PROBE_BAND);
+            if ($resume) {
+               // ! Not straight into the call: PHP 8.5 has a tracing JIT that
+               //   ends the process there, once a hooked property is hot
+               $now = $this->Config->Clock->time;
+               $this->Segment->resume($now);
             }
+
+            return $this->Segment->probe() ? 1 : null;
          }
          finally {
             sem_release($this->Semaphore);
          }
+      };
+
+      // ? Remove what expired before reporting exhaustion
+      if ($attempt(false) === null && $this->reclaim($attempt) === null) {
+         throw new RuntimeException(
+            'Shared-memory capacity exhausted during probe.',
+            self::CAPACITY_ERROR,
+         );
       }
    }
 
@@ -660,7 +461,8 @@ class Shared extends Driver implements Atomic
     * Remove the shared-memory segment and semaphore from the host.
     *
     * Frees the OS resources for the whole host (not just this worker); a later
-    * operation re-attaches a fresh segment lazily.
+    * operation re-attaches a fresh segment lazily. The other workers find out
+    * under their next lock and move to that one too.
     */
    public function destroy (): bool
    {
@@ -670,10 +472,27 @@ class Shared extends Driver implements Atomic
       }
 
       $segment = $this->segment;
-      shm_remove($this->Segment);
-      sem_remove($this->Semaphore);
-      unset($this->Segment, $this->Semaphore, $this->segment);
-      unset(self::$reclaimed[$segment]);
+      try {
+         // ! With the lock held nobody is inside, and nobody can make the next
+         //   segment under this semaphore: who waits for it fails, and attaches
+         //   the next pair. When it is gone already, another process did this
+         if (@sem_acquire($this->Semaphore)) {
+            try {
+               if ($this->Segment->open() === false) {
+                  $this->Segment = $this->adopt($segment);
+               }
+               $this->Segment->destroy();
+            }
+            finally {
+               @sem_remove($this->Semaphore);
+            }
+         }
+      }
+      finally {
+         $this->detach();
+         unset($this->segment);
+         unset(self::$reclaimed[$segment]);
+      }
 
       return true;
    }
@@ -681,475 +500,478 @@ class Shared extends Driver implements Atomic
    // ---
 
    /**
-    * Find one full-key record in either the compact or collision-bucket form.
+    * Replace or remove a live record, when it holds the value expected.
     *
-    * @return null|array{e:int,v:mixed,t?:array<int,string>}
-    */
-   private function find (mixed $stored, string $key): null|array
-   {
-      if (is_array($stored) === false) {
-         return null;
-      }
-
-      if (($stored['k'] ?? null) === $key) {
-         return $this->normalize($stored);
-      }
-
-      if (
-         ($stored['b'] ?? null) !== self::BUCKET_VERSION
-         || is_array($stored['r'] ?? null) === false
-      ) {
-         return null;
-      }
-
-      $record = $stored['r'][$key] ?? null;
-
-      return is_array($record) === true
-         ? $this->normalize($record)
-         : null;
-   }
-
-   /**
-    * Write one full-key record without disturbing colliding records.
+    * A value is judged by its bytes when they are enough, and else by decoding
+    * it, with the lock released: the change is made under a second lock, and
+    * only if the record still holds the very bytes that were judged. If it does
+    * not, the new ones are judged.
     *
-    * @param array{e:int,v:mixed,t?:array<int,string>} $record
-    * @return array<string,mixed>
+    * @param null|int|string $bytes What `Segment->write()` takes; null removes
+    *    the record.
+    * @param string $list The tag list, as `Segment::join()` builds it.
     */
-   private function write (mixed $stored, string $key, array $record): array
+   private function alter (
+      string $key,
+      mixed $expected,
+      null|int|string $bytes,
+      int $TTL = 0,
+      string $list = '',
+   ): bool
    {
-      // ? `false` from load() means "this slot holds bytes this instance cannot
-      //   decode", not "this slot is free". Treating it as free replaces the
-      //   whole crc32 slot and takes every colliding neighbour with it — and
-      //   caches with different `classes` lists routinely share one segment,
-      //   so a neighbour being undecodable *here* is ordinary
-      if ($stored === false) {
-         throw new RuntimeException(
-            'Refusing to overwrite a shared-memory slot this cache cannot decode.'
-         );
-      }
+      // ! Outside the lock. Null: only a decoded value tells
+      $proven = self::weigh($expected) ? serialize($expected) : null;
 
-      $record = $this->normalize($record);
-      if (is_array($stored) === false) {
-         return $this->encode($key, $record);
-      }
+      // @@
+      while (true) {
+         $this->lock();
+         try {
+            $now = $this->Config->Clock->time;
+            $Record = $this->Segment->find($key, $bytes !== null);
+            // ? Missing or expired
+            if ($Record === null || $Record->deadline <= $now) {
+               return false;
+            }
 
-      $storedKey = $stored['k'] ?? null;
-      if (is_string($storedKey) === true) {
-         if ($storedKey === $key) {
-            return $this->encode($key, $record);
-         }
+            $stored = $Record->integer ? $Record->value : $this->Segment->extract($Record);
+            // ?: An integer needs no decode
+            if (is_int($stored) ? $stored === $expected : ($stored !== null && $stored === $proven)) {
+               if ($bytes === null) {
+                  $this->Segment->remove($Record);
+               }
+               else if (
+                  $this->Segment->write(
+                     $key,
+                     $this->measure($key),
+                     $list,
+                     $bytes,
+                     $TTL > 0 ? $now + $TTL : 0,
+                     $Record
+                  ) === false
+               ) {
+                  throw $this->exhaust($key);
+               }
 
-         return [
-            'b' => self::BUCKET_VERSION,
-            'r' => [
-               $storedKey => $this->normalize($stored),
-               $key => $record,
-            ],
-         ];
-      }
-
-      if (
-         ($stored['b'] ?? null) === self::BUCKET_VERSION
-         && is_array($stored['r'] ?? null) === true
-      ) {
-         $records = $stored['r'];
-         $records[$key] = $record;
-
-         return ['b' => self::BUCKET_VERSION, 'r' => $records];
-      }
-
-      return $this->encode($key, $record);
-   }
-
-   /**
-    * Remove one full-key record and retain every colliding neighbor.
-    *
-    * @return null|array<string,mixed>
-    */
-   private function erase (mixed $stored, string $key): null|array
-   {
-      // ? Same reasoning as write(): an undecodable slot is occupied, and
-      //   answering null here would drop it whole
-      if ($stored === false) {
-         throw new RuntimeException(
-            'Refusing to drop a shared-memory slot this cache cannot decode.'
-         );
-      }
-
-      if (is_array($stored) === false) {
-         return null;
-      }
-
-      if (is_string($stored['k'] ?? null) === true) {
-         return $stored['k'] === $key ? null : $stored;
-      }
-
-      if (
-         ($stored['b'] ?? null) !== self::BUCKET_VERSION
-         || is_array($stored['r'] ?? null) === false
-      ) {
-         return $stored;
-      }
-
-      if (array_key_exists($key, $stored['r']) === false) {
-         return $stored;
-      }
-
-      // ! Neighbors are normalized like every other expand → collapse path
-      $records = $this->expand($stored);
-      unset($records[$key]);
-
-      return $this->collapse($records);
-   }
-
-   /**
-    * Expand either storage form into records indexed by the complete key.
-    *
-    * @return array<int|string,array{e:int,v:mixed,t?:array<int,string>}>
-    */
-   private function expand (mixed $stored): array
-   {
-      if (is_array($stored) === false) {
-         return [];
-      }
-
-      $key = $stored['k'] ?? null;
-      if (is_string($key) === true) {
-         return [$key => $this->normalize($stored)];
-      }
-
-      if (
-         ($stored['b'] ?? null) !== self::BUCKET_VERSION
-         || is_array($stored['r'] ?? null) === false
-      ) {
-         return [];
-      }
-
-      $records = [];
-      foreach ($stored['r'] as $recordKey => $record) {
-         if (is_array($record) === true) {
-            $records[$recordKey] = $this->normalize($record);
-         }
-      }
-
-      return $records;
-   }
-
-   /**
-    * Collapse records back to the compact form when only one key remains.
-    *
-    * @param array<int|string,array{e:int,v:mixed,t?:array<int,string>}> $records
-    * @return null|array<string,mixed>
-    */
-   private function collapse (array $records): null|array
-   {
-      if ($records === []) {
-         return null;
-      }
-
-      if (count($records) === 1) {
-         $key = array_key_first($records);
-         $record = $records[$key];
-
-         return $this->encode((string) $key, $record);
-      }
-
-      return ['b' => self::BUCKET_VERSION, 'r' => $records];
-   }
-
-   /**
-    * Encode the non-colliding single-record hot path.
-    *
-    * @param array{e:int,v:mixed,t?:array<int,string>} $record
-    * @return array<string,mixed>
-    */
-   private function encode (string $key, array $record): array
-   {
-      $record = $this->normalize($record);
-      $stored = [
-         'k' => $key,
-         'e' => $record['e'],
-         'v' => $record['v'],
-      ];
-      if (array_key_exists('t', $record) === true) {
-         $stored['t'] = $record['t'];
-      }
-
-      return $stored;
-   }
-
-   /**
-    * Normalize a record loaded from shared memory, including legacy entries.
-    *
-    * @param array<mixed,mixed> $record
-    * @return array{e:int,v:mixed,t?:array<int,string>}
-    */
-   private function normalize (array $record): array
-   {
-      $expiry = $record['e'] ?? 0;
-      $normalized = [
-         'e' => is_int($expiry) === true ? $expiry : 0,
-         'v' => $record['v'] ?? null,
-      ];
-      $storedTags = $record['t'] ?? null;
-      if (is_array($storedTags) === true) {
-         $tags = [];
-         foreach ($storedTags as $tag) {
-            if (is_string($tag) === true) {
-               $tags[] = $tag;
+               return true;
             }
          }
-         $normalized['t'] = $tags;
-      }
+         finally {
+            sem_release($this->Semaphore);
+         }
 
-      return $normalized;
+         // ? Corrupt, or not the integer expected
+         if (is_string($stored) === false) {
+            return false;
+         }
+         $value = $this->restore($stored);
+         // ? A value this cache cannot decode is a miss here too
+         if ($value !== $expected || ($value === null && $this->prove($stored) === false)) {
+            return false;
+         }
+
+         $proven = $stored;
+      }
    }
 
    /**
-    * Lazily attach the shared-memory segment and semaphore.
+    * Whether the bytes of a value are enough to tell it from any other.
+    *
+    * Text, booleans, null, and arrays of those and of integers, a few levels
+    * deep: what has the same bytes is identical, and it always decodes. Not so
+    * an object, which is identical to itself alone, nor `NAN`, to nothing.
     */
-   private function attach (): void
+   private static function weigh (mixed $value, int $levels = 8): bool
    {
-      // ?: Already attached
-      if (isset($this->Segment) === true) {
+      // ?:
+      if (is_array($value) === false) {
+         return is_string($value) || is_int($value) || is_bool($value) || $value === null;
+      }
+
+      // @@
+      foreach ($value as $item) {
+         if (
+            is_string($item) === false
+            && is_int($item) === false
+            && ($levels === 0 || self::weigh($item, $levels - 1) === false)
+         ) {
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Decode a serialized value; null when this cache cannot.
+    */
+   private function restore (string $bytes): mixed
+   {
+      $value = $this->decode($bytes);
+      // ? Refused: a stored `false` is not
+      if ($value === false && $bytes !== 'b:0;') {
+         return null;
+      }
+
+      $this->proven = strlen($bytes) <= self::PROOF ? $bytes : null;
+
+      // :
+      return $value;
+   }
+
+   /**
+    * Whether this cache can decode a serialized value.
+    */
+   private function prove (string $bytes): bool
+   {
+      return $this->recall($bytes) || $this->restore($bytes) !== null || $bytes === 'N;';
+   }
+
+   /**
+    * Whether a serialized value is the one this cache decoded last, so that it
+    * decodes again: a session is read, and then renewed.
+    *
+    * Not when the bytes may name a class: what one does while it wakes up is its
+    * own, and may end otherwise the next time.
+    */
+   private function recall (string $bytes): bool
+   {
+      return $bytes === $this->proven
+         && strpos($bytes, 'O:') === false
+         && strpos($bytes, 'E:') === false
+         && strpos($bytes, 'C:') === false;
+   }
+
+   /** How many of a key's first bytes are this cache's prefix. */
+   private function measure (string $key): int
+   {
+      $prefix = $this->Config->prefix;
+
+      return str_starts_with($key, $prefix) ? strlen($prefix) : 0;
+   }
+
+   /** Build the refusal of a write that does not fit; the key itself is not shown. */
+   private function exhaust (string $key): RuntimeException
+   {
+      $id = crc32($key);
+
+      return new RuntimeException(
+         "Shared-memory capacity exhausted while writing variable {$id}.",
+         self::CAPACITY_ERROR,
+      );
+   }
+
+   /**
+    * Execute one atomic counter mutation; null when a new record does not fit.
+    *
+    * @param bool $resume Whether to remove some expired records first, under the
+    *    same lock: no other worker can take what they free.
+    */
+   private function advance (string $key, int $by, int $TTL, bool $resume = false): null|int
+   {
+      $this->lock();
+      try {
+         $now = $this->Config->Clock->time;
+         if ($resume) {
+            $this->Segment->resume($now);
+         }
+         $Record = $this->Segment->find($key);
+         $live = $Record !== null && $Record->deadline > $now;
+         $base = $live && $Record->integer ? $Record->value : 0;
+
+         // ! A sum past the integer range would be a float
+         $value = match (true) {
+            $by > 0 && $base > PHP_INT_MAX - $by => PHP_INT_MAX,
+            $by < 0 && $base < PHP_INT_MIN - $by => PHP_INT_MIN,
+            default => $base + $by
+         };
+
+         // ?: The hot path: eight bytes, in place
+         if ($live && $Record->integer) {
+            $this->Segment->advance($Record, $value);
+
+            return $value;
+         }
+
+         // @ TTL applies only when creating the counter
+         $expiry = match (true) {
+            $live => $Record->deadline === PHP_INT_MAX ? 0 : $Record->deadline,
+            $TTL > 0 => $now + $TTL,
+            default => 0
+         };
+         $written = $this->Segment->write(
+            $key,
+            $this->measure($key),
+            $live ? $this->Segment->collect($Record) : '',
+            $value,
+            $expiry,
+            $Record
+         );
+
+         // :
+         return $written ? $value : null;
+      }
+      finally {
+         sem_release($this->Semaphore);
+      }
+   }
+
+   /**
+    * Remove the matching records of the whole segment, batch by batch.
+    *
+    * With no prefix, no tag: the expired ones of every cache.
+    *
+    * @return array{0:int,1:int} How many were removed, and the blocks of the
+    *    others, when they were visited: with no prefix.
+    */
+   private function sweep (string $prefix = '', null|string $tag = null): array
+   {
+      $count = 0;
+      $kept = 0;
+      $next = 0;
+
+      // @@
+      do {
+         $this->lock();
+         try {
+            if ($prefix === '') {
+               // ! Not straight into the call: see `probe()`
+               $now = $this->Config->Clock->time;
+               $count += $this->Segment->sweep($next, $now, $tag);
+               $kept += $this->Segment->kept;
+               $last = $this->Segment->buckets;
+            }
+            else {
+               $count += $this->Segment->sift($next, $prefix, $tag);
+               $last = $this->Segment->blocks;
+            }
+            $next += $this->Segment->visited;
+         }
+         finally {
+            sem_release($this->Semaphore);
+         }
+      }
+      while ($next < $last);
+
+      // :
+      return [$count, $kept];
+   }
+
+   /**
+    * Remove expired records until what was refused fits, or all were visited.
+    *
+    * The batches start where the last reclaim of any worker stopped. A complete
+    * visit that did not help is stamped, so one hostile full segment can trigger
+    * at most one per clock tick in each worker, even when nothing expired.
+    *
+    * @param Closure(bool):(null|int) $Attempt Tries again, after removing some
+    *    of what expired when asked to, all under one lock; null when it does not
+    *    fit.
+    */
+   private function reclaim (Closure $Attempt): null|int
+   {
+      $now = $this->Config->Clock->time;
+      // ?
+      if ((self::$reclaimed[$this->segment] ?? null) === $now) {
+         return null;
+      }
+
+      // @@
+      $visited = 0;
+      do {
+         $result = $Attempt(true);
+         // ?: Enough, with more left to visit for the next one
+         if ($result !== null) {
+            return $result;
+         }
+         $visited += $this->Segment->visited;
+      }
+      while ($visited < $this->Segment->buckets);
+
+      // @ The refusal may come from a count somebody spoiled
+      $this->recount();
+      $result = $Attempt(false);
+      if ($result === null) {
+         self::$reclaimed[$this->segment] = $now;
+      }
+
+      // :
+      return $result;
+   }
+
+   /** Count the free blocks of the segment again. */
+   private function recount (): void
+   {
+      $this->lock();
+      try {
+         $this->Segment->recount();
+      }
+      finally {
+         sem_release($this->Semaphore);
+      }
+   }
+
+   /**
+    * Take the lock, with a segment of this format attached and settled.
+    */
+   private function lock (): void
+   {
+      // ? A fork inherits the handles, but the semaphore does not count it as a
+      //   user: once the parent ends, the next one to attach would find no user
+      //   and set the lock free while it is held. So each process attaches
+      $PID = (int) getmypid();
+      if ($this->PID !== $PID) {
+         unset($this->Segment, $this->Semaphore);
+         $this->PID = $PID;
+      }
+
+      // @@ Another process can remove the pair between any two steps
+      for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
+         if (isset($this->Semaphore) === false && $this->attach() === false) {
+            continue;
+         }
+         if (@sem_acquire($this->Semaphore) === false) {
+            $this->detach();
+            continue;
+         }
+
+         try {
+            // ? The first time, or another process took the segment over
+            if (isset($this->Segment) === false || $this->Segment->open() === false) {
+               $this->Segment = $this->adopt($this->segment);
+            }
+         }
+         catch (Throwable $Throwable) {
+            sem_release($this->Semaphore);
+
+            throw $Throwable;
+         }
+
          return;
       }
 
+      throw new RuntimeException('Failed to acquire the shared-memory semaphore.');
+   }
+
+   /**
+    * Attach the semaphore, which guards who makes the segment as well.
+    *
+    * @return bool False when there is none to use: another process may have
+    *    removed it right now.
+    */
+   private function attach (): bool
+   {
       // ? Required extensions
-      if (extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false) {
-         throw new RuntimeException('The Shared-memory cache driver requires ext-sysvshm and ext-sysvsem.');
+      if (extension_loaded('shmop') === false || extension_loaded('sysvsem') === false) {
+         throw new RuntimeException('The Shared-memory cache driver requires ext-shmop and ext-sysvsem.');
       }
 
       $key = $this->Config->segment !== 0
          ? $this->Config->segment
          : $this->derive();
+      // ? The kernel would cut it, and give one segment to two keys
+      if ($key > 0xffffffff || $key < -0x80000000) {
+         throw new RuntimeException("A SysV key has 32 bits: {$key} does not fit.");
+      }
+      // ! The upper half of them are negative there: `crc32()` answers those
+      $this->segment = $key > 0x7fffffff ? $key - 0x100000000 : $key;
 
-      $Semaphore = sem_get($key, 1, $this->Config->permissions, true);
-      if ($Semaphore === false) {
-         throw new RuntimeException('Failed to acquire the shared-memory semaphore.');
+      // ? Those of the process this one is a fork of
+      if (self::$owner !== $this->PID) {
+         self::$Semaphores = [];
+         self::$owner = $this->PID;
+      }
+      $Semaphore = self::$Semaphores[$this->segment] ?? null;
+      if ($Semaphore === null) {
+         // ! With no auto release: the kernel undoes what a process that ends
+         //   still holds, and PHP's own release waits for ever when it is not
+         //   counted
+         $Semaphore = @sem_get($this->segment, 1, $this->Config->permissions, false);
+         // ?
+         if ($Semaphore === false) {
+            return false;
+         }
+         // ! Before it is judged: a refused one is not taken again and again
+         self::$Semaphores[$this->segment] = $Semaphore;
       }
 
-      $this->guard($key, 'sem');
-      if (sem_acquire($Semaphore) === false) {
-         throw new RuntimeException('Failed to lock the shared-memory semaphore.');
-      }
+      // ? Not there any more
+      if ($this->guard($this->segment, 'sem') === false) {
+         unset(self::$Semaphores[$this->segment]);
 
-      try {
-         // ! Creating and attaching one SysV segment concurrently is not
-         //   reliable on every kernel/PHP combination. The semaphore is the
-         //   creation barrier: only one worker can enter shm_attach() at a
-         //   time, while later workers attach the already-created segment.
-         $Segment = shm_attach($key, $this->Config->size, $this->Config->permissions);
-         if ($Segment === false) {
+         return false;
+      }
+      $this->Semaphore = $Semaphore;
+
+      // :
+      return true;
+   }
+
+   /**
+    * Let go of a pair that was removed from the host, and of the semaphore the
+    * process kept.
+    */
+   private function detach (): void
+   {
+      // ? Another cache of this process may have taken the next one already
+      if ((self::$Semaphores[$this->segment] ?? null) === $this->Semaphore) {
+         unset(self::$Semaphores[$this->segment]);
+      }
+      unset($this->Segment, $this->Semaphore);
+   }
+
+   /**
+    * Attach the segment of a key, making it when there is none (caller holds
+    * the lock).
+    *
+    * One that exists is used at its own size: `Config::$size` only sizes a new
+    * one. A segment that holds another format — the one of 1.5, whose processes
+    * may still be attached and follow its bytes as offsets inside the extension
+    * — is never written to. It is removed: those processes keep it, and the key
+    * is free for a new one.
+    */
+   private function adopt (int $key): Segment
+   {
+      for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
+         $Memory = @shmop_open($key, 'w', 0, 0);
+         if ($Memory === false) {
+            $size = $this->Config->size;
+            // ?
+            if ($size < Segment::MINIMUM) {
+               $minimum = Segment::MINIMUM;
+               throw new RuntimeException("A shared-memory segment needs at least {$minimum} bytes ({$size} configured).");
+            }
+            $Memory = @shmop_open($key, 'c', $this->Config->permissions, $size);
+         }
+         if ($Memory === false) {
             throw new RuntimeException('Failed to attach the shared-memory segment.');
          }
 
-         try {
-            $this->guard($key, 'shm');
-            $Segment = $this->migrate($Segment, $key);
+         // ? Removed meanwhile
+         if ($this->guard($key, 'shm') === false) {
+            continue;
          }
-         catch (Throwable $Throwable) {
-            shm_detach($Segment);
-            throw $Throwable;
-         }
-      }
-      finally {
-         sem_release($Semaphore);
-      }
-
-      $this->Segment = $Segment;
-      $this->Semaphore = $Semaphore;
-      $this->segment = $key;
-   }
-
-   /**
-    * Adopt a segment only when it carries the current record format.
-    *
-    * Records used to be stored as live PHP values, which `shm_get_var()`
-    * reconstructs with no allow-list at all — that is precisely why this driver
-    * could not honor `Config::$classes`. Bytes left by that format cannot be
-    * read safely, and an absent marker means either an old segment or a new
-    * one, which want the same answer: start clean. Sessions and rate-limit
-    * counters are exactly the data these consumers are built to lose.
-    *
-    * Runs under the creation semaphore, so only one worker ever resets.
-    *
-    * @param SysvSharedMemory $Segment The freshly attached segment.
-    */
-   private function migrate (SysvSharedMemory $Segment, int $key): SysvSharedMemory
-   {
-      // ?: Already ours — presence alone answers it, because the version lives
-      //    in the id
-      if (shm_has_var($Segment, self::FORMAT_BAND + self::FORMAT) === true) {
-         return $Segment;
-      }
-
-      // @ Drop whatever is there and take the key back
-      shm_remove($Segment);
-
-      $Segment = shm_attach($key, $this->Config->size, $this->Config->permissions);
-      if ($Segment === false) {
-         throw new RuntimeException(
-            'Failed to re-attach the shared-memory segment after a format reset.'
-         );
-      }
-
-      // ! shm_remove() frees the key immediately, so the segment adopted here is
-      //   not necessarily the one just dropped — it faces the same ownership
-      //   and permission check the first attach did
-      $this->guard($key, 'shm');
-
-      if (@shm_put_var($Segment, self::FORMAT_BAND + self::FORMAT, true) === false) {
-         throw new RuntimeException(
-            'Failed to stamp the shared-memory segment format after a reset.'
-         );
-      }
-
-      // :
-      return $Segment;
-   }
-
-   /**
-    * Read one variable back through this driver's deserialization allow-list.
-    *
-    * Every record is stored as an opaque string so the extension has nothing to
-    * reconstruct on its own — `shm_get_var()` takes no options, so this is the
-    * only shape `Config::$classes` can reach.
-    */
-   private function load (int $id): mixed
-   {
-      $stored = shm_get_var($this->Segment, $id);
-
-      // ? Anything that is not a string predates the current format, and this
-      //   driver refuses to hydrate it rather than trusting the segment
-      if (is_string($stored) === false) {
-         return false;
-      }
-
-      // :
-      return $this->decode($stored);
-   }
-
-   /**
-    * Execute one atomic counter mutation (caller holds the semaphore).
-    */
-   private function advance (string $key, int $by, int $TTL, int $now): int
-   {
-      $id = crc32($key);
-      $base = 0;
-      $expiry = 0;
-      $live = false;
-      $existed = shm_has_var($this->Segment, $id);
-      $stored = $existed === true
-         ? $this->load($id)
-         : null;
-      $record = $this->find($stored, $key);
-
-      if ($record !== null) {
-         if (
-            $record['e'] === 0
-            || $record['e'] > $now
-         ) {
-            if (is_int($record['v']) === true) {
-               $base = $record['v'];
-            }
-            $expiry = $record['e'];
-            $live = true;
-         }
-      }
-
-      // @ TTL applies only when creating the counter
-      $value = $base + $by;
-      if ($TTL > 0 && $live === false) {
-         $expiry = $now + $TTL;
-      }
-
-      $tags = $live === true && is_array($record['t'] ?? null)
-         ? $record['t']
-         : [];
-      $this->put(
-         $id,
-         $this->write($stored, $key, ['e' => $expiry, 'v' => $value, 't' => $tags])
-      );
-      if ($existed === false) {
-         $this->track($id);
-      }
-
-      return $value;
-   }
-
-   /**
-    * Remove every expired indexed record (caller holds the semaphore).
-    */
-   private function reclaim (int $now): int
-   {
-      $count = 0;
-
-      for ($b = 0; $b < self::INDEX_BUCKETS; $b++) {
-         $bucketId = self::INDEX_BAND + $b;
-         if (shm_has_var($this->Segment, $bucketId) === false) {
+         // ? One of 1.5 can be smaller than this format allows
+         if (shmop_size($Memory) < Segment::MINIMUM) {
+            @shmop_delete($Memory);
             continue;
          }
 
-         $bucket = $this->load($bucketId);
-         if (is_array($bucket) === false) {
-            continue;
+         $Segment = new Segment($Memory);
+         if ($Segment->open()) {
+            return $Segment;
          }
-
-         $changed = false;
-         foreach (array_keys($bucket) as $id) {
-            $id = (int) $id;
-
-            if (shm_has_var($this->Segment, $id) === false) {
-               unset($bucket[$id]);
-               $changed = true;
-               continue;
-            }
-
-            // @ Tag metadata occupies its own band and has no expiry.
-            if ($id >= self::TAG_BAND) {
-               continue;
-            }
-
-            $stored = $this->load($id);
-            $records = $this->expand($stored);
-            $slotChanged = false;
-            foreach ($records as $key => $record) {
-               $expiry = $record['e'];
-               if ($expiry !== 0 && $expiry <= $now) {
-                  unset($records[$key]);
-                  $count++;
-                  $slotChanged = true;
-               }
-            }
-
-            if ($slotChanged === true) {
-               $updated = $this->collapse($records);
-               if ($updated === null) {
-                  $this->drop($id);
-                  unset($bucket[$id]);
-               }
-               else {
-                  $this->put($id, $updated);
-               }
-               $changed = true;
-            }
-         }
-
-         if ($changed === true) {
-            if ($bucket === []) {
-               $this->drop($bucketId);
-            }
-            else {
-               $this->put($bucketId, $bucket);
-            }
-         }
+         $Segment->destroy();
       }
 
-      return $count;
+      throw new RuntimeException('Failed to replace a shared-memory segment of another format.');
    }
 
-   /** Derive a stable per-project, per-identity key when no explicit segment is configured. */
+   /**
+    * Derive a stable per-project, per-identity key when no explicit segment is
+    * configured. The format version is part of it, so a release that changed the
+    * format never meets the segment of a process still running the one before.
+    */
    private function derive (): int
    {
       $scope = Context::identify();
@@ -1157,7 +979,9 @@ class Shared extends Driver implements Atomic
          $scope = $this->Config->path;
       }
       $EUID = function_exists('posix_geteuid') ? posix_geteuid() : 0;
-      $key = crc32("bootgly.shared\0{$scope}\0{$EUID}\0" . __FILE__)
+      $file = __FILE__;
+      $format = Segment::FORMAT;
+      $key = crc32("bootgly.shared\0{$scope}\0{$EUID}\0{$file}\0{$format}")
          & 0x7fffffff;
 
       return $key > 0 ? $key : 1;
@@ -1166,12 +990,14 @@ class Shared extends Driver implements Atomic
    /**
     * On Linux, reject a pre-existing SysV object whose owner or effective
     * permissions do not match this cache configuration.
+    *
+    * @return bool False when the object is not there any more.
     */
-   private function guard (int $key, string $table): void
+   private function guard (int $key, string $table): bool
    {
       $path = "/proc/sysvipc/{$table}";
       if (is_readable($path) === false) {
-         return;
+         return true;
       }
 
       $lines = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
@@ -1205,178 +1031,9 @@ class Shared extends Driver implements Atomic
             );
          }
 
-         return;
+         return true;
       }
 
-      throw new RuntimeException("Failed to locate SysV {$table} key {$key} after attach.");
-   }
-
-   /** Persist one variable, rolling back PHP's destructive capacity failure. */
-   private function put (int $id, mixed $value): void
-   {
-      $bytes = serialize($value);
-
-      // ! `shm_get_var()` returns a DESERIALIZED value, never raw bytes, so
-      //   capturing the previous record rebuilds whatever the segment holds —
-      //   objects included. There is no read primitive in ext-sysvshm that does
-      //   not, which is why this driver cannot promise the allow-list runs
-      //   first (see the class docblock). It is captured anyway because the
-      //   rollback below is what keeps a capacity failure from destroying a
-      //   live record, and it is captured raw because restore() writes it back
-      //   in the same representation.
-
-      $existed = shm_has_var($this->Segment, $id);
-      $previous = $existed === true
-         ? shm_get_var($this->Segment, $id)
-         : null;
-
-      if ($this->commit($id, $bytes) === true) {
-         return;
-      }
-
-      $this->restore($id, $existed, $previous);
-
-      throw new RuntimeException(
-         "Shared-memory capacity exhausted while writing variable {$id}.",
-         self::CAPACITY_ERROR,
-      );
-   }
-
-   /**
-    * Write one raw SysV value without recording the expected capacity warning.
-    *
-    * @phpstan-impure
-    */
-   private function commit (int $id, mixed $value): bool
-   {
-      return @shm_put_var($this->Segment, $id, $value);
-   }
-
-   /** Restore one variable to the state captured immediately before put(). */
-   private function restore (int $id, bool $existed, mixed $previous): void
-   {
-      if ($existed === false) {
-         if (shm_has_var($this->Segment, $id) === true) {
-            $this->drop($id);
-         }
-
-         return;
-      }
-
-      if ($this->commit($id, $previous) === true) {
-         return;
-      }
-
-      throw new RuntimeException(
-         "Failed to restore shared-memory variable {$id} after a write failure."
-      );
-   }
-
-   /** Remove one shared-memory variable and fail explicitly on IPC errors. */
-   private function drop (int $id): void
-   {
-      if (shm_remove_var($this->Segment, $id) === false) {
-         throw new RuntimeException("Failed to remove shared-memory variable {$id}.");
-      }
-   }
-
-   /**
-    * Add a var key to its live-key index bucket (caller holds the semaphore).
-    */
-   private function track (int $id): void
-   {
-      $bucketId = self::INDEX_BAND + ($id % self::INDEX_BUCKETS);
-
-      $bucket = shm_has_var($this->Segment, $bucketId) === true
-         ? $this->load($bucketId)
-         : [];
-      if (is_array($bucket) === false) {
-         $bucket = [];
-      }
-
-      $bucket[$id] = true;
-      try {
-         $this->put($bucketId, $bucket);
-      }
-      catch (Throwable $Throwable) {
-         // ! The value was created immediately before its first index entry.
-         //   Roll it back so a failed index expansion cannot leave an orphan
-         //   that clear()/purge() can never discover.
-         $this->drop($id);
-
-         throw $Throwable;
-      }
-   }
-
-   /**
-    * Remove a var key from its live-key index bucket (caller holds the semaphore).
-    */
-   private function untrack (int $id): void
-   {
-      $bucketId = self::INDEX_BAND + ($id % self::INDEX_BUCKETS);
-
-      if (shm_has_var($this->Segment, $bucketId) === false) {
-         return;
-      }
-
-      $bucket = $this->load($bucketId);
-      if (is_array($bucket) === false) {
-         return;
-      }
-
-      unset($bucket[$id]);
-      if ($bucket === []) {
-         $this->drop($bucketId);
-      }
-      else {
-         $this->put($bucketId, $bucket);
-      }
-   }
-
-   /**
-    * Add a value key to a tag's member set (caller holds the semaphore).
-    */
-   private function bind (string $tag, int $id): void
-   {
-      $tagId = self::TAG_BAND + crc32($tag);
-
-      $existed = shm_has_var($this->Segment, $tagId);
-      $stored = $existed === true
-         ? $this->load($tagId)
-         : null;
-
-      if (
-         is_array($stored) === true
-         && ($stored['b'] ?? null) === self::BUCKET_VERSION
-         && is_array($stored['t'] ?? null) === true
-      ) {
-         $tagBuckets = $stored['t'];
-      }
-      else {
-         $tagBuckets = [];
-         // @ Upgrade a legacy plain member list under the tag that exposed it.
-         if (is_array($stored) === true) {
-            foreach ($stored as $member) {
-               if (is_int($member) === true) {
-                  $tagBuckets[$tag][$member] = true;
-               }
-            }
-         }
-      }
-
-      $memberSet = $tagBuckets[$tag] ?? [];
-      if (is_array($memberSet) === false) {
-         $memberSet = [];
-      }
-      $memberSet[$id] = true;
-      $tagBuckets[$tag] = $memberSet;
-
-      $this->put($tagId, [
-         'b' => self::BUCKET_VERSION,
-         't' => $tagBuckets,
-      ]);
-      if ($existed === false) {
-         $this->track($tagId);
-      }
+      return false;
    }
 }

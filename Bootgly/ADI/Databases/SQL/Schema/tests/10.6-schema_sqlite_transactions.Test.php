@@ -24,7 +24,7 @@ return new Test(
    description: 'Database: SQLite migrations run end-to-end inside transactional DDL',
    skip: extension_loaded('sqlite3') === false,
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-sqlite-' . uniqid() . '/';
+      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-sqlite-' . uniqid('', true) . '/';
       if (is_dir($path) === false) {
          mkdir($path, 0775, true);
       }

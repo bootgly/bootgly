@@ -25,6 +25,8 @@ define('BOOTGLY_WORKING_DIR', BOOTGLY_WORKING_BASE . DIRECTORY_SEPARATOR);
 require rtrim($root, '/') . '/autoboot.php';
 Display::show(Display::NONE);
 
+// ! The bound of autoboot.php (while its server holds the port, this one forks no helper)
+new ReflectionProperty(HTTP_Server_CLI::class, 'helperAckTimeout')->setValue(null, 30.0);
 $Server = new HTTP_Server_CLI(Modes::Test);
 $Server->configure(new HTTP_Server_CLI\Configs(
    host: '127.0.0.1',

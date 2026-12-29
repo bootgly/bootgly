@@ -45,6 +45,7 @@ return new Lint(
       Rules::Spacing,
       Rules::Casing,
       Rules::Sections,
+      Rules::Relaxations,
    ],
    Exemptions: [
       // # Tests
@@ -52,6 +53,25 @@ return new Lint(
          rule: Rules::Sections,
          path: 'Bootgly/**/tests/**',
          reason: 'Test doubles and anonymous test classes hold ad-hoc state, not sectioned API'
+      ),
+      // # Relaxations
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/E2E/Response/Upgrade/1.1-upgrade_echo_session.Test.php',
+         reason: 'Test fixture exercising an unauthenticated WebSocket upgrade echo endpoint',
+         symbol: 'anonymous'
+      ),
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/WS_Server_CLI/tests/**',
+         reason: 'Test suites exercising anonymous WebSocket upgrade endpoints',
+         symbol: 'anonymous'
+      ),
+      new Exemption(
+         rule: Rules::Relaxations,
+         path: 'Bootgly/WPI/Nodes/WS_Server_CLI/tests/8.2-upgrade_negotiate.Test.php',
+         reason: 'Test suite exercising Upgrade origin normalization and cross-origin admission',
+         symbol: 'origins'
       ),
       // # Casing
       new Exemption(rule: Rules::Casing, path: 'Bootgly/ABI/Data/Registry.php', reason: $property, symbol: 'Registry::$items'),
@@ -317,6 +337,7 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$failed'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$finished'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$passed'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: 'Its Tester writes it, and the runner that folds an isolated child, as they write `records`', symbol: 'Suite::$reached'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$records'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$skipped'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/ACI/Tests/Suite.php', reason: $writable, symbol: 'Suite::$started'),
@@ -500,16 +521,22 @@ return new Lint(
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$encodedPort'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$interims'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$origin'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$originHost'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$originPort'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$originSecure'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$originalBody'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$originalMethod'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$pendingBuffer'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$redirectCode'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$redirectCount'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$redirectSame'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$redirectTarget'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$replayed'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$retryCount'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$retryStartedAt'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$reused'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$sentAt'),
+      new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: 'Peer-owned transport state written directly by HTTP_Client_CLI', symbol: 'Request::$tainted'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request.php', reason: $writable, symbol: 'Request::$timers'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request/Raw/Body.php', reason: $writable, symbol: 'Body::$length'),
       new Exemption(rule: Rules::Sections, path: 'Bootgly/WPI/Nodes/HTTP_Client_CLI/Request/Response.php', reason: $writable, symbol: 'Response::$closeConnection'),

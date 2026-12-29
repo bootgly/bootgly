@@ -11,6 +11,7 @@
 namespace Bootgly\ADI\Databases\SQL\Builder\Dialects;
 
 
+use const PHP_INT_MAX;
 use function array_key_first;
 use function implode;
 use function in_array;
@@ -28,6 +29,18 @@ use Bootgly\ADI\Databases\SQL\Builder\Dialect;
  */
 class MySQL extends Dialect
 {
+   // @ Besides the standard text: backslash escapes in strings, names in
+   //   backticks and `#` comments. `--` opens a comment only before a space,
+   //   and the server runs the text of a `/*! … */` one.
+   protected const string OPAQUE = <<<'REGEX'
+   ' (?: [^'\\]++ | \\. | '' )*+ (?: ' | \z )
+   | " (?: [^"\\]++ | \\. | "" )*+ (?: " | \z )
+   | `[^`]*+ (?: `` [^`]*+ )*+ (?: ` | \z )
+   | --(?= [\x00-\x20\x7F] | \z ) [^\n]*+
+   | \# [^\n]*+
+   | /\*(?!M?!) [^*]*+ (?: \*+(?!/) [^*]*+ )*+ (?: \*/ | \z )
+   REGEX;
+
    // * Config
    // ...
 
@@ -43,7 +56,30 @@ class MySQL extends Dialect
     */
    public function check (Capabilities $Capability): bool
    {
-      return $Capability !== Capabilities::Output;
+      return match ($Capability) {
+         Capabilities::ConflictCondition,
+         Capabilities::ConflictConstraint,
+         Capabilities::DistinctOn,
+         Capabilities::FullJoin,
+         Capabilities::KeyLock,
+         Capabilities::Output,
+         Capabilities::Target => false,
+         // @ `HAVING` sees no column that is not selected or grouped: the alias is
+         //   the one name of a computed column there.
+         Capabilities::Alias,
+         Capabilities::Lock,
+         Capabilities::Untargeted,
+         Capabilities::Upsert => true,
+      };
+   }
+
+   /**
+    * Compile one MySQL null-safe distinct comparison predicate (`<=>`).
+    */
+   public function differ (string $column, string $right, bool $not = false): string
+   {
+      // :
+      return $not ? "{$column} <=> {$right}" : "NOT ({$column} <=> {$right})";
    }
 
    /**
@@ -109,6 +145,83 @@ class MySQL extends Dialect
 
       // :
       return " LIMIT {$count} OFFSET {$offset}";
+   }
+
+   /**
+    * MySQL row slicing with bound values.
+    *
+    * @param array<int,mixed> $parameters
+    */
+   public function paginate (null|int $limited, null|int $offset, array &$parameters): string
+   {
+      // ?
+      if ($limited === null && $offset === null) {
+         return '';
+      }
+
+      // ! The mandatory row count, as in `slice()`. The unsigned maximum it
+      //   writes there is no PHP integer; the signed one still outnumbers
+      //   the rows of any table.
+      $SQL = " LIMIT {$this->bind($limited ?? PHP_INT_MAX, $parameters)}";
+
+      // :
+      return $offset === null ? $SQL : "{$SQL} OFFSET {$this->bind($offset, $parameters)}";
+   }
+
+   /**
+    * Compile one MySQL upsert limited to a list of updates.
+    *
+    * MySQL has no conflict target: a row refused by any unique key of the
+    * table is the one updated, so a target, predicate, constraint or trailing
+    * update condition is refused.
+    *
+    * @param array<string,array<int,mixed>> $assignments
+    * @param array<int,string> $targets
+    * @param array<string,null|array{SQL:string,values:array<int,mixed>}> $updates
+    * @param array<int,mixed> $parameters
+    * @param null|array{SQL:string,values:array<int,mixed>} $condition
+    */
+   public function reconcile (
+      array $assignments,
+      array $targets,
+      array $updates,
+      null|string $predicate,
+      array &$parameters,
+      null|string $constraint = null,
+      null|array $condition = null
+   ): string
+   {
+      // ?
+      if ($targets !== [] || $predicate !== null) {
+         throw new InvalidArgumentException('MySQL has no conflict target: its upsert answers any unique key.');
+      }
+
+      if ($constraint !== null) {
+         throw new InvalidArgumentException('MySQL does not support ON CONFLICT ON CONSTRAINT.');
+      }
+
+      if ($condition !== null) {
+         throw new InvalidArgumentException('MySQL does not support DO UPDATE WHERE conditions.');
+      }
+
+      $sets = [];
+
+      foreach ($updates as $column => $update) {
+         $value = $update === null ? "VALUES({$column})" : $this->append($update, $parameters);
+         $sets[] = "{$column} = {$value}";
+      }
+
+      // @ Nothing to update: a column set to itself changes no row, and unlike
+      //   `INSERT IGNORE` it hides no other error.
+      if ($sets === []) {
+         $column = array_key_first($assignments);
+         $sets[] = "{$column} = {$column}";
+      }
+
+      $list = implode(', ', $sets);
+
+      // :
+      return " ON DUPLICATE KEY UPDATE {$list}";
    }
 
    /**

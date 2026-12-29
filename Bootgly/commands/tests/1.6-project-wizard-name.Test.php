@@ -4,6 +4,7 @@ namespace Bootgly\commands;
 
 
 use const BOOTGLY_ROOT_DIR;
+use const PHP_BINARY;
 use function array_diff;
 use function assert;
 use function fclose;
@@ -33,6 +34,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'It should import to the <Name> the wizard was given, not to the source path',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       // ! The interactive route (`create <Name> --from=<Src>` on a TTY, no
       //   --yes) runs the wizard, whose Mode step used to build the import
       //   from the SOURCE path and drop <Name> — the same command created a
@@ -72,7 +81,7 @@ return new Test(
          );
 
          $Process = proc_open(
-            ['php', BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', 'WizName', '--from=PlantedWiz', '--platform=none'],
+            [PHP_BINARY, BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', 'WizName', '--from=PlantedWiz', '--platform=none'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             BOOTGLY_ROOT_DIR,
@@ -102,7 +111,7 @@ return new Test(
          // # The interfaces come from the SOURCE's registry entry, not from the
          //   new name — a shipped WPI project imported under another name stays WPI
          $Process = proc_open(
-            ['php', BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', 'WizWeb', '--from=Demo/HTTP_Server_CLI', '--platform=none'],
+            [PHP_BINARY, BOOTGLY_ROOT_DIR . 'bootgly', 'projects', 'create', 'WizWeb', '--from=Demo/HTTP_Server_CLI', '--platform=none'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes,
             BOOTGLY_ROOT_DIR,

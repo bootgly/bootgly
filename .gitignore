@@ -58,6 +58,7 @@ _*.Test.php
 #-- /resources --#
 /vendor/
 /tmp/
+/worktrees/
 
 #- /configs
 # Config environment files (secrets)

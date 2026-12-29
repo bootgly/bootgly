@@ -17,7 +17,7 @@ opinionated extras on top.
   class (a successor in `<Name>\<Workable>\Bootgly\` does not: see *Extensibility*). All code,
   configuration and notes live under `projects/<Name>/`.
 - **MUST** — A project's path in `projects/` never starts with a reserved segment: `Bootgly`, `Console`,
-  `Web`, `Data`, `Graphics`, `Embedded`, `Mobile`.
+  `Web`, `AI`, `Data`, `Desktop`, `Embedded`, `Graphics`, `Mobile`.
 - **MUST** — A project that uses a platform package needs it initialized — a fresh kit sets both up;
   otherwise pass `--platform=console|web` to `projects create`: `Console\` and `Web\` classes do not
   exist in a kit booted without them.

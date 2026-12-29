@@ -23,6 +23,9 @@ enum Capabilities
    case AlterColumnUsing;
    case DropColumn;
    case DropConstraint;
+   case GeneratedAlways;
+   case GeneratedColumn;
    case MultiActionAlter;
+   case PartialIndex;
    case RenameColumn;
 }

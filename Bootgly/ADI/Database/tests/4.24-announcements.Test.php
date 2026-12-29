@@ -18,6 +18,7 @@ use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function assert;
 use function escapeshellarg;
+use function extension_loaded;
 use function fclose;
 use function json_encode;
 use function shell_exec;
@@ -25,11 +26,13 @@ use function str_contains;
 use function stream_socket_pair;
 use Fiber;
 use RuntimeException;
+use WeakReference;
 
 use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ADI\Database\Operation\OperationStates;
 use Bootgly\ADI\Databases\SQL;
+use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Events;
 
 
@@ -188,6 +191,47 @@ return new Test(
                && Announcements::$waiting === false,
             description: 'Only awaiters are told in a Fiber being destroyed: ' . json_encode([$kept, $told])
          );
+
+         // # A listener told at once, in the middle of a pool call, counts apart: it prepares a session
+         $checks = [];
+         $Do = static function (string $name) use (&$checks): void {
+            $checks[] = [Announcements::check(), Announcements::check(true)];
+
+            if ($name === 'event') {
+               new Fiber(static fn () => Announcements::interject(Events::Executed, 'in another Fiber'))->start();
+            }
+         };
+         Announcements::interject(Events::Executed, 'at once');
+         Announcements::$held++;
+         $emit('event');
+         Announcements::$held--;
+         Announcements::deliver();
+         $Do = null;
+         $checks[] = [Announcements::check(), Announcements::check(true)];
+         yield assert(
+            assertion: $checks === [[false, true], [true, true], [false, true], [false, false]],
+            description: 'Whether a listener runs, and which: ' . json_encode($checks)
+         );
+
+         // # A query that ends where it is placed (SQLite), told inside it: the Fiber its listener
+         //   suspends is gone once nobody holds it, with no garbage collection
+         if (extension_loaded('sqlite3')) {
+            $Lite = new SQL(['driver' => 'sqlite', 'database' => ':memory:', 'pool' => ['min' => 0, 'max' => 1]]);
+            $Do = static fn () => Fiber::suspend();
+            $Fiber = new Fiber(static function () use ($Lite): void {
+               $Lite->query(new Query('SELECT 1', []));
+            });
+            $Fiber->start();
+            $parked = $Fiber->isSuspended();
+            $Reference = WeakReference::create($Fiber);
+            unset($Fiber);
+            $Do = null;
+            yield assert(
+               assertion: $parked && $Reference->get() === null,
+               description: 'A query keeps no Fiber its listener suspends: ' . json_encode([$parked, $Reference->get() === null])
+            );
+            Announcements::deliver();
+         }
 
          // # One where an awaiter threw goes on, and is told
          $told = [];

@@ -37,7 +37,6 @@ use function stream_set_timeout;
 use function stream_socket_client;
 use function strlen;
 use function substr;
-use function unserialize;
 use Redis as RedisClient;
 use RuntimeException;
 use SensitiveParameter;
@@ -552,18 +551,14 @@ LUA;
    }
 
    /**
-    * Decode a stored job; null on a corrupt record.
+    * Decode a stored job through the shared allow-listed decoder; null on a corrupt record.
     *
     * @param string $payload Serialized job bytes.
     */
    private function load (string $payload): null|Job
    {
-      // ! Restrict deserialization to Job only — never run object-injection gadgets
-      //   from a tampered store; payloads are scalars/arrays by contract
-      $Job = @unserialize($payload, ['allowed_classes' => [Job::class]]);
-
       // :
-      return $Job instanceof Job ? $Job : null;
+      return $this->decode($payload);
    }
 
    /**

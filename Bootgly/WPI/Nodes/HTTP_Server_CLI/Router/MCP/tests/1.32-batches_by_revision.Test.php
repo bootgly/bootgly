@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -32,7 +33,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
  * is judged by the session's record.
  */
 // ! Tool runs, counted across both workers
-$Runs = new Cache(['driver' => 'shared', 'segment' => 0x4d435332, 'prefix' => 'mcp-spec-1.32-runs:']);
+$Runs = new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.32-runs:']);
 $Server = new RPC\MCP(
    name: 'Spec',
    version: '1.0.0',
@@ -43,7 +44,7 @@ $Server = new RPC\MCP(
       return ['content' => [['type' => 'text', 'text' => 'ok']], 'isError' => false];
    }
 );
-$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435332, 'prefix' => 'mcp-spec-1.32:']));
+$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.32:']));
 $Probe = new class {
    /** @var array<string,array{0:int,1:mixed}> */
    public array $answers = [];

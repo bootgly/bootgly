@@ -4,7 +4,6 @@ namespace Bootgly\commands;
 
 use const BOOTGLY_ROOT_BASE;
 use const PHP_BINARY;
-use function array_diff;
 use function assert;
 use function fclose;
 use function fread;
@@ -12,26 +11,20 @@ use function fsockopen;
 use function function_exists;
 use function fwrite;
 use function getenv;
-use function glob;
 use function hrtime;
-use function is_array;
 use function is_dir;
 use function is_file;
-use function is_link;
 use function is_resource;
 use function max;
 use function proc_close;
 use function proc_get_status;
 use function proc_open;
 use function proc_terminate;
-use function rmdir;
-use function scandir;
 use function str_contains;
 use function str_starts_with;
 use function stream_select;
 use function stream_set_blocking;
 use function stream_set_timeout;
-use function unlink;
 use function usleep;
 
 use Bootgly\ACI\Tests\Suite\Test;
@@ -59,6 +52,14 @@ return new Test(
          return true;
       })(),
    test: function () {
+      // ? The server stores its logs and its state in the project and in the checkout it runs in
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       $launcher = BOOTGLY_ROOT_BASE . '/bootgly';
       $environment = getenv();
       unset($environment['BOOTGLY_TTY']);
@@ -68,26 +69,6 @@ return new Test(
       $worst = 0.0;
       $Process = null;
       $pipes = [];
-      $demoStorage = BOOTGLY_ROOT_BASE . '/projects/Demo/HTTP_Server_CLI/storage';
-      $hadDemoStorage = is_dir($demoStorage) || is_link($demoStorage);
-      $purge = static function (string $path) use (&$purge): void {
-         if (is_link($path) || is_file($path)) {
-            @unlink($path);
-            return;
-         }
-         if (is_dir($path)) {
-            $entries = @scandir($path);
-            if (is_array($entries)) {
-               foreach (array_diff($entries, ['.', '..']) as $entry) {
-                  $purge("{$path}/{$entry}");
-               }
-            }
-            @rmdir($path);
-         }
-      };
-      // ! A master that had to be KILLed may leave workers on :8082 — its pid
-      //   files then stay, so `project … stop` can still reach them
-      $killed = false;
       try {
          for ($run = 1; $run <= $runs; $run++) {
             $Process = proc_open(
@@ -146,7 +127,6 @@ return new Test(
             }
             if (proc_get_status($Process)['running']) {
                proc_terminate($Process, 9);
-               $killed = true;
             }
             fclose($pipes[1]);
             fclose($pipes[2]);
@@ -181,7 +161,6 @@ return new Test(
             }
             if (proc_get_status($Process)['running']) {
                proc_terminate($Process, 9);
-               $killed = true;
             }
             foreach ($pipes as $pipe) {
                if (is_resource($pipe)) {
@@ -189,17 +168,6 @@ return new Test(
                }
             }
             proc_close($Process);
-         }
-         // @ The state the demo left in storage/pids is the spec's to remove —
-         //   on every exit, a failed spawn included — unless a KILL may have
-         //   left workers behind that only those files can name
-         if ($killed === false) {
-            foreach (glob(BOOTGLY_ROOT_BASE . '/storage/pids/Demo~HTTP_Server_CLI.8082.*') ?: [] as $left) {
-               @unlink($left);
-            }
-            if ($hadDemoStorage === false) {
-               $purge($demoStorage);
-            }
          }
       }
    }

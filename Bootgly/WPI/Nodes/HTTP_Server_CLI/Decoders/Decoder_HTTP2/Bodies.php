@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 
 
+use function array_key_first;
+use function count;
 use function max;
 use function min;
 
@@ -39,6 +41,10 @@ final class Bodies
    //   700 kB takes a whole chunk of 2 MiB (`Buffers::weigh()`). A lower
    //   factor would refuse bodies whose octets fit the ceiling.
    private const int FOOTPRINT = 3;
+   // ! Bounded ring of recently early-answered stream IDs (RFC 9113 §8.1).
+   //   Caps per-connection memory while letting in-flight DATA/RST/trailers
+   //   after an early answer (e.g. middleware 401) drain with zero churn.
+   private const int EARLY_CAP = 256;
 
    // * Config
    /** Per-connection ceiling. */
@@ -62,6 +68,12 @@ final class Bodies
    public private(set) int $late = 0;
    /** Allocator footprint of this connection's stream bodies. */
    private int $footprint = 0;
+   /**
+    * Recently early-answered stream IDs mapped to remaining granted receive credit.
+    *
+    * @var array<int, int>
+    */
+   private array $early = [];
 
 
    public function __construct (int $limit, int $worker)
@@ -148,10 +160,96 @@ final class Bodies
    }
 
    /**
-    * Release one stream body of `$bytes` bytes, saturating against duplicate
-    * cleanup.
+    * Record an early-answered stream ID and its remaining granted receive
+    * credit so in-flight DATA (including empty END_STREAM frames), a single
+    * in-flight RST_STREAM, or trailing HEADERS from the peer can be discarded
+    * without charging rapid-reset churn (RFC 9113 §5.1 / §8.1).
     */
-   public function release (int $bytes): void
+   public function remember (int $stream, int $credit, int $most): void
+   {
+      if ($stream <= 0) {
+         return;
+      }
+
+      if (isSet($this->early[$stream]) === false && count($this->early) >= self::EARLY_CAP) {
+         unset($this->early[array_key_first($this->early)]);
+      }
+
+      $this->early[$stream] = max(0, min($credit, $most));
+   }
+
+   /**
+    * Admit and discard one in-flight DATA frame for a recently early-answered
+    * stream within the receive window credit we granted it. Empty DATA frames
+    * without END_STREAM are never admitted for free (preserves rapid-reset
+    * flood bounds).
+    *
+    * @return bool Whether the frame was expected and discarded cleanly.
+    */
+   public function admit (int $stream, int $bytes, bool $end): bool
+   {
+      $credit = $this->early[$stream] ?? null;
+      if ($credit === null) {
+         return false;
+      }
+
+      if ($bytes < 0 || $bytes > $credit) {
+         unset($this->early[$stream]);
+
+         return false;
+      }
+
+      if ($bytes === 0 && $end === false) {
+         return false;
+      }
+
+      if ($end) {
+         unset($this->early[$stream]);
+      }
+      else {
+         $this->early[$stream] = $credit - $bytes;
+      }
+
+      if ($bytes > 0 && $this->late > 0) {
+         $this->late = max(0, $this->late - $bytes);
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Consume a recently early-answered stream ID once (e.g. an in-flight
+    * peer RST_STREAM or trailing HEADERS arriving after our NO_ERROR reset).
+    */
+   public function forget (int $stream): bool
+   {
+      if (isSet($this->early[$stream]) === false) {
+         return false;
+      }
+
+      unset($this->early[$stream]);
+
+      // :
+      return true;
+   }
+
+   /**
+    * Drop all early-answered stream records on connection teardown.
+    */
+   public function clear (): void
+   {
+      $this->early = [];
+      $this->late = 0;
+   }
+
+   /**
+    * Release `$bytes` of one stream body (whose held size before this release
+    * was `$heldBefore`, or `$bytes` when releasing an entire buffered body),
+    * saturating against duplicate cleanup while keeping `$footprint` exact and
+    * symmetric with `reserve()`.
+    */
+   public function release (int $bytes, null|int $heldBefore = null): void
    {
       if ($bytes <= 0 || $this->retained === 0) {
          return;
@@ -159,9 +257,14 @@ final class Bodies
 
       $released = min($bytes, $this->retained);
       $wanted = $this->retained - $released;
-      $footprint = $wanted === 0
-         ? 0
-         : max(0, $this->footprint - Buffers::weigh($released));
+      if ($wanted === 0) {
+         $footprint = 0;
+      }
+      else {
+         $before = max($released, $heldBefore ?? $released);
+         $shrink = Buffers::weigh($before) - Buffers::weigh($before - $released);
+         $footprint = max(0, $this->footprint - $shrink);
+      }
       // Shrinking an absolute token always fits, even if configuration was
       // lowered below the currently live total after this reservation.
       $this->Worker->reserve($wanted, $footprint);

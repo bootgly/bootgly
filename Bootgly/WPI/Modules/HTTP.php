@@ -97,5 +97,6 @@ interface HTTP
       'x-api-key',
       'x-auth-token',
       'x-amz-security-token',
+      'mcp-session-id',
    ];
 }

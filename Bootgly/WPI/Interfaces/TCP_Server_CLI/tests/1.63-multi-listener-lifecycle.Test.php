@@ -40,6 +40,7 @@ use function is_int;
 use function is_resource;
 use function is_string;
 use function json_decode;
+use function json_encode;
 use function microtime;
 use function mkdir;
 use function ord;
@@ -51,13 +52,11 @@ use function random_bytes;
 use function rmdir;
 use function str_contains;
 use function stream_context_create;
+use function stream_get_contents;
 use function stream_set_blocking;
 use function stream_set_timeout;
 use function stream_socket_client;
-use function stream_socket_get_name;
-use function stream_socket_server;
 use function strlen;
-use function strrpos;
 use function substr;
 use function sys_get_temp_dir;
 use function trim;
@@ -66,8 +65,8 @@ use function usleep;
 use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
-use RuntimeException;
 
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -92,16 +91,6 @@ return new Test(
       || function_exists('pcntl_exec') === false
       || function_exists('socket_sendmsg') === false,
    test: function () {
-      $Reserve = static function (): int {
-         $Sock = stream_socket_server('tcp://127.0.0.1:0');
-         if ($Sock === false) {
-            throw new RuntimeException('Could not reserve loopback port.');
-         }
-         $name = (string) stream_socket_get_name($Sock, false);
-         fclose($Sock);
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
 
       $Probe = static function (int $port, bool $TLS, float $timeout = 1.5): null|string {
          $scheme = $TLS ? 'tls' : 'tcp';
@@ -357,7 +346,8 @@ PHP;
          return [$Process, $Pipes, $pid];
       };
 
-      $Stop = static function (mixed $Process, array $Pipes, int $pid): void {
+      /** End a server and answer what it printed: a failed case names its cause. */
+      $Stop = static function (mixed $Process, array $Pipes, int $pid): string {
          if ($pid > 1) {
             @posix_kill(-$pid, SIGTERM);
             $deadline = microtime(true) + 2.0;
@@ -366,14 +356,19 @@ PHP;
             }
             @posix_kill(-$pid, SIGKILL);
          }
+         $output = '';
          foreach ($Pipes as $Pipe) {
             if (is_resource($Pipe)) {
+               $output .= (string) stream_get_contents($Pipe);
                @fclose($Pipe);
             }
          }
          if (is_resource($Process)) {
             @proc_close($Process);
          }
+
+         // :
+         return 'the server printed: ' . trim(substr($output, -1_200));
       };
 
       $active = [];
@@ -384,8 +379,8 @@ PHP;
 
          // # 1) Worker recycle (1 worker, maxRequests=4) preserves BOTH plain and TLS listeners
          //      Wait for state JSON to confirm worker #1 is up before probing (no startup-vs-recycle race).
-         $plain1 = $Reserve();
-         $tls1 = $Reserve();
+         $plain1 = Ports::reserve();
+         $tls1 = Ports::reserve();
          [$Proc1, $Pipes1, $pid1] = $Launch($plain1, $tls1, 1, 4);
          $active[] = [$Proc1, $Pipes1, $pid1];
 
@@ -422,19 +417,19 @@ PHP;
             usleep(60_000);
          }
 
-         $Stop($Proc1, $Pipes1, $pid1);
+         $printed = $Stop($Proc1, $Pipes1, $pid1);
          $active = [];
 
          yield assert(
             assertion: $bothSameWorker
                && $afterPlain !== null && $afterPlain !== $beforePid
                && $afterTls !== null && $afterTls !== $beforePid,
-            description: "Worker recycle preserves both plain and TLS listeners (before={$beforePid}, afterPlain=" . ($afterPlain ?? 'null') . ', afterTls=' . ($afterTls ?? 'null') . ')'
+            description: "Worker recycle preserves both plain and TLS listeners (before={$beforePid}, afterPlain=" . ($afterPlain ?? 'null') . ', afterTls=' . ($afterTls ?? 'null') . ") — {$printed}"
          );
 
          // # 2) SIGUSR2 graceful reload (2 workers) + exact 2-PID pre/post verification via state JSON
-         $plain2 = $Reserve();
-         $tls2 = $Reserve();
+         $plain2 = Ports::reserve();
+         $tls2 = Ports::reserve();
          [$Proc2, $Pipes2, $pid2] = $Launch($plain2, $tls2, 2, 0);
          $active[] = [$Proc2, $Pipes2, $pid2];
 
@@ -517,7 +512,7 @@ PHP;
             usleep(80_000);
          }
 
-         $Stop($Proc2, $Pipes2, $pid2);
+         $printed = $Stop($Proc2, $Pipes2, $pid2);
          $active = [];
 
          yield assert(
@@ -525,7 +520,7 @@ PHP;
                && count($postWorkers) === 2
                && $postPlain !== null && in_array($postPlain, $beforeWorkers, true) === false
                && $postTls !== null && in_array($postTls, $beforeWorkers, true) === false,
-            description: 'SIGUSR2 graceful reload replaces BOTH workers (verified via state JSON) and preserves plain and TLS listeners'
+            description: "SIGUSR2 graceful reload replaces BOTH workers (verified via state JSON) and preserves plain and TLS listeners — {$printed}"
          );
 
          yield assert(
@@ -535,12 +530,12 @@ PHP;
                && in_array($victimPid, $recoveredWorkers, true) === false
                && $recPlain === $revivedPid
                && $recTls === $revivedPid,
-            description: 'SIGKILL worker crash recovery revives the worker and proves the revived worker itself serves both plain and TLS listeners'
+            description: "SIGKILL worker crash recovery revives the worker and proves the revived worker itself serves both plain and TLS listeners — {$printed}"
          );
 
          // # 4) Live WS_Server_CLI multi-listener: plain ws:// + TLS wss:// under one worker pool
-         $wsPlain = $Reserve();
-         $wsTls = $Reserve();
+         $wsPlain = Ports::reserve();
+         $wsTls = Ports::reserve();
          $wsEnv = (array) getenv();
          $wsEnv['WS_ML_STORAGE'] = $storage;
          $wsEnv['WS_ML_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
@@ -577,12 +572,13 @@ PHP;
             usleep(60_000);
          }
 
-         $Stop($WSProc, $WSPipes, $wsPid);
+         $printed = $Stop($WSProc, $WSPipes, $wsPid);
          $active = [];
 
          yield assert(
             assertion: $wsReply === 'echo:hello-ws' && $wssReply === 'echo:hello-wss',
-            description: 'Live WS_Server_CLI serves ws:// and wss:// simultaneously under one worker pool'
+            description: 'Live WS_Server_CLI serves ws:// and wss:// simultaneously under one worker pool — '
+               . json_encode(['ws' => $wsReply, 'wss' => $wssReply]) . "; {$printed}"
          );
       }
       finally {

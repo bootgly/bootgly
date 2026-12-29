@@ -202,7 +202,7 @@ return new Test(
    description: 'Authorization: an RBAC invalidate() that lands while a check reads the database is never undone by that check (file, memory, shared caches)',
    skip: extension_loaded('sqlite3') === false,
    test: function () {
-      $shared = extension_loaded('sysvshm') && extension_loaded('sysvsem');
+      $shared = extension_loaded('shmop') && extension_loaded('sysvsem');
       $base = Temporaries::reserve('rbac-generation');
       /** @var array<int,SQL> $Databases */
       $Databases = [];
@@ -699,7 +699,7 @@ return new Test(
       );
 
       if ($shared === false) {
-         yield (new Assertion(description: 'the shared cache driver needs ext-sysvshm and ext-sysvsem'))->skip();
+         yield (new Assertion(description: 'the shared cache driver needs ext-shmop and ext-sysvsem'))->skip();
       }
    }
 );

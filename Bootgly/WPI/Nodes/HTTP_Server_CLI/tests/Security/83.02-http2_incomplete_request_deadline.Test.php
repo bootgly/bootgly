@@ -2,6 +2,7 @@
 
 use Bootgly\ABI\Debugging\Data\Vars;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Errors;
@@ -755,6 +756,15 @@ return new Test(
          $fragment = HPACK::encode([['x-h3-trailer', 'accepted']]);
          $fragmentCharge = 2 * $list + count($fields) * 384 + 1024;
          $fragmentBytes = strlen($fragment) - 1;
+         $fragmentWeight = Buffers::weigh($fragmentBytes);
+         // @ The fragmented-trailer control splits its final CONTINUATION across
+         //   two TCP writes (9-byte partial frame + 1-byte tail), and the decoder
+         //   charges retained fragments and partial frames at their allocator
+         //   footprint (`Buffers::weigh()`).
+         $fragmentCarryWeight = max(
+            Buffers::weigh(9) + $fragmentWeight,
+            Buffers::weigh($fragmentBytes + 1)
+         );
          $HPACKLimit = 4096;
          $HPACKCapacity = 2 * $HPACKLimit
             + intdiv($HPACKLimit, 32) * 384
@@ -762,8 +772,7 @@ return new Test(
             + 512;
          TCP_Server_CLI::$maxPendingBytes = $HPACKCapacity
             + $fragmentCharge
-            + $fragmentBytes
-            + 1;
+            + $fragmentCarryWeight;
 
          return $Response->JSON->send([
             'pid' => getmypid(),
@@ -772,6 +781,8 @@ return new Test(
             'pending_cap' => TCP_Server_CLI::$maxPendingBytes,
             'fragment_head_charge' => $fragmentCharge,
             'fragment_bytes' => $fragmentBytes,
+            'fragment_weight' => $fragmentWeight,
+            'fragment_carry_weight' => $fragmentCarryWeight,
             'fragment_completion_byte' => 1,
             'hpack_capacity' => $HPACKCapacity,
          ]);
@@ -909,6 +920,8 @@ return new Test(
       $fragmentReleased = $probe['fragment_released'];
       $fragmentHeadCharge = $probe['setup']['fragment_head_charge'] ?? -1;
       $fragmentBytes = $probe['setup']['fragment_bytes'] ?? -1;
+      $fragmentWeight = $probe['setup']['fragment_weight'] ?? -1;
+      $fragmentCarryWeight = $probe['setup']['fragment_carry_weight'] ?? -1;
       $fragmentCompletionByte = $probe['setup']['fragment_completion_byte'] ?? -1;
       $HPACKCapacity = $probe['setup']['hpack_capacity'] ?? -1;
 
@@ -945,15 +958,16 @@ return new Test(
       $fragmentRetainedExact =
          $fragmentHeadCharge > 0
          && $fragmentBytes > 0
+         && $fragmentWeight > 0
          && ($fragmentRetained['pid'] ?? 0) === $setupPID
          && ($fragmentRetained['tagged'] ?? -1) === 1
          && ($fragmentRetained['head'] ?? -1) === $fragmentHeadCharge
          && ($fragmentRetained['body'] ?? -1) === 0
          && ($fragmentRetained['body_ledger'] ?? -1) === 0
-         && ($fragmentRetained['fragment_ledger'] ?? -1) === $fragmentBytes
+         && ($fragmentRetained['fragment_ledger'] ?? -1) === $fragmentWeight
          && ($fragmentRetained['hpack_ledger'] ?? -1) === $HPACKCapacity
          && ($fragmentRetained['pending'] ?? -1)
-            === $baseline + $HPACKCapacity + $fragmentHeadCharge + $fragmentBytes;
+            === $baseline + $HPACKCapacity + $fragmentHeadCharge + $fragmentWeight;
       $fragmented =
          $fragmentRetainedExact
          && $fragmentCalm
@@ -1004,11 +1018,11 @@ return new Test(
          && ($timer['goaways'] ?? []) === [];
       $bounded =
          $fragmentCompletionByte === 1
+         && $fragmentCarryWeight > 0
          && ($probe['setup']['pending_cap'] ?? -1)
             === $HPACKCapacity
                + $fragmentHeadCharge
-               + $fragmentBytes
-               + $fragmentCompletionByte
+               + $fragmentCarryWeight
          && ($cap['first']['resets'] ?? null) === []
          && ($cap['first']['goaways'] ?? null) === []
          && in_array(
@@ -1061,7 +1075,7 @@ return new Test(
          && ($dataRetained['head'] ?? -1) === $charge
          && ($dataRetained['hpack_ledger'] ?? -1) === $HPACKCapacity
          && ($dataRetained['pending'] ?? -1)
-            === $baseline + $HPACKCapacity + $charge
+            === $baseline + $HPACKCapacity + $charge + Buffers::weigh(1)
          && ($dataRetained['body'] ?? -1) === 1
          && ($dataRetained['body_ledger'] ?? -1) === 1
          && ($dataRetained['fragment_ledger'] ?? -1) === 0

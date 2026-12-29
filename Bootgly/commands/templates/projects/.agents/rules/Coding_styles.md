@@ -5,6 +5,11 @@
 - **SHOULD** — Run `bootgly lint check` from the project (`--fix` rewrites what it can) and keep it
   clean: it enforces every rule `projects/bootgly.Lint.php` enables, and its report says how to fix each
   issue. A rule you must break is waived in that file with a reason (an exemption), never ignored.
+- **MUST** — Every call that relaxes a `Bootgly\ABI\Syntax\Relaxation` security default (such as
+  `new Upgrade(anonymous: true)` or `origins:`) carries a documented `Rules::Relaxations` exemption in
+  `projects/bootgly.Lint.php` naming the parameter symbol and reason (one exemption covers one file for
+  that parameter; put endpoints needing distinct reasons in separate files or classes). Pass at most one
+  path argument to `bootgly lint check`.
 - **SHOULD** — Global classes are imported too (`use DateTime;`): lint checks only constants and
   functions. A file without a namespace (a route set, a test, the `.Project.php`) imports nothing.
 - **SHOULD** — Lint does not check the import layout: one `use` per line, never grouped

@@ -13,6 +13,7 @@ use function Bootgly\ABI\remove_recursively;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 
@@ -116,12 +117,7 @@ return new Test(
       $Observed = [];
       foreach (['/', '/metrics'] as $path) {
          // @ Reserve a free loopback port
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0');
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
+         $port = Ports::reserve('tcp');
          $storage = Temporaries::reserve('encoder-hooks-jit');
          $log = "{$storage}/server.log";
          $Process = proc_open(

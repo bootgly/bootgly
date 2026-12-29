@@ -90,7 +90,7 @@ $Request = static function (
 return new Test(
    description: 'RateLimit policies must isolate principal counters and TTLs',
    Separator: new Separator(line: true),
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
 
    requests: [
       // @ Positive control: the strict policy blocks attempt four.

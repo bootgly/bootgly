@@ -133,9 +133,15 @@ return new Test(
                'reapers' => ['reap', 'detach'],
                'reap called by' => ['daemonize', 'serve', 'interacting', 'monitoring'],
                'reap guarded by PID 1' => true,
-               'revive called by' => ['daemonize', 'serve', 'interacting', 'monitoring'],
+               'revive called by' => ['daemonize', 'serve', 'interacting', 'monitoring', 'prove'],
             ],
          )
+         ->assert();
+
+      // @ Reloading: from the signal handler, the exec would discard the
+      //   signals queued behind the SIGUSR2
+      yield new Assertion(description: 'a reload runs only from revive(), in plain loop context')
+         ->expect($Callers(['reload']), Op::Identical, ['revive'])
          ->assert();
 
       // @ A worker revived while paused stays paused

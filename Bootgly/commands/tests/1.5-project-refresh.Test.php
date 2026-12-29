@@ -23,6 +23,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'It should refresh a platform copy without a destructive window',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       // ! `create --from=<source>` refreshes an existing user-level copy. It used
       //   to erase that copy first and validate afterwards; every probe below
       //   drives the real route against a platform project planted in the

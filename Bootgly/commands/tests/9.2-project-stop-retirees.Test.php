@@ -21,6 +21,7 @@ use function fgets;
 use function file_put_contents;
 use function getenv;
 use function glob;
+use function hrtime;
 use function is_resource;
 use function mkdir;
 use function posix_kill;
@@ -30,13 +31,12 @@ use function rmdir;
 use function shell_exec;
 use function str_contains;
 use function str_starts_with;
-use function sys_get_temp_dir;
 use function trim;
-use function uniqid;
 use function unlink;
 use function usleep;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 /**
@@ -51,9 +51,7 @@ return new Test(
    description: '`project stop`: a master that ignores SIGTERM has its retirees ended with its workers',
    test: function () {
       // ! Scratch working base: registry + one project + its pids directory
-      $temporary = sys_get_temp_dir();
-      $unique = uniqid();
-      $base = "{$temporary}/bootgly-stopretirees-{$unique}";
+      $base = Temporaries::reserve('stopretirees');
       mkdir("$base/projects/Scratch", 0o775, true);
       mkdir("$base/storage/pids", 0o755, true);
       file_put_contents(
@@ -111,9 +109,11 @@ return new Test(
          $scratch = escapeshellarg($base);
          $binary = escapeshellarg(PHP_BINARY);
          $fixture = escapeshellarg(__DIR__ . '/fixtures/stop_probe.php');
+         $stopStarted = hrtime(true);
          $output = (string) shell_exec(
             "COLUMNS=200 BOOTGLY_STOP_PROBE_ROOT={$root} BOOTGLY_STOP_PROBE_BASE={$scratch} BOOTGLY_STOP_PROBE_VERB=stop {$binary} {$fixture} 2>&1"
          );
+         $stopElapsed = (hrtime(true) - $stopStarted) / 1e9;
 
          // ! init reaps the killed ones; give the process table a moment
          $alive = true;
@@ -127,6 +127,10 @@ return new Test(
          yield assert(
             assertion: str_contains($output, 'result:true') && str_contains($output, 'SUCCESS'),
             description: "the stop succeeds — got: {$output}"
+         );
+         yield assert(
+            assertion: $stopElapsed >= 7.5,
+            description: "project stop waited at least 7.5 s (8.0 s graceful headroom for TCP_Server_CLI::\$stopTimeout) before SIGKILL — waited {$stopElapsed} s"
          );
          yield assert(
             assertion: $alive === false,

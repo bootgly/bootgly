@@ -11,19 +11,22 @@
 namespace Bootgly\ABI\Resources\Cache;
 
 
-use function get_object_vars;
-use function is_array;
-use function is_object;
-use function preg_match_all;
-use function spl_object_id;
-use function strcasecmp;
+use function array_change_key_case;
+use function array_fill_keys;
+use function enum_exists;
+use function strcspn;
+use function strlen;
 use function strpos;
+use function strtolower;
+use function substr;
+use function substr_count;
 use function unserialize;
-use __PHP_Incomplete_Class;
 use ErrorException;
 use RuntimeException;
+use Throwable;
 use TypeError;
 
+use Bootgly\ABI\Data\Serialized;
 use Bootgly\ABI\Resources\Cache\Config;
 
 
@@ -44,6 +47,19 @@ abstract class Driver
     * stack, so it never turns a legitimate value into a miss.
     */
    protected const int DEPTH = 256;
+   /** How bytes that name no class are decoded. */
+   private const array NAMELESS = ['allowed_classes' => false, 'max_depth' => self::DEPTH];
+   /** Bytes from which a few tokens are read before the bytes are scanned. */
+   private const int LONG = 8192;
+   /** How many tokens those are: a few long texts, in a record, have no more. */
+   private const int TOKENS = 10;
+   /** Bytes of a sample, and how many texts end in one of a list of short ones. */
+   private const int SAMPLE = 512;
+   private const int SHORT = 8;
+   /** Places a class may be named at that are looked at one by one. */
+   private const int PLACES = 3;
+   /** Bytes up to which what is only text is passed over at once. */
+   private const int BRIEF = 2048;
    /**
     * Classes this driver's own record format requires — always permitted.
     *
@@ -54,6 +70,15 @@ abstract class Driver
     * @var array<int,string>
     */
    protected const array WRAPPERS = [];
+   /**
+    * Whether an enum `Config::$classes` does not name still decodes when its
+    * class is already loaded.
+    *
+    * True keeps what the stores of 1.x always answered; a driver whose format
+    * is newer sets it to false, and an enum obeys the allow-list there. In both
+    * cases the name of an undeclared enum never reaches the autoloader.
+    */
+   protected const bool ENUMS = true;
 
    // * Config
    public Config $Config;
@@ -61,6 +86,10 @@ abstract class Driver
    // * Metadata
    /** @var array{allowed_classes: array<int,string>, max_depth: int} */
    private array $options;
+   /** @var array<string,true> The classes of that allow-list, as keys. */
+   private array $names;
+   /** @var null|array<string,true> The same in lower case, built for the first name that needs it. */
+   private null|array $folded = null;
 
 
    public function __construct (Config $Config)
@@ -77,6 +106,7 @@ abstract class Driver
          'allowed_classes' => [...static::WRAPPERS, ...$Config->classes],
          'max_depth' => self::DEPTH,
       ];
+      $this->names = array_fill_keys($this->options['allowed_classes'], true);
    }
 
    /**
@@ -194,20 +224,64 @@ abstract class Driver
     * raising or handing back a half-built object.
     *
     * **When it runs differs by driver, and the difference is the guarantee.**
-    * `File` and `Redis` hand this method the stored bytes, so nothing is built
-    * until the allow-list has decided. `Shared` and `APCu` cannot: their
-    * `shm_get_var()`/`apcu_fetch()` deserialize inside the extension, which
-    * takes no options, so a record has already been reconstructed by the time
-    * this runs. On those two the allow-list decides what is handed BACK — it
-    * keeps a hostile record out of the application, but it cannot stop a
-    * planted `__wakeup`/`__destruct` from firing first.
+    * `File`, `Redis` and `Shared` hand this method the stored bytes, so nothing
+    * is built until the allow-list has decided. `APCu` cannot: `apcu_fetch()`
+    * deserializes inside the extension, which takes no options, so a record
+    * planted as a live value has already been reconstructed by the time this
+    * runs. There the allow-list decides what is handed BACK — it keeps a hostile
+    * record out of the application, but it cannot stop a planted
+    * `__wakeup`/`__destruct` from firing first.
+    *
+    * Both kinds of name are read out of the bytes, and a record that names a
+    * class the allow-list refuses is a miss before anything is built. PHP alone
+    * is not enough: it resolves the class of an enum through the autoloader
+    * whatever `allowed_classes` says (see `ENUMS`), and where it refuses an
+    * object it leaves a placeholder in the value — also inside a private
+    * property or an `SplObjectStorage`, where nobody would find it.
     *
     * @param string $bytes The serialized record bytes.
     */
    protected function decode (string $bytes): mixed
    {
+      $options = self::NAMELESS;
+      // ? A lone text is read as text, whatever it holds
+      if ($bytes === '' || $bytes[0] === 's') {
+         // Nothing is named
+      }
+      // ? A few long texts are stepped over, for less than any scan of them
+      else if (
+         strlen($bytes) >= self::LONG
+         && substr_count($bytes, '";', self::SAMPLE, self::SAMPLE) < self::SHORT
+         && ($names = Serialized::enumerate($bytes, self::TOKENS)) !== null
+      ) {
+         if ($names !== [[], []]) {
+            if (
+               $this->permit($names[Serialized::OBJECTS], Serialized::OBJECTS) === false
+               || $this->permit($names[Serialized::ENUMS], Serialized::ENUMS) === false
+            ) {
+               return false;
+            }
+            $options = $this->options;
+         }
+      }
+      // ! Three scans that cost far less than the decode they guard
+      else {
+         $object = strpos($bytes, 'O:');
+         $enum = strpos($bytes, 'E:');
+         $body = strpos($bytes, 'C:') !== false;
+         if ($object !== false || $enum !== false || $body) {
+            if (
+               (($object !== false || $body) && $this->admit($bytes, Serialized::OBJECTS, $object, $body) === false)
+               || ($enum !== false && $this->admit($bytes, Serialized::ENUMS, $enum, $body) === false)
+            ) {
+               return false;
+            }
+            $options = $this->options;
+         }
+      }
+
       try {
-         $decoded = @unserialize($bytes, $this->options);
+         $decoded = @unserialize($bytes, $options);
       }
       // @phpstan-ignore catch.neverThrown (an application error handler may promote the warning, even under `@`)
       catch (ErrorException | TypeError) {
@@ -221,20 +295,15 @@ abstract class Driver
          //   never hits.
          return false;
       }
+      catch (Throwable $Throwable) {
+         // ? Raised with no code of the application on the way: PHP itself refused
+         //   what the bytes ask of a class (an enum written as an object, bytes
+         //   an internal class rejects)
+         if ($Throwable->getFile() === __FILE__) {
+            return false;
+         }
 
-      // ---
-
-      // ? `unserialize()` downgrades a refused class to an inert placeholder
-      //   WHEREVER it sits in the graph, not only at the top. Answering with a
-      //   record poisoned one level down would be worse than a miss: the caller
-      //   sees a hit, and the placeholder raises on the first property read.
-      //   The scan only decides whether the walk is worth its cost — it can
-      //   cost one needless walk, never a wrong answer — so the walk stays the
-      //   thing that actually decides.
-      $Seen = [];
-      if ($decoded !== false && $this->suspect($bytes) === true
-          && $this->screen($decoded, $Seen) === true) {
-         return false;
+         throw $Throwable;
       }
 
       // :
@@ -242,99 +311,98 @@ abstract class Driver
    }
 
    /**
-    * Whether a payload names a class this driver would refuse to reconstruct.
-    *
-    * Reading the names out of the serialized bytes is one pass over a string
-    * already in hand; walking the decoded graph is a recursion over every node
-    * it holds. Only a payload that names something unexpected can be carrying a
-    * placeholder, so this decides whether that walk happens at all — and it
-    * errs toward walking: a plain string that merely looks like a class marker
-    * costs one wasted walk, and a refusal is never decided here.
+    * Whether everything of one kind a payload names may be built.
     *
     * @param string $bytes The serialized record bytes.
+    * @param int $kind `Serialized::OBJECTS` or `Serialized::ENUMS`.
+    * @param false|int $first Where the first `O:`, or `E:`, is.
+    * @param bool $body Whether there is a `C:` in the bytes, where the body of a
+    *    `Serializable` object may be.
     */
-   private function suspect (string $bytes): bool
+   private function admit (string $bytes, int $kind, false|int $first, bool $body): bool
    {
-      // ? Nothing to reconstruct at all. Two byte scans answer that far cheaper
-      //   than a pattern that walks the whole payload, and for a driver storing
-      //   bare values it is the common case — measured on an 800-byte record,
-      //   0.05 µs here against 0.50 µs for the match below, which is itself
-      //   twice what the `unserialize()` it guards costs
-      if (strpos($bytes, 'O:') === false && strpos($bytes, 'C:') === false) {
-         return false;
-      }
-
-      // ? Every object-creating form carries its class name in quotes — `O:` for
-      //   an ordinary object and `C:` for a Serializable one. `E:` enums are not
-      //   matched on purpose: PHP restores them outside the allow-list, so they
-      //   can never leave a placeholder behind
-      if (preg_match_all('/[OC]:\d+:"([^"]*)"/', $bytes, $matches) === 0) {
-         return false;
-      }
-
-      // @@
-      foreach ($matches[1] as $class) {
-         foreach ($this->options['allowed_classes'] as $allowed) {
-            // ! PHP folds class-name case when it matches the allow-list
-            if (strcasecmp($class, $allowed) === 0) {
-               continue 2;
+      // @@ Most have one or two places: this driver's own record, and a value
+      $token = $kind === Serialized::ENUMS ? 'E:' : 'O:';
+      for ($place = 0; $body === false && $place < self::PLACES; $place++) {
+         // ?:
+         if ($first === false) {
+            return true;
+         }
+         // ? Text, as in `INFO: …`: on to the next value, where they are few
+         if ($first !== 0 && $bytes[$first - 1] !== ';' && strlen($bytes) <= self::BRIEF) {
+            $first = strpos($bytes, ";{$token}", $first);
+            // ?:
+            if ($first === false) {
+               return true;
+            }
+            $first++;
+         }
+         // ? A value starts right after a `;`: anywhere else it is text
+         if ($first === 0 || $bytes[$first - 1] === ';') {
+            $quote = strpos($bytes, '"', $first);
+            // ? Not declared, or in another case
+            if (
+               $quote === false
+               || isSet($this->names[substr($bytes, $quote + 1, strcspn($bytes, '":', $quote + 1))]) === false
+            ) {
+               break;
             }
          }
 
-         // :
+         $first = strpos($bytes, $token, $first + 2);
+      }
+
+      // ?: Whatever may be a name is allowed: no need to tell which are text
+      $classes = Serialized::guess($bytes, $kind, $body);
+      if ($classes !== null && $this->permit($classes, $kind)) {
          return true;
       }
 
-      // :
-      return false;
+      // : Null is something that cannot be placed
+      $names = Serialized::enumerate($bytes);
+
+      return $names !== null && $this->permit($names[$kind], $kind);
    }
 
    /**
-    * Whether a decoded graph carries a class the allow-list refused.
+    * Whether every one of these classes may be built.
     *
-    * @param array<int,true> $Seen Ids of the objects already visited.
+    * @param array<int,string> $classes
+    * @param int $kind `Serialized::OBJECTS` or `Serialized::ENUMS`.
     */
-   private function screen (mixed $value, array &$Seen, int $depth = 0): bool
+   private function permit (array $classes, int $kind): bool
    {
-      // ? `unserialize()` already bounded the decoded nesting at DEPTH, so going
-      //   past it here means the graph loops back through a reference rather
-      //   than actually being deeper. Everything a loop can reach was inspected
-      //   on the way down, so stopping is an answer, not a surrender — refusing
-      //   instead would turn a legitimately recursive array into a miss.
-      if ($depth > self::DEPTH) {
-         return false;
-      }
-
-      if (is_object($value) === true) {
-         // ?: The placeholder a refused class leaves behind
-         if ($value instanceof __PHP_Incomplete_Class) {
-            return true;
-         }
-
-         // ? A serialized graph can cycle back on itself through a reference;
-         //   visiting each object once keeps the walk finite
-         $id = spl_object_id($value);
-         if (isSet($Seen[$id]) === true) {
-            return false;
-         }
-         $Seen[$id] = true;
-
-         $value = get_object_vars($value);
-      }
-
-      // ?
-      if (is_array($value) === false) {
-         return false;
-      }
+      $last = null;
 
       // @@
-      foreach ($value as $item) {
-         if ($this->screen($item, $Seen, $depth + 1) === true) {
-            return true;
+      foreach ($classes as $class) {
+         // ? As the one before, in a list of the same
+         if ($class === $last) {
+            continue;
+         }
+         $last = $class;
+
+         // ? Declared. Never one by one: a record may name as many as it likes
+         if (isSet($this->names[$class])) {
+            continue;
+         }
+         // ! PHP folds class-name case when it matches the allow-list
+         $this->folded ??= array_change_key_case($this->names);
+         if (isSet($this->folded[strtolower($class)])) {
+            continue;
+         }
+
+         // ? Undeclared: only an enum already loaded, and only where it always was
+         if (
+            $kind === Serialized::OBJECTS
+            || static::ENUMS === false
+            || enum_exists($class, false) === false
+         ) {
+            return false;
          }
       }
 
       // :
-      return false;
+      return true;
    }
 }

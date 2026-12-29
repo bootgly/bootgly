@@ -33,8 +33,10 @@
       "ext-pcntl": "Required by the Console platform on Linux (workers, forks and signals)",
       "ext-posix": "Required by the Console platform on Linux (process control and privileges)",
       "ext-readline": "Line editing, history and TAB completion in the servers' Interactive console",
+      "ext-shmop": "Required, with ext-sysvsem, by the shared-memory cache driver, the default store of the RateLimit middleware and of Router\\MCP",
       "ext-sockets": "Required by the UDP server (UDP_Server_CLI, exclusive port binding) and by the hot reload of the TCP and HTTP servers (listener handoff)",
-      "ext-sqlite3": "Required by the SQLite database driver (ADI/Databases/SQL/Drivers/SQLite)"
+      "ext-sqlite3": "Required by the SQLite database driver (ADI/Databases/SQL/Drivers/SQLite)",
+      "ext-sysvsem": "Required, with ext-shmop, by the shared-memory cache driver, the default store of the RateLimit middleware and of Router\\MCP"
    },
    "autoload-dev": {
       "psr-4": {

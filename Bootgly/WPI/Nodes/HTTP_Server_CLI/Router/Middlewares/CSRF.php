@@ -27,6 +27,7 @@ use function strpos;
 use function strrpos;
 use function substr;
 use Closure;
+use LogicException;
 use SensitiveParameter;
 
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
@@ -108,6 +109,12 @@ class CSRF implements Middleware
     */
    public function process (object $Request, object $Response, Closure $next): object
    {
+      if ($Request instanceof Request && $Request->Body->streamed) { // @phpstan-ignore instanceof.alwaysTrue (runtime accepts test doubles)
+         throw new LogicException(
+            'CSRF middleware cannot validate a streamed HTTP/2 request body; exclude streamed routes or verify tokens from headers before streaming.'
+         );
+      }
+
       // ! Session
       $Session = $Request->Session;
       /** @var Session $Session */

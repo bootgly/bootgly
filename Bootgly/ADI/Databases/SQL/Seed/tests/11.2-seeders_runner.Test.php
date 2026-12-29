@@ -89,7 +89,7 @@ function clean (string $path): void
 return new Test(
    description: 'Database: SQL seed runner executes one or all rerunnable seeders',
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-runner-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-runner-' . uniqid('', true);
       $Database = new RecordingSQL;
       $Runner = new Runner($Database, $path, "{$path}.lock");
 

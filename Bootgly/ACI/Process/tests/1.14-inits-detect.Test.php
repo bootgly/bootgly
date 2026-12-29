@@ -13,11 +13,11 @@ use function mkdir;
 use function rmdir;
 use function scandir;
 use function symlink;
-use function sys_get_temp_dir;
 use function uniqid;
 use function unlink;
 
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 /**
@@ -29,7 +29,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'Inits::detect() names the booted init by its footprint, then PID 1, then the binaries',
    test: function () {
-      $base = sys_get_temp_dir() . '/bootgly-inits-' . uniqid();
+      $base = Temporaries::reserve('inits');
 
       $lay = static function (array $dirs = [], array $files = [], array $links = []) use ($base): string {
          $root = $base . '/' . uniqid();

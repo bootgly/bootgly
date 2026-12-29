@@ -22,7 +22,6 @@ use function fclose;
 use function fread;
 use function fwrite;
 use function gc_collect_cycles;
-use function hrtime;
 use function is_resource;
 use function json_encode;
 use function pack;
@@ -41,8 +40,6 @@ use function strrpos;
 use function substr;
 use function usleep;
 use Fiber;
-use ReflectionClassConstant;
-use ReflectionProperty;
 use RuntimeException;
 
 use Bootgly\ABI\Events\Emitter;
@@ -55,14 +52,11 @@ use Bootgly\ADI\Databases\SQL\Events;
 /**
  * A server ends the sessions it finds idle — a restart, an idle timeout, a kill — and the pool
  * still held them: each one failed the operation it was lent to. The pool now asks the driver
- * before it lends a session that idled past `Pool::GRACE`: an ended one is torn down and another
- * serves, one that only received an unasked message is kept, and one used a moment ago is lent
- * without the look, so a busy pool pays nothing for it — until any session is lost, which puts
- * every other one under suspicion. The scan that asks runs no caller's code and reads a bounded
- * amount: what died with a session is announced only once the pool call that found it has ended.
- *
- * Idle time is written into the pool's own record, never waited for, and no operation here is meant to
- * expire: a host stalled for less than a minute changes nothing.
+ * before it lends ANY idle session, regardless of how recently it was released: an ended one is
+ * torn down and another serves (eliminating sub-0.5 s idle burst failures), and one that only
+ * received an unasked message is kept. The scan that asks runs no caller's code and reads a
+ * bounded amount: what died with a session is announced only once the pool call that found it has
+ * ended.
  */
 return new Test(
    description: 'Pool: a session the server ended while it idled is replaced before it is lent',
@@ -74,22 +68,6 @@ return new Test(
       $name = (string) stream_socket_get_name($Listener, false);
       $port = (int) substr($name, (int) strrpos($name, ':') + 1);
 
-      // # The half second the manual promises: shorter, a busy pool would pay for looks it does not need
-      $grace = (new ReflectionClassConstant(Pool::class, 'GRACE'))->getValue();
-      yield assert(
-         assertion: $grace === 500_000_000,
-         description: 'A session idle for up to half a second is lent without the look: ' . json_encode($grace)
-      );
-
-      $Clock = new ReflectionProperty(Pool::class, 'parked');
-      // ! Make every idle session `$idled` nanoseconds idle; a negative time keeps it recent
-      $Age = static function (Pool $Pool, int $idled = 600_000_000) use ($Clock): void {
-         $parked = [];
-         foreach ($Pool->idle as $id => $Connection) {
-            $parked[$id] = hrtime(true) - $idled;
-         }
-         $Clock->setValue($Pool, $parked);
-      };
       $drain = static function ($peer): string {
          $bytes = '';
          while (($chunk = (string) fread($peer, 65536)) !== '') {
@@ -122,7 +100,7 @@ return new Test(
        *
        * @return array{kept:bool,dialed:bool,reached:bool,created:int,idle:int,busy:int,error:null|string,Protocol:null|Driver}
        */
-      $Run = static function (string $driver, string $say, bool $close, bool $idle = true) use ($Listener, $port, $Age, $drain, $answers): array {
+      $Run = static function (string $driver, string $say, bool $close) use ($Listener, $port, $drain, $answers): array {
          [$client, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
          stream_set_blocking($client, false);
          stream_set_blocking($peer, false);
@@ -154,14 +132,13 @@ return new Test(
             throw new RuntimeException("The {$driver} session did not return to idle: " . json_encode($First->error));
          }
 
-         // @ The server speaks or leaves while it idles
+         // @ The server speaks or leaves while it idles (immediately — zero grace skip)
          if ($say !== '') {
             fwrite($peer, $say);
          }
          if ($close) {
             fclose($peer);
          }
-         $Age($Database->Pool, $idle ? 600_000_000 : -60_000_000_000);
 
          $Protocol = $Database->Connection->Protocol;
          $Next = $Ask();
@@ -169,7 +146,7 @@ return new Test(
          $busy = count($Database->Pool->busy);
          $Database->advance($Next);
          $kept = is_resource($client);
-         $Accepted = @stream_socket_accept($Listener, $kept || $idle === false ? 0.0 : 1.0);
+         $Accepted = @stream_socket_accept($Listener, $kept ? 0.0 : 1.0);
          $result = [
             'kept' => $kept,
             'dialed' => $Accepted !== false,
@@ -218,14 +195,7 @@ return new Test(
          $result = $Run($driver, '', false);
          yield assert(
             assertion: $result['kept'] && $result['dialed'] === false && $result['reached'] && $result['error'] === null,
-            description: "{$driver}: a session still open is lent again after any idle time: {$Show($result)}"
-         );
-
-         // # Used a moment ago: lent without the look
-         $result = $Run($driver, '', true, idle: false);
-         yield assert(
-            assertion: $result['dialed'] === false && $result['error'] !== null,
-            description: "{$driver}: a session used within the grace is not probed: {$Show($result)}"
+            description: "{$driver}: a session still open is lent again immediately without a dial: {$Show($result)}"
          );
       }
 
@@ -361,7 +331,6 @@ return new Test(
          $Answer($Database, $Reset, $peer, $answer);
          fwrite($client, 'unread');
          fclose($peer);
-         $Age($Database->Pool);
          $Next = $Ask($Database);
          $state = json_encode([$Reset->error, $Connections[0]->socket !== null, $Next->error, $Next->Connection === $Connections[0]]);
          yield assert(
@@ -377,30 +346,26 @@ return new Test(
          $Next->Connection?->disconnect();
          fclose($Remote);
 
-         // # Both sessions end inside the grace: the first loss puts the other under suspicion
+         // # Both sessions end immediately after release (no grace skip): the very first
+         //   subsequent request probes and replaces both without any sub-0.5 s burst failure
          [$Database, , $peers] = $Pair($driver);
          $First = $Ask($Database);
          $Second = $Ask($Database);
          $Answer($Database, $First, $peers[0], $answer);
          $Answer($Database, $Second, $peers[1], $answer);
-         $idle = count($Clock->getValue($Database->Pool));
+         $idleCount = count($Database->Pool->idle);
          fclose($peers[0]);
          fclose($peers[1]);
-         $Age($Database->Pool, -60_000_000_000);
-         $Lost = $Ask($Database);
-         for ($turn = 0; $turn < 50 && $Lost->finished === false; $turn++) {
-            $Database->advance($Lost);
-         }
          $Next = $Ask($Database);
          $Database->advance($Next);
-         $state = json_encode([$idle, $Lost->error, $Next->error, $Database->Pool->created]);
+         $state = json_encode([$idleCount, $Next->error, $Database->Pool->created, count($Database->Pool->idle)]);
          yield assert(
-            assertion: $idle === 2
-               && $Lost->error !== null
+            assertion: $idleCount === 2
                && $Next->error === null
                && $Database->Pool->created === 1
+               && $Database->Pool->idle === []
                && $Take(),
-            description: "{$driver}: after one session is lost, the next is probed however recent: {$state}"
+            description: "{$driver}: sessions closed immediately after release are probed and replaced with zero burst error: {$state}"
          );
          $Next->Connection?->disconnect();
 
@@ -426,7 +391,6 @@ return new Test(
             if ($close) {
                fclose($peers[0]);
             }
-            $Age($Database->Pool);
             $Next = $Ask($Database);
             $open = $Session->socket !== null;
             $lent = $Next->Connection === $Session;
@@ -460,7 +424,6 @@ return new Test(
       fclose($peers[0]);
       unset($Dropped);
       gc_collect_cycles();
-      $Age($Database->Pool);
       $Next = $Database->query('SELECT 1');
       $state = json_encode([
          $parked, $Begin->state->name, $Sibling->error, $Next->error, $Database->Pool->created, count($Database->Pool->pending)
@@ -482,23 +445,6 @@ return new Test(
       );
 
       foreach ($answers as $driver => $answer) {
-         // # The idle time is recorded by every release, not by the first
-         [$Database, $Connections, $peers] = $Pair($driver);
-         $First = $Ask($Database);
-         $Answer($Database, $First, $peers[0], $answer);
-         $Age($Database->Pool, -60_000_000_000);
-         $Other = $Ask($Database);
-         $Again = $Ask($Database);
-         $Clock->setValue($Database->Pool, [spl_object_id($Connections[0]) => 1]);
-         $Answer($Database, $Again, $peers[0], $answer);
-         $recorded = $Clock->getValue($Database->Pool)[spl_object_id($Connections[0])] ?? 0;
-         yield assert(
-            assertion: $Again->Connection === $Connections[0] && $Again->error === null && $recorded > 1,
-            description: "{$driver}: a release renews the idle time: " . json_encode([$Again->error, $recorded])
-         );
-         $Other->Connection?->disconnect();
-         $Connections[0]->disconnect();
-
          // # Two sessions ended: one request replaces both, a BEGIN included
          [$Database, $Connections, $peers] = $Pair($driver);
          $One = $Ask($Database);
@@ -507,7 +453,6 @@ return new Test(
          $Answer($Database, $Two, $peers[1], $answer);
          fclose($peers[0]);
          fclose($peers[1]);
-         $Age($Database->Pool);
          if ($driver === 'redis') {
             $Next = $Ask($Database);
          }
@@ -543,7 +488,6 @@ return new Test(
                $drain($peers[0]);
                fwrite($peers[0], $answer);
             }
-            $Age($Database->Pool);
             $Next = $Ask($Database);
             $Database->advance($Sibling);
             $state = json_encode([$Sibling->state->name, $Sibling->error, $Next->error, count($Database->Pool->idle)]);
@@ -570,7 +514,6 @@ return new Test(
          $Database->advance($Sibling);
          $drain($peers[0]);
          fclose($peers[0]);
-         $Age($Database->Pool);
          $held = null;
          $Pool = $Database->Pool;
          $id = spl_object_id($Connections[1]);
@@ -615,7 +558,6 @@ return new Test(
          }
          $drain($peers[0]);
          fclose($peers[0]);
-         $Age($Database->Pool);
          $Doomed[0]->Waker = static function () use ($Database, $Doomed): void {
             $Database->Pool->withdraw($Doomed[1]);
             $Database->advance($Doomed[2]);
@@ -647,7 +589,6 @@ return new Test(
             $drain($peers[$index]);
             fclose($peers[$index]);
          }
-         $Age($Database->Pool);
          $Sent[0]->Waker = static function () use ($Database, $Sent): void {
             $Database->advance($Sent[1]);
          };
@@ -677,7 +618,6 @@ return new Test(
             $Database->advance($Doomed[1]);
             $drain($peers[0]);
             fclose($peers[0]);
-            $Age($Database->Pool);
             $Doomed[0]->Waker = static function () use ($how): void {
                if ($how === 'throws') {
                   throw new RuntimeException('The awaiter failed.');
@@ -723,7 +663,6 @@ return new Test(
          $Two = $Ask($Database);
          $Answer($Database, $One, $peers[0], $answers[$driver]);
          fwrite($peers[0], substr($push, 0, 9));
-         $Age($Database->Pool);
          $Next = $Ask($Database);
          $rest = substr($push, 9);
          $Answer($Database, $Next, $peers[0], "{$rest}{$answers[$driver]}");
@@ -741,7 +680,6 @@ return new Test(
          $Answer($Database, $One, $peers[0], $answers[$driver]);
          $backlog = str_repeat($push, 4_000);
          $written = fwrite($peers[0], $backlog);
-         $Age($Database->Pool);
          $Next = $Ask($Database);
          /** @var resource $socket */
          $socket = $Connections[0]->socket;
@@ -758,25 +696,6 @@ return new Test(
          $Two->Connection?->disconnect();
          $Connections[0]->disconnect();
       }
-
-      // # A session passed over is looked at once per grace, not by every request
-      [$Database, $Connections, $peers] = $Pair('pgsql');
-      $One = $Database->query('SELECT 1');
-      $Two = $Database->query('SELECT 1');
-      $Database->advance($One);
-      $Database->Pool->withdraw($One);
-      $Answer($Database, $Two, $peers[1], $answers['pgsql']);
-      $Age($Database->Pool);
-      $id = spl_object_id($Connections[0]);
-      $before = $Clock->getValue($Database->Pool)[$id];
-      $Next = $Database->query('SELECT 1');
-      $after = $Clock->getValue($Database->Pool)[$id];
-      yield assert(
-         assertion: $Next->Connection === $Connections[1]
-            && isset($Database->Pool->idle[$id])
-            && $after - $before >= 600_000_000,
-         description: 'pgsql: a detached session passed over is not probed again within the grace: ' . json_encode($after - $before)
-      );
 
       // # A batch half written on an idle session: what the server answers early is not a goodbye, and
       //   when the server closed the session its awaiter wakes after the scan too
@@ -800,7 +719,6 @@ return new Test(
          else {
             fwrite($peers[0], $PG('1', ''));
          }
-         $Age($Pool);
          $held = null;
          $id = spl_object_id($Connections[1]);
          $Sibling->Waker = static function () use ($Pool, $id, &$held): void {
@@ -843,7 +761,6 @@ return new Test(
          $Database->advance($Sibling);
          $drain($peers[0]);
          fclose($peers[0]);
-         $Age($Database->Pool);
          $Begin = new SQL\Operation(null, 'BEGIN', timeout: 60.0);
          $Begin->lock = true;
          [$Heard, $Handler] = $Listen(static fn () => $Database->Pool->assign($Begin));
@@ -881,7 +798,6 @@ return new Test(
       unset($Claimant);
       gc_collect_cycles();
       fclose($peers[0]);
-      $Age($Database->Pool);
       [$Heard, $Handler] = $Listen(static fn () => $Answer($Database, $Two, $peers[1], $answers['pgsql']));
       try {
          $Database->advance($Begin);
@@ -915,7 +831,6 @@ return new Test(
          $Database->advance($Sibling);
          $drain($peers[0]);
          fclose($peers[0]);
-         $Age($Database->Pool);
          if ($throws) {
             $Sibling->Waker = static function (): void {
                throw new RuntimeException('The awaiter failed.');
@@ -944,7 +859,6 @@ return new Test(
       // # A driver with no server keeps its connection — and its data
       $Database = new SQL(['driver' => 'sqlite', 'database' => ':memory:', 'pool' => ['min' => 0, 'max' => 1]]);
       $Database->await($Database->query('CREATE TABLE kept (value INTEGER)'));
-      $Age($Database->Pool);
       $Protocol = $Database->Connection->Protocol;
       $Insert = $Database->await($Database->query('INSERT INTO kept VALUES (1)'));
       yield assert(

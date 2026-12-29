@@ -319,11 +319,27 @@ return new Suite(
       '1.156-http2_hpack_memo_and_interleaved_watch',
       // # 1.5.x (REQ-21 / REQ-22 / ENC-20): Pooled Request WeakMap isolation (Exchange/Cancellation/Ownership) and destructor-safe error boundaries
       '1.157-pool_weakmap_and_error_boundary',
+      // # 1.6.0: a failure in the forked Auto-TLS helper, certifier or startup sweep is reported and never runs the application around start()
+      '1.158-autotls_children_containment',
       // # 1.5.6: what a reload hands back, pass by pass
       '1.159-shed_reload',
       // # 1.5.6: the hooks that the encoder reads do not kill the worker under the tracing JIT of PHP 8.5
       '1.160-encoder_hooks_jit_live',
       // # 1.5.7: what an open multipart/form-data stream costs over HTTP/2
       '1.161-http2_form_streams',
+      // # 1.6.0: Eviction lifecycle guards — WeakMap context identity, grace bounds, Buffers accounting, trace trimming, running-cancel Readiness, and Abandonment unwind
+      '1.162-eviction_lifecycle_guards',
+      // # 1.6.0 (Phase 5): HTTP/2 server streaming (5a early answers & DEC-5 trailers, 5b opt-in streamed requests & flow control, 5c full-duplex Writer, backpressure, trailers & eviction)
+      '1.163-http2_server_streaming',
+      // # 1.6.0 (TLS-3, TLS-13, TLS-15, TLS-16, TLS-20): Auto-TLS full-disk & unwritable-store resilience
+      '1.164-autotls_full_disk_resilience',
+      // # 1.6.0 (rc.1): UTF-8 upload filenames, configurable maxBodyTime, multipart boundary, unmatched 404 + intercept(), scoped health, Request::$listener/$serverPort
+      '1.165-rc1_http_server_defects',
+      // # 1.6.0 (TLS-14, TLS-17, TLS-4, Items 6/11/14/16/35/37): Auto-TLS resilience, mTLS probe, pending order resume, backoff visibility & publicPort
+      '1.166-autotls_rc1_resilience_and_mtls',
+      // # 1.6.0 (beta.3 Cluster A): Router HEAD-to-GET fallback (RFC 9110 §9.3.2), mediated/touched 404 detection & Downloads O_CLOEXEC
+      '1.167-router_head_fallback_404_and_downloads_cloexec',
+      // # 1.6.0 (Item 84): speculative Router warm-up preserves pre-yield View->layout & Header->preset on self::$Response and rolls back on abort
+      '1.168-warmup_response_persistence',
    ]
 );

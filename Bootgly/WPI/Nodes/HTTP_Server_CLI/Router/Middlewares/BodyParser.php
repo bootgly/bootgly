@@ -16,6 +16,7 @@ use function strlen;
 use Closure;
 
 use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
 class BodyParser implements Middleware
@@ -59,6 +60,14 @@ class BodyParser implements Middleware
       $contentLength = $Request->Header->get('Content-Length'); // @phpstan-ignore-line
       if ($contentLength !== null && (int) $contentLength > $this->maxSize) {
          return $Response(code: 413, body: 'Payload Too Large'); // @phpstan-ignore-line
+      }
+
+      // ?: Streamed HTTP/2 request — tighten the pull reader's byte cap
+      //   instead of reading the buffered body
+      if ($Request instanceof Request && $Request->Body->streamed) {
+         $Request->Body->limit($this->maxSize);
+
+         return $next($Request, $Response);
       }
 
       // ? Validate actual body size. A multipart body never lands in `input`:

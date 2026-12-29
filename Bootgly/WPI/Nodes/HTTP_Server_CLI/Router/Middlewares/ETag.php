@@ -77,6 +77,13 @@ class ETag implements Middleware, Sealing
     */
    private function tag (object $Request, object $Response): void
    {
+      // ? Never compute ETag or revalidate 304 on a low-level streaming head (`Response::open()`):
+      //   no buffered body exists yet and 304 forbids a streamed body.
+      // @phpstan-ignore instanceof.alwaysTrue (unit tests pass mock Response doubles)
+      if ($Response instanceof Response && ($Response->opening || $Response->committed)) {
+         return;
+      }
+
       // ? Only validate cacheable responses (audit F-11): 2xx success / 3xx
       //   redirect. Error and auth-challenge bodies (4xx/5xx) must never be
       //   ETagged or 304-revalidated — caching them risks serving a stale

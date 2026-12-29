@@ -42,5 +42,9 @@ return new Suite(
       '12.20-orm_hydrate_casts',
       // # 1.5.0: literal LIKE match modes escape %, _ and \ across dialects
       '12.21-orm_selection_literal_match',
+      // # 1.6.0: ordered relation loading across direct, pivot, eager and lazy loads
+      '12.22-orm_ordered_relations',
+      '12.23-orm_ordered_relations_postgresql_live',
+      '12.24-orm_ordered_relations_mysql_live',
    ]
 );

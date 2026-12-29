@@ -31,6 +31,7 @@ use InvalidArgumentException;
 use JsonException;
 use Throwable;
 
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\ACI\Events\Overrun;
 use Bootgly\API\RPC\JSON\Fault;
 
@@ -44,8 +45,10 @@ use Bootgly\API\RPC\JSON\Fault;
  * both become an array); return a `stdClass` where the client must receive
  * `{}`. A method raises `JSON\Fault` for a designed error; a time budget it
  * outran (an `Overrun`) becomes `-32001 Request timed out` with the budget as
- * `data.timeout`; anything else it throws becomes `-32603 Internal error`,
- * without its message. Both are handed to the Reporter.
+ * `data.timeout`; an `Abandonment` (its caller left) unwinds straight out of
+ * the dispatcher so remaining batch calls never run and the Reporter is not
+ * notified; anything else it throws becomes `-32603 Internal error`,
+ * without its message. Overruns and internal errors are handed to the Reporter.
  *
  * `handle()` takes the raw payload and returns the JSON to send, or null when
  * nothing is owed (only notifications came in) — an HTTP transport answers
@@ -251,6 +254,9 @@ final class JSON
 
          return $notification ? null : self::fail($id, self::REQUEST_TIMEOUT, 'Request timed out', $data);
       }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
+      }
       catch (Throwable $Throwable) {
          $this->report($Throwable, $request, $context);
 
@@ -321,6 +327,9 @@ final class JSON
       try {
          return json_encode($response, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
       }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
+      }
       catch (Throwable $Throwable) {
          $this->report($Throwable, $request, $context);
 
@@ -333,7 +342,8 @@ final class JSON
 
    /**
     * Hand an internal failure to the Reporter, when there is one; an exception
-    * the Reporter itself raises is dropped, so the response still goes out.
+    * the Reporter itself raises is dropped (except an `Abandonment`, which
+    * unwinds the abandoned call), so the response still goes out.
     */
    private function report (Throwable $Throwable, mixed $request, mixed $context): void
    {
@@ -345,6 +355,9 @@ final class JSON
       // @
       try {
          ($this->Reporter)($Throwable, is_array($request) ? $request : [], $context);
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Throwable) {
          // ! Dropped: the response still goes out

@@ -185,6 +185,7 @@ class Encoder_Testing extends Encoders
                || $Request->pinned
                || $Request->stream !== 0
                || $Request->base !== ''
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || (($headerObjects || $Request->Header::class !== Header::class) && $HeaderDirty($Request->Header));
@@ -284,6 +285,9 @@ class Encoder_Testing extends Encoders
                $dirty = true;
                $Request->pinned = false;
             }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $Request->Body->detach();
+            }
             if (
                $Request->Body->raw !== ''
                || $Request->Body->input !== null
@@ -339,6 +343,7 @@ class Encoder_Testing extends Encoders
             $tampered = $forgedPin
                || $exchangeChanged
                || $HeadDirty($Request)
+               || ($Request->Body->streaming && $Request->Body->streamed)
                || $Request->Body->raw !== ''
                || $Request->Body->input !== null
                || $Request->_fields !== []
@@ -376,6 +381,10 @@ class Encoder_Testing extends Encoders
                      }
                      $again = true;
                   }
+                  if ($Request->Body->streaming && $Request->Body->streamed) {
+                     $Request->Body->detach();
+                     $again = true;
+                  }
                   if ($Request->Body->raw !== '') {
                      $Request->Body->raw = '';
                      $again = true;
@@ -389,6 +398,9 @@ class Encoder_Testing extends Encoders
 
                if ($again) {
                   $QuarantineDrain($Request, $PriorExchange, true);
+               }
+               if ($Request->Body->streaming) {
+                  $Request->Body->detach();
                }
                $Request->Body->raw = '';
                $Request->Body->input = null;
@@ -407,7 +419,8 @@ class Encoder_Testing extends Encoders
       self::$SweepPayload = Closure::bind(
          static function (Request $Request) use ($QuarantineDrain): bool {
             if (
-               $Request->Body->raw === ''
+               ($Request->Body->streaming === false || $Request->Body->streamed === false)
+               && $Request->Body->raw === ''
                && $Request->Body->input === null
                && $Request->_fields === []
             ) {
@@ -418,6 +431,10 @@ class Encoder_Testing extends Encoders
                $again = false;
                if ($Request->_fields !== []) {
                   $Request->_fields = [];
+                  $again = true;
+               }
+               if ($Request->Body->streaming && $Request->Body->streamed) {
+                  $Request->Body->detach();
                   $again = true;
                }
                if ($Request->Body->raw !== '') {
@@ -432,6 +449,9 @@ class Encoder_Testing extends Encoders
             while ($again && ++$rounds < 8);
             if ($again) {
                $QuarantineDrain($Request, null, false);
+            }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
             }
             $Request->Body->raw = '';
             $Request->Body->input = null;
@@ -473,6 +493,10 @@ class Encoder_Testing extends Encoders
                $dirty = true;
                $Request->attributes = [];
             }
+            if ($Request->Body->streaming && $Request->Body->streamed) {
+               $dirty = true;
+               $Request->Body->detach();
+            }
             if ($Request->Body->raw !== '') {
                $dirty = true;
                $Request->Body->raw = '';
@@ -509,6 +533,7 @@ class Encoder_Testing extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -559,6 +584,9 @@ class Encoder_Testing extends Encoders
                $hadObjects = true;
                $Request->attributes = [];
             }
+            if ($Request->Body->streaming) {
+               $Request->Body->detach();
+            }
             $Request->Body->raw = '';
             $Request->Body->input = null;
             if (
@@ -575,6 +603,7 @@ class Encoder_Testing extends Encoders
             $Request->address = '';
             $Request->peer = '';
             $Request->port = 0;
+            $Request->listener = 0;
             $Request->scheme = '';
             $Request->method = '';
             $Request->protocol = '';
@@ -621,7 +650,9 @@ class Encoder_Testing extends Encoders
          Cache::$entries === []
          || $Request->closeConnection
          || $Request->protocol !== 'HTTP/1.1'
-         || $Request->URI === Server::$health
+         || $Request->URI === (Server::$healths === []
+            ? Server::$health
+            : (Server::$healths[$Request->listener] ?? null))
          || (Server::$metrics !== null && Exposition::match($Request->URI))
          || strncmp($Request->URI, Challenge::PREFIX, 28) === 0
       ) {
@@ -905,12 +936,16 @@ class Encoder_Testing extends Encoders
 
       // ! Response
       // @
+      $dispatched = false;
       try {
          // ?: Built-in health endpoint (K8s probes) — dispatched before the
          //   middleware pipeline (mirrors Encoder_)
          if (
-            Server::$health !== null
-            && $Request->URI === Server::$health
+            (Server::$health !== null || Server::$healths !== [])
+            && ($health = Server::$healths === []
+               ? Server::$health
+               : (Server::$healths[$Request->listener] ?? null)) !== null
+            && $Request->URI === $health
             && ($Request->method === 'GET' || $Request->method === 'HEAD')
          ) {
             Check::respond($Request, $Response);
@@ -935,6 +970,9 @@ class Encoder_Testing extends Encoders
             $Response->send('');
          }
          else {
+            $dispatched = true;
+            Decoder_HTTP2::$Streamed = null;
+
             if ($mediated) {
                $Response->guard();
                if ($guarded === false) {
@@ -972,6 +1010,12 @@ class Encoder_Testing extends Encoders
                      return $Res;
                   }
 
+                  $beforeTouches = $Res->touches;
+                  $beforeSource = $Res->source;
+                  $before = $mediated
+                     ? [Encoder_::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+                     : null;
+
                   $Result = (SAPI::$Handler)($Request, $Res, $Router);
 
                   // ?: Handler returned a Response directly — short-circuit
@@ -986,9 +1030,44 @@ class Encoder_Testing extends Encoders
                   // @ Resolve through the cache (handler may have yielded a Generator
                   //   of routes, or registered routes via direct $Router->route() calls)
                   $Routes = $Result instanceof Generator ? $Result : null;
+                  $matched = false;
                   foreach ($Router->routing($Routes) as $Responses) {
                      if ($Responses instanceof Response) {
                         $Res = $Responses;
+                        $matched = true;
+                     }
+                  }
+
+                  // ?: Mirror production: answer 404 through root-scope intercept()
+                  //   middlewares when routing ran, no route matched, and the handler
+                  //   left $Response untouched (not sent, not explicitly touched,
+                  //   no rendered source, still empty 200).
+                  if (
+                     $matched === false
+                     && $Res->sent === false
+                     && $Res->touches === $beforeTouches
+                     && $Res->source === $beforeSource
+                     && $Res->code === 200
+                     && $Res->Body->raw === ''
+                  ) {
+                     $untouched = $before !== null
+                        ? $before === [Encoder_::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
+                        : (
+                           $Res->deferred === false
+                           && $Res->stream === false
+                           && $Res->chunked === false
+                           && $Res->encoded === false
+                           && $Res->cacheable
+                           && $Res->Protocol === null
+                           && $Res->hints === ''
+                           && $Res->Header->fields === []
+                           && $Res->Header->queued === []
+                           && $Res->Header->prepared === []
+                           && $Res->Header->masked === []
+                           && $Res->Header->type === 'text/html; charset=UTF-8'
+                        );
+                     if ($untouched) {
+                        $Res = $Router->miss($Request, $Res);
                      }
                   }
 
@@ -1049,6 +1128,13 @@ class Encoder_Testing extends Encoders
          Throwables::drop($Throwable);
          unset($Response);
          $Response = $Errored;
+      }
+
+      // ? Per-test isolation: clear streamed matcher after user dispatch so
+      //   Test N's Router never leaks into Test N+1's HTTP/2 HEADERS decode,
+      //   while preserving built-in probes and explicit swaps back to Encoder_.
+      if ($dispatched && Server::$Encoder instanceof self) {
+         Decoder_HTTP2::$Streamed = null;
       }
 
       // ---

@@ -47,6 +47,7 @@ return new Lint(
       Rules::Spacing,
       Rules::Casing,
       Rules::Sections,
+      Rules::Relaxations,
    ],
    Exemptions: [
    ]

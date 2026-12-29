@@ -131,7 +131,7 @@ return new Test(
       file_put_contents("{$unreadable}/__LEAF__.Project.php", "<?php\nreturn null;\n");
       chmod("{$unreadable}/__LEAF__.Project.php", 0000);
       $refused = [];
-      foreach ([['Lib/None', []], ['Data/Sub', ['interfaces' => ['CLI']]]] as [$path, $meta]) {
+      foreach ([['Lib/None', []], ['Data/Sub', ['interfaces' => ['CLI']]], ['DESKTOP/Sub', ['interfaces' => ['CLI']]], ['AI/Sub', ['interfaces' => ['CLI']]]] as [$path, $meta]) {
          try {
             if (Projects::generate($unreadable, $path, $meta, $base) !== false) {
                $refused[] = "{$path}: accepted";

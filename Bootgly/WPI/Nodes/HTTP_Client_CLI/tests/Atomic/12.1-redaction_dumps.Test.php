@@ -64,6 +64,8 @@ return new Test(
       $completed = 'SYNTH-HTTP-CLIENT-H2-COMPLETED-12.1';
       $fragment = 'SYNTH-HTTP-CLIENT-H2-FRAGMENT-12.1';
       $partial = 'SYNTH-HTTP-CLIENT-H2-PARTIAL-12.1';
+      $nextSecret = 'SYNTH-HTTP-CLIENT-NEXT-STREAM-12.1';
+      $keyedSecret = 'SYNTH-HTTP-CLIENT-KEYED-STREAM-12.1';
       $certificate = '/nonexistent/visible-certificate-12.1.pem';
       $path = '/visible-path-12.1';
       $accept = 'text/visible-accept-12.1';
@@ -100,6 +102,10 @@ return new Test(
       $Configs = new Configs(host: '127.0.0.1', port: 1, secure: $secure);
       $Client = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_TEST);
       $Client->configure($Configs);
+      $Client->on(Request\Events::Receive, static function (string $c) use ($nextSecret): void {
+         $_ = "{$nextSecret}{$c}";
+      });
+      $Client->on(Request\Events::Send, static fn (): string => $keyedSecret, key: 'sec');
       // ! A request with credential headers, encoded and memoized as a dispatch does
       $Request = new Request;
       $Request('GET', $path, [
@@ -167,7 +173,7 @@ return new Test(
 
       $Holders = [
          'HTTP_Client_CLI\Configs' => [$Configs, [$passphrase], [$certificate]],
-         'HTTP_Client_CLI' => [$Client, [$passphrase, $bearer, $session], [$certificate]],
+         'HTTP_Client_CLI' => [$Client, [$passphrase, $bearer, $session, $nextSecret, $keyedSecret], [$certificate]],
          'Request' => [$Request, [$bearer, $session, $pending], [$path, $accept]],
          'Request\Raw\Header' => [$Request->Header, [$bearer, $session], [$accept]],
          'Request\Response\Raw\Header' => [$Response, [$issued], [$type]],
@@ -220,9 +226,9 @@ return new Test(
       $Trait = new ReflectionMethod(Redactable::class, '__debugInfo');
       $expected = [
          'HTTP_Client_CLI\Configs' => ['secure'],
-         'HTTP_Client_CLI' => ['Encodings', 'secure'],
+         'HTTP_Client_CLI' => ['Encodings', 'nextStream', 'secure', 'streamHandlers'],
          'Request' => ['encoded', 'pendingBuffer'],
-         'Request\Raw\Header' => ['fields', 'raw'],
+         'Request\Raw\Header' => ['fields', 'raw', 'snapshot'],
          'Request\Response\Raw\Header' => ['fields', 'raw'],
          'Session' => ['buffer', 'done', 'fragments', 'outbox']
       ];

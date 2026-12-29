@@ -24,6 +24,8 @@ use function in_array;
 use function is_array;
 use function is_file;
 use function is_string;
+use function realpath;
+use function str_contains;
 use function str_replace;
 
 use const Bootgly\ABI\BOOTSTRAP_FILENAME;
@@ -197,16 +199,58 @@ class Scripts
       }
 
       // !
-      $this->filename = self::normalize($this->filename);
+      $raw = $this->filename;
+      $this->filename = self::normalize($raw);
 
       // @
       // Global scripts (absolute paths)
-      if (in_array($this->filename, $this->scripts) !== false) {
+      if (in_array($this->filename, $this->scripts, true)) {
          return $this->validation = 1;
       }
       // Local scripts (relative to scripts/ working directory)
-      if (in_array($this->path . '/' . $this->filename, $this->scripts) !== false) {
+      if (in_array("{$this->path}/{$this->filename}", $this->scripts, true)) {
          return $this->validation = 0;
+      }
+
+      // ? Symlinked invocation (e.g. `php atual/bootgly` or a reload via a
+      //   link in another directory): resolve the raw path before lexical
+      //   normalization and match its canonical realpath against registered
+      //   absolute entries. Try `getcwd()` first so a stale `PWD` cannot mask
+      //   a different relative file in the real working directory. Skip
+      //   `realpath()` when `$raw` contains a NUL byte so malformed inputs
+      //   never raise `ValueError`.
+      if (str_contains($raw, "\0") === false) {
+         $absolute = $raw !== '' && ($raw[0] === '/' || $raw[0] === DIRECTORY_SEPARATOR);
+         $real = false;
+         if ($absolute) {
+            $real = realpath($raw);
+         }
+         else {
+            $cwd = getcwd();
+            if (is_string($cwd)) {
+               $real = realpath("{$cwd}/{$raw}");
+            }
+            if (
+               $real === false
+               && $this->path !== ''
+               && $this->path !== $cwd
+               && str_contains($this->path, "\0") === false
+            ) {
+               $real = realpath("{$this->path}/{$raw}");
+            }
+         }
+         if (
+            is_string($real)
+            && ($real[0] === '/' || $real[0] === DIRECTORY_SEPARATOR)
+            && in_array($real, $this->scripts, true)
+         ) {
+            $bootstrap = $this->includes['filenames']['bootstrap'] ?? [];
+            if (is_array($bootstrap) && in_array($real, $bootstrap, true)) {
+               return $this->validation = 1;
+            }
+
+            return $this->validation = 0;
+         }
       }
 
       return $this->validation = -1;

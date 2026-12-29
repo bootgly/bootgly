@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\DNS_Client_CLI\Tests\TCP;
 
 
-use const STREAM_SERVER_BIND;
 use function array_column;
 use function array_shift;
 use function assert;
@@ -50,6 +49,7 @@ use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer\Outcomes;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Cache;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Query;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Harness;
+use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Nameserver;
 
 
 return new Test(
@@ -65,8 +65,7 @@ return new Test(
          if (is_resource($UDP)) {
             fclose($UDP);
          }
-         $UDP = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         assert(is_resource($UDP));
+         $UDP = Nameserver::bind();
          $local = (string) stream_socket_get_name($UDP, false);
          $port = (int) substr($local, (int) strrpos($local, ':') + 1);
          $TCP = @stream_socket_server("tcp://127.0.0.1:{$port}", $code, $message);

@@ -111,7 +111,8 @@ return new Test(
 
       yield assert(
          assertion: count($SQL->queries) === 2
-            && $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" ORDER BY "id" ASC LIMIT 10'
+            && $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" ORDER BY "id" ASC LIMIT 10 OFFSET ?1'
+            && $SQL->queries[0]['parameters'] === [0]
             && $SQL->queries[1]['sql'] === 'SELECT COUNT(*) AS "total" FROM "paged_users"'
             && count($body['items']) === 10
             && $body['page'] === 1
@@ -132,7 +133,8 @@ return new Test(
       $body = $Resource->paginate(PagedUser::class);
 
       yield assert(
-         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 5 OFFSET 5')
+         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 5 OFFSET ?1')
+            && $SQL->queries[0]['parameters'] === [5]
             && $body['page'] === 2
             && $body['pages'] === 5
             && $Response->Header->get('Link') === '</users?limit=5&q=ada&page=3>; rel="next", </users?limit=5&q=ada&page=1>; rel="prev"',
@@ -144,7 +146,7 @@ return new Test(
       $Resource->paginate(PagedUser::class);
 
       yield assert(
-         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 100'),
+         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 100 '),
          description: 'Request limits above the cap clamp to the configured maximum'
       );
 
@@ -152,7 +154,7 @@ return new Test(
       $Resource->paginate(PagedUser::class);
 
       yield assert(
-         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 10'),
+         assertion: str_contains($SQL->queries[0]['sql'], 'LIMIT 10 '),
          description: 'Invalid request limits fall back to the configured default'
       );
 
@@ -163,7 +165,8 @@ return new Test(
 
       yield assert(
          assertion: count($SQL->queries) === 1
-            && $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" ORDER BY "id" ASC LIMIT 3'
+            && $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" ORDER BY "id" ASC LIMIT 3 OFFSET ?1'
+            && $SQL->queries[0]['parameters'] === [0]
             && count($body['items']) === 2
             && $body['next'] === $token
             && isSet($body['total']) === false
@@ -177,8 +180,8 @@ return new Test(
       $Resource->paginate(PagedUser::class);
 
       yield assert(
-         assertion: $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" WHERE (("id" > ?1)) ORDER BY "id" ASC LIMIT 3'
-            && $SQL->queries[0]['parameters'] === [2],
+         assertion: $SQL->queries[0]['sql'] === 'SELECT "id", "name" FROM "paged_users" WHERE (("id" > ?1)) ORDER BY "id" ASC LIMIT 3 OFFSET ?2'
+            && $SQL->queries[0]['parameters'] === [2, 0],
          description: 'Cursor tokens restrict the keyset page through bound parameters'
       );
 

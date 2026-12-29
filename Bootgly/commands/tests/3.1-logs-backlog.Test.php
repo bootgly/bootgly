@@ -7,19 +7,17 @@ use function assert;
 use function file_put_contents;
 use function glob;
 use function json_encode;
-use function mkdir;
 use function rewind;
 use function rmdir;
 use function str_contains;
 use function stream_get_contents;
 use function strpos;
 use function substr_count;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 
 use const Bootgly\CLI;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\CLI\Terminal\Output;
 
 
@@ -27,8 +25,7 @@ return new Test(
    description: '`bootgly logs` prints the filtered backlog and exits',
    test: function () {
       // ! Fixture logs directory
-      $dir = sys_get_temp_dir() . '/bootgly-logscmd-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('logscmd');
 
       $line = static function (float $timestamp, string $level, string $channel, string $message, string $project, null|string $instance = null): string {
          $data = [

@@ -252,11 +252,11 @@ return new Test(
       };
 
       try {
-         // ! upload() serves the files of the running project only: the Demo
-         //   project every server suite mounts, unless one already is — a
-         //   constant, so it stays mounted for the rest of the process
+         // ! upload() serves the files of the running project only: the copy of
+         //   the Demo project every server suite mounts, unless one already is —
+         //   a constant, so it stays mounted for the rest of the process
          if (defined('BOOTGLY_PROJECT') === false) {
-            define('BOOTGLY_PROJECT', require BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php');
+            define('BOOTGLY_PROJECT', require __DIR__ . '/../fixtures/demo_project.php');
          }
          // ! The file: far larger than a socket pair holds, so the upload is
          //   still owed when the hold is released; in a folder of this case's

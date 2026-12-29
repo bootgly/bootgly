@@ -11,10 +11,13 @@
 namespace Bootgly\ACI\Queues\Drivers;
 
 
+use function array_keys;
+use function array_unique;
 use function count;
 use function is_subclass_of;
 use function max;
 use function microtime;
+use function sort;
 use RuntimeException;
 use Throwable;
 
@@ -102,7 +105,13 @@ class Sync extends Driver
             }
 
             $Handler = new $class();
-            $Handler->handle($Job);
+            $Job->bind(fn (): bool => $this->renew($queue, $Job));
+            try {
+               $Handler->handle($Job);
+            }
+            finally {
+               $Job->bind(null);
+            }
 
             $duration = (microtime(true) - $started) * 1000;
             $this->Processed[$queue][] = $Job;
@@ -143,21 +152,30 @@ class Sync extends Driver
    public function reserve (string $queue): null|Job
    {
       $now = $this->now;
+      $Picked = null;
+      $pickedId = null;
 
-      // @@
+      // @@ Select the earliest due job (FIFO tie-breaker on equal timestamps)
       foreach ($this->Ready[$queue] ?? [] as $id => $Job) {
          if ($Job->available > $now) {
             continue;
          }
 
-         unset($this->Ready[$queue][$id]);
-         $this->Reserved[$queue][$id] = $Job;
-
-         return $Job;
+         if ($Picked === null || $Job->available < $Picked->available) {
+            $Picked = $Job;
+            $pickedId = $id;
+         }
       }
 
+      if ($Picked === null || $pickedId === null) {
+         return null;
+      }
+
+      unset($this->Ready[$queue][$pickedId]);
+      $this->Reserved[$queue][$pickedId] = $Picked;
+
       // :
-      return null;
+      return $Picked;
    }
 
    /**
@@ -246,5 +264,36 @@ class Sync extends Driver
 
       // :
       return true;
+   }
+
+   /**
+    * Synchronous in-memory jobs have no expiring cross-process lease; renewal always succeeds.
+    *
+    * @param string $queue Queue the job belongs to.
+    * @param Job $Job Reserved job to renew.
+    */
+   public function renew (string $queue, Job $Job): bool
+   {
+      // :
+      return true;
+   }
+
+   /**
+    * Enumerate all queue names seen by this in-memory driver.
+    *
+    * @return list<string>
+    */
+   public function list (): array
+   {
+      $names = array_unique([
+         ...array_keys($this->Ready),
+         ...array_keys($this->Reserved),
+         ...array_keys($this->Processed),
+         ...array_keys($this->Failed),
+      ]);
+      sort($names);
+
+      // :
+      return $names;
    }
 }

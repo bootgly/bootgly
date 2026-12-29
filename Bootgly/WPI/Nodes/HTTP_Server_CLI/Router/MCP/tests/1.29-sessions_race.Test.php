@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -43,7 +44,7 @@ $racer = hash('sha256', 'value:racer');
 $competitor = str_repeat('c', 32);
 // ! A store whose first read of the racer's index — once per store, not per
 //   worker — lands a competing mint before it returns
-$Racing = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-race:']) extends Cache {
+$Racing = new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-race:']) extends Cache {
    public string $principal = '';
    public string $competitor = '';
    public function fetch (string $key): mixed
@@ -63,7 +64,7 @@ $Racing->principal = $racer;
 $Racing->competitor = $competitor;
 // ! A store that refuses every index write and logs the session records it
 //   creates and deletes
-$Refusing = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-refuse:']) extends Cache {
+$Refusing = new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-refuse:']) extends Cache {
    private function log (string $entry): void
    {
       $log = parent::fetch('log');
@@ -100,7 +101,7 @@ $Refusing = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' =
 };
 // ! A store whose read of an index, once armed by the test process, lands a
 //   competing mint before it returns — armed around a DELETE
-$Dropping = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-drop:']) extends Cache {
+$Dropping = new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-drop:']) extends Cache {
    public string $competitor = '';
    public function fetch (string $key): mixed
    {
@@ -117,7 +118,7 @@ $Dropping = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' =
 $Dropping->competitor = $competitor;
 // ! A store whose index swap, once armed, first lands a DELETE of the
 //   newest listed session (record and id) — the swap then fails
-$Shrinking = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-shrink:']) extends Cache {
+$Shrinking = new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-shrink:']) extends Cache {
    public function swap (string $key, mixed $expected, mixed $value, int $TTL = 0, array $tags = []): bool
    {
       if (str_starts_with($key, 'principal:') && parent::evict('race:armed', true)) {
@@ -133,7 +134,7 @@ $Shrinking = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' 
    }
 };
 // ! A store whose every read of an index fails (a store outage mid-mint)
-$Failing = new class(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-fail:']) extends Cache {
+$Failing = new class(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-fail:']) extends Cache {
    public function fetch (string $key): mixed
    {
       if (str_starts_with($key, 'principal:')) {
@@ -148,7 +149,7 @@ $Fail = new MCP($Server, Cache: $Failing, sessions: 2);
 $Drop = new MCP($Server, Cache: $Dropping, sessions: 3);
 $Shrink = new MCP($Server, Cache: $Shrinking, sessions: 2);
 $Refuse = new MCP($Server, Cache: $Refusing, sessions: 2);
-$Burst = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.29-burst:']), sessions: 2);
+$Burst = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.29-burst:']), sessions: 2);
 $Probe = new class {
    /** @var array<string,mixed> */
    public array $answers = [];
@@ -167,7 +168,7 @@ return new Test(
       $Use = static function (string $route, string $user, string $session) use ($hostPort, $testIndex, $list): int {
          return Client::call($hostPort, $testIndex, $list, ['X-Route' => $route, 'X-User' => $user, 'Mcp-Session-Id' => $session])['code'];
       };
-      $Store = static fn (string $prefix): Cache => new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => $prefix]);
+      $Store = static fn (string $prefix): Cache => new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => $prefix]);
       try {
          $A = [];
 

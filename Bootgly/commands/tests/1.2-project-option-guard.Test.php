@@ -24,6 +24,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'It should refuse an option the subcommand does not implement, before anything is written',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       $Admit = new ReflectionMethod(ProjectsCommand::class, 'admit');
       $Command = new ProjectsCommand;
 

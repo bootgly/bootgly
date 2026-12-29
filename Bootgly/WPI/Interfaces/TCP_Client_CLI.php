@@ -12,6 +12,8 @@ namespace Bootgly\WPI\Interfaces;
 
 
 use const E_WARNING;
+use const FILTER_FLAG_IPV6;
+use const FILTER_VALIDATE_IP;
 use const INF;
 use const LOCK_EX;
 use const LOCK_NB;
@@ -36,6 +38,7 @@ use const WUNTRACED;
 use function count;
 use function defined;
 use function fclose;
+use function filter_var;
 use function hrtime;
 use function in_array;
 use function intdiv;
@@ -51,10 +54,12 @@ use function register_shutdown_function;
 use function restore_error_handler;
 use function set_error_handler;
 use function str_contains;
+use function str_ends_with;
 use function str_starts_with;
 use function stream_context_create;
 use function stream_socket_client;
 use function strpos;
+use function substr;
 use function time;
 use ArgumentCountError;
 use BackedEnum;
@@ -113,6 +118,16 @@ class TCP_Client_CLI implements Clients
    public null|float $deadline = null;
    /** Optional absolute `hrtime(true)` deadline in nanoseconds. */
    public null|int $monotonicDeadline = null;
+   /**
+    * Opt-in IP literal vetting through `$Resolution`.
+    *
+    * When `false` (default), IP literals (IPv4, bracketed/bare IPv6, mapped,
+    * zoned) are dialed as given without calling `$Resolution`. When `true` and
+    * `$Resolution` is set, IP literals pass through `$Resolution` alongside
+    * host names with the target `$port`, letting a single resolve-once policy
+    * vet both names, IP literals and ports (including across HTTP redirects).
+    */
+   public bool $resolveLiterals = false;
 
    // * Data
    public Logger $Logger {
@@ -130,15 +145,17 @@ class TCP_Client_CLI implements Clients
     *
     * With a resolver, `connect()` resolves a host name first and dials its
     * addresses (`tcp://{IP}:{port}`, an IPv6 one bracketed); the host stays the
-    * name everywhere else, and TLS still verifies it (`peer_name`). An IP
-    * literal is never resolved. The resolver receives the host, the wait
-    * bridge (only where the dial itself parks: an adopted reactor, `schedule()`,
-    * a Fiber — else `null`), the dial's deadline (`hrtime(true)` nanoseconds,
-    * `null` = unbounded) and the client's reactor; it returns the IP addresses
-    * to try, in order (`[]` = unresolved). `HTTP_Client_CLI` and `WS_Client_CLI`
-    * install `DNS_Client_CLI::resolve()`. Safe to replace between dials.
+    * name everywhere else, and TLS still verifies it (`peer_name`). By default
+    * (`$resolveLiterals = false`), an IP literal is never resolved; set
+    * `$resolveLiterals = true` to pass IP literals through `$Resolution` too.
+    * The resolver receives the host, the wait bridge (only where the dial itself
+    * parks: an adopted reactor, `schedule()`, a Fiber — else `null`), the dial's
+    * deadline (`hrtime(true)` nanoseconds, `null` = unbounded), the client's
+    * reactor and the target port (`int`); it returns the IP addresses to try, in
+    * order (`[]` = unresolved). `HTTP_Client_CLI` and `WS_Client_CLI` install
+    * `DNS_Client_CLI::resolve()`. Safe to replace between dials.
     *
-    * @var null|Closure(string,null|Closure,null|int,Events&Loops&Scheduler):list<string>
+    * @var null|Closure(string,null|Closure,null|int,Events&Loops&Scheduler,int):list<string>
     */
    public null|Closure $Resolution = null;
 
@@ -214,6 +231,8 @@ class TCP_Client_CLI implements Clients
    // # Reactor ownership
    /** True while this client owns (and may destroy) its reactor; false after react(). */
    public protected(set) bool $owned = true;
+   /** True while targeting a server-supplied redirect origin (`$Resolution` always vets IP literals). */
+   protected bool $redirected = false;
    // # State
    protected int $started = 0;
    // # Status
@@ -626,9 +645,10 @@ class TCP_Client_CLI implements Clients
    /**
     * Open the connection with the server.
     *
-    * Without `$Resolution`, or for a host that is not a name (an IP literal,
-    * bracketed or not), the configured host is dialed as given. With it, the
-    * name is resolved first and its addresses are dialed in turn: an address
+    * Without `$Resolution`, or for an IP literal (bracketed or not) while
+    * `$resolveLiterals` is `false`, the configured host is dialed as given.
+    * With `$Resolution` (and `$resolveLiterals = true` for literals), the host
+    * is resolved first and its addresses are dialed in turn: an address
     * that refuses, cannot be reached or stays silent through its share of the
     * budget is a suspect for a while (`Suspects`) and the next one is tried;
     * a TLS failure ends the dial. One budget — `connectTimeout`, `deadline`,
@@ -663,15 +683,17 @@ class TCP_Client_CLI implements Clients
       $origin = $this->origin;
       $Resolution = $this->Resolution;
       $host = (string) $this->host;
-
-      // ? No resolver, or a host that is not a name: the configured host as given
-      if (
-         $Resolution === null
-         || $host === ''
-         || str_starts_with($host, '[')
+      $port = (int) $this->port;
+      $literal = $host !== '' && (
+         str_starts_with($host, '[')
          || str_contains($host, ':')
          || Resolver::normalize($host) !== null
-      ) {
+      );
+
+      // ? No resolver, empty host, or a caller-configured IP literal while
+      //   `$resolveLiterals` is off (server-supplied redirect origins and
+      //   guarded clients always pass through `$Resolution`):
+      if ($Resolution === null || $host === '' || ($literal && $this->intercept() === false)) {
          $options = [
             'socket' => [
                // Setting this option to true will set SOL_TCP, NO_DELAY=1 appropriately,
@@ -749,7 +771,7 @@ class TCP_Client_CLI implements Clients
       $Wait = $this->owned === false && $this->Wait !== null && Fiber::getCurrent() !== null
          ? $this->Wait
          : null;
-      $resolved = $Resolution($host, $Wait, $limit, $this->Event);
+      $resolved = $Resolution($host, $Wait, $limit, $this->Event, $port);
 
       // ? Another origin was configured meanwhile, whose port and TLS options are not for this
       //   name, or the client abandoned the dial
@@ -777,12 +799,23 @@ class TCP_Client_CLI implements Clients
          return false;
       }
 
+      // @ Optional node-level address vetting / per-hop policy before TCP SYN
+      $addresses = $this->admit($addresses, $host, $port, $Cargo);
+      if ($this->origin !== $origin) {
+         $this->Connections->errors['connection']++;
+         $this->Logger->log(warning: self::ABANDONED);
+
+         return false;
+      }
+      if ($addresses === []) {
+         return false;
+      }
+
       // ! The order: fresh addresses with the families alternating (RFC 8305), then the suspects
-      $port = (int) $this->port;
       [$fresh, $suspects] = Suspects::split($addresses, $port);
       $addresses = [...$this->interleave($fresh), ...$suspects];
 
-      // ! TLS checks the configured name, never the address dialed
+      // ! TLS checks the configured name (unbracketed for IPv6), never the address dialed
       $options = [
          'socket' => [
             'tcp_nodelay' => true
@@ -790,7 +823,11 @@ class TCP_Client_CLI implements Clients
       ];
       if ($this->secure !== null) {
          $options['ssl'] = $this->secure;
-         $options['ssl']['peer_name'] ??= $host;
+         $options['ssl']['peer_name'] ??= str_starts_with($host, '[')
+            && str_ends_with($host, ']')
+            && filter_var(substr($host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? substr($host, 1, -1)
+            : $host;
       }
 
       // @@ Each address, until one connects or the budget is spent
@@ -859,6 +896,38 @@ class TCP_Client_CLI implements Clients
          : self::ABANDONED);
 
       return false;
+   }
+
+   /**
+    * Whether IP literals must pass through `$Resolution` on this dial even
+    * when `$resolveLiterals` is `false`.
+    *
+    * @return bool
+    */
+   protected function intercept (): bool
+   {
+      // :
+      return $this->resolveLiterals || $this->redirected;
+   }
+
+   /**
+    * Filter or refuse canonical resolved IP addresses before dialing.
+    *
+    * Nodes enforcing an outbound address or per-hop policy override this hook
+    * to vet the single DNS answer once and return the admitted addresses, or
+    * `[]` to abort the dial before any TCP SYN is sent.
+    *
+    * @param list<string> $addresses Canonical resolved IP literals (non-empty).
+    * @param string $host Configured host that was resolved.
+    * @param int $port Target destination port.
+    * @param null|object $Cargo Optional dial cargo handed to `launch()`.
+    *
+    * @return list<string> Admitted IP addresses to dial, or `[]` to refuse.
+    */
+   protected function admit (array $addresses, string $host, int $port, null|object $Cargo = null): array
+   {
+      // :
+      return $addresses;
    }
 
    /**

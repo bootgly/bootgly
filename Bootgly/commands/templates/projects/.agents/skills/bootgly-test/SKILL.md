@@ -139,6 +139,7 @@ cd projects/<Name>
 AI_AGENT=1 bootgly test                  # every suite of this project → one JSON line
 AI_AGENT=1 bootgly test 1                # suite 1 (1-based, order of `directories:`)
 AI_AGENT=1 bootgly test 1 2 --fail-fast  # case 2 of suite 1 (order of `tests:`); stop at first red
+AI_AGENT=1 bootgly test --retry=1        # run each failed suite again, alone, after the run
 bootgly test --help                      # every option (--view=list|heatmap, --coverage…)
 ```
 
@@ -149,6 +150,7 @@ When `AI_AGENT` has any non-empty value (`0` counts), the runner prints one JSON
 ```
 
 Read `result` and `failures[]` (`suite` is the `suiteName`, `case` is the 1-based index, plus `file` and `message`). When a case skipped assertions (a service the host cannot run), `skips[]` lists them per case (`suite`, `case`, `file`, `assertions`): a skipped leg does not make the case skipped — it passes or fails on the assertions that ran. Do not go by the totals alone. `suites.total` counts every registered suite, so suites a targeted run skipped appear as `skipped`. Without `--fail-fast`, a run executes everything and lists every failure. A human run ends with `[test] PASSED — 1 suites: 0 failed, 0 skipped, 1 passed`. The loop: reproduce the failure with `bootgly test <suite> <case> --fail-fast`, fix it, re-run that case, then finish with a full project run.
+A test that fails and then passes when it runs again is flaky, not fixed. With `--retry=N` the run stays green, but `flaky[]` lists the suite with its first failure (`suites.flaky` counts it, `suites.passed` does not), and `retry.failed[]` lists what failed every time — a retry that skipped the failed case, or never reached it, counts as failed. Read both and record each flaky test in the project's tracker. When the fix has to wait, `new Test(retry: 1, …)` runs that one case again in every run, with no option: put a comment beside it that names the issue, and remove both with the fix. Never add it to silence a failure you have not explained.
 
 ## 6. Route (HTTP) tests, when they are worth it
 

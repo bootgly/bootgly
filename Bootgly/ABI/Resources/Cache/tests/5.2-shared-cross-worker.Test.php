@@ -8,7 +8,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 
 return new Test(
    description: 'Cache(Shared): atomic increment is shared across forked workers',
-   skip: extension_loaded('sysvshm') === false
+   skip: extension_loaded('shmop') === false
       || extension_loaded('sysvsem') === false
       || function_exists('pcntl_fork') === false,
    test: function () {

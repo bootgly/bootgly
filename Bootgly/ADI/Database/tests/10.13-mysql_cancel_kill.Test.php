@@ -48,7 +48,7 @@ return new Test(
 
       $address = (string) stream_socket_get_name($Server, false);
       $port = (int) substr($address, strrpos($address, ':') + 1);
-      $capture = sys_get_temp_dir() . '/bootgly-mysql-cancel-' . uniqid() . '.bin';
+      $capture = sys_get_temp_dir() . '/bootgly-mysql-cancel-' . uniqid('', true) . '.bin';
 
       $Config = new Config([
          'driver' => 'mysql',

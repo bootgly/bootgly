@@ -174,7 +174,7 @@ abstract class Dialect
    protected function escape (mixed $value): string
    {
       if ($value instanceof Expression) {
-         return $value->SQL;
+         return (string) $value;
       }
 
       if ($value === null) {

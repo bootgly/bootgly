@@ -21,6 +21,7 @@ use const PCNTL_EINTR;
 use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_SETMASK;
+use const SIG_UNBLOCK;
 use const SIGALRM;
 use const SIGCHLD;
 use const SIGCONT;
@@ -46,6 +47,7 @@ use const STREAM_SOCK_STREAM;
 use const WNOHANG;
 use function array_diff;
 use function array_diff_key;
+use function array_key_exists;
 use function array_key_first;
 use function array_keys;
 use function array_pop;
@@ -61,6 +63,7 @@ use function dirname;
 use function explode;
 use function fclose;
 use function feof;
+use function fflush;
 use function file_get_contents;
 use function flock;
 use function fopen;
@@ -70,6 +73,7 @@ use function function_exists;
 use function fwrite;
 use function getcwd;
 use function getenv;
+use function gmdate;
 use function hash;
 use function hash_equals;
 use function hexdec;
@@ -80,6 +84,7 @@ use function intdiv;
 use function is_a;
 use function is_array;
 use function is_dir;
+use function is_executable;
 use function is_file;
 use function is_finite;
 use function is_int;
@@ -109,13 +114,18 @@ use function pcntl_sigprocmask;
 use function pcntl_waitpid;
 use function pcntl_wexitstatus;
 use function pcntl_wifexited;
+use function pcntl_wifsignaled;
+use function pcntl_wtermsig;
 use function posix_geteuid;
 use function posix_getgrnam;
 use function posix_getpid;
 use function posix_getppid;
 use function posix_getpwnam;
 use function posix_getuid;
+use function posix_initgroups;
 use function posix_kill;
+use function posix_setgid;
+use function posix_setuid;
 use function posix_strerror;
 use function preg_match;
 use function preg_split;
@@ -164,6 +174,7 @@ use ReflectionType;
 use ReflectionUnionType;
 use RuntimeException;
 use SensitiveParameter;
+use stdClass;
 use Stringable;
 use Throwable;
 
@@ -171,10 +182,13 @@ use const Bootgly\ABI\BOOTSTRAP_FILENAME;
 use const Bootgly\WPI;
 use Bootgly\ABI\Configs as Configuring;
 use Bootgly\ABI\Context;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Debugging\Data\Throwables\Exceptions;
 use Bootgly\ABI\Events\Selector;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\ACI\Logs\Handlers\Memory;
+use Bootgly\ACI\Logs\Handlers\Syslog;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Observability;
 use Bootgly\ACI\Process\State;
@@ -205,6 +219,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
@@ -216,6 +231,9 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
@@ -269,6 +287,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * @var array<int,Protocols>
     */
    public static array $modes = [];
+   // # Listeners
+   /**
+    * Per-listener health endpoint path map (`index => null|string`) when
+    * listeners diverge from `$health`; empty when every listener shares `$health`.
+    *
+    * @var array<int,null|string>
+    */
+   public static array $healths = [];
+   /**
+    * Per-listener bound local port map (`index => port`), updated from
+    * configured listeners and resolved in workers when `port === 0`.
+    *
+    * @var array<int,int>
+    */
+   public static array $ports = [];
    // # Protocol upgrades
    /**
     * @var array<class-string, array{wire: Closure(array<int,array<int,resource>>, int, int): void, detach: Closure(): void, limit: int}>
@@ -372,6 +405,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private bool $helperInherited = false;
    /** Authenticated /proc start time of the helper carried through re-exec. */
    private string $helperStarted = '';
+   /** Seconds a forked helper has to acknowledge readiness before it is stopped (`guard()`). */
+   private static float $helperAckTimeout = 2.0;
    /** Remote master whose helper serves this instance's exact spool. */
    protected int $validator = 0;
    /** Certifier (issuance) child PID (0 = none). */
@@ -393,6 +428,26 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected float $pendingSince = 0.0;
    protected int $pendingAttempts = 0;
    protected bool $swapFallbackQueued = false;
+   /** Validated active snapshot captured for degraded startup/respawn activation (TLS-13). */
+   private null|CertificateSnapshot $BootSnapshot = null;
+   /** Whether `{path}/swaps/` could not be written (degraded start/swap; retried by manifest watch). */
+   private bool $swapsDegraded = false;
+   /** Whether the current unwritable-swaps outage has already been logged once. */
+   private bool $swapsReported = false;
+   /** Consecutive failed certifier exits for master in-memory backoff (TLS-20). */
+   private int $certifierFailures = 0;
+   /** Earliest unix timestamp for the next certifier fork under master in-memory backoff (TLS-20). */
+   private int $certifierRetry = 0;
+   /** Whether the active in-memory `$certifierRetry` represents a failure whose backoff could not be persisted to `order.json`. */
+   private bool $backoffUnpersisted = false;
+   /** Signal that terminated the last failed certifier when it did not persist `order.json` (0 on normal exit). */
+   private int $certifierSignal = 0;
+   /** Last backoff `retry` timestamp logged by `supervise()` (log once per failure/boot). */
+   private int $announced = 0;
+   /** Certificate generation for which an explicit-threshold clamp warning was already logged. */
+   private string $thresholdWarned = '';
+   /** Whether `loading()` auto-wired the default `$Router->routing()` listener for direct routes. */
+   private bool $autoWired = false;
    /** Whether the current start crossed the node-specific ownership barrier. */
    private bool $startupReady = false;
    public static int $swapAckTimeout = 3;
@@ -406,6 +461,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private static null|Closure $HasTransfer = null;
    /** @var null|Closure(Connection, int): bool */
    private static null|Closure $Awaits = null;
+   /** @var null|Closure(Connection): void */
+   private static null|Closure $Settle = null;
    /**
     * @var array<int,int> A reload's drain: the `writes` of each connection its
     *      last pass left open, by connection id.
@@ -450,6 +507,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       self::$Decoders = [];
       self::$ListenerProtocols = [];
       self::$modes = [];
+      self::$healths = [];
+      self::$ports = [];
+      Decoder_HTTP2::$Streamed = null;
 
       switch ($Mode) {
          case Modes::Test:
@@ -568,6 +628,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($Config->downloadsMaxBytesOnDisk !== null) {
             Downloads::$maxBytesOnDisk = $Config->downloadsMaxBytesOnDisk;
          }
+         if ($Config->maxStreamBodySize !== null) {
+            Request::$maxStreamBodySize = $Config->maxStreamBodySize;
+         }
+         if ($Config->maxStreamIdleTime !== null) {
+            Decoder_HTTP2::$maxStreamIdleTime = $Config->maxStreamIdleTime;
+         }
+         if ($Config->maxStreamWallTime !== null) {
+            Decoder_HTTP2::$maxStreamWallTime = $Config->maxStreamWallTime;
+         }
+         if ($Config->maxBodyTime !== null) {
+            Request::$maxBodyTime = $Config->maxBodyTime;
+            Decoder_HTTP2::$maxRequestWallTime = $Config->maxBodyTime;
+         }
 
          return;
       }
@@ -577,6 +650,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          // @ Deferred responses — budget before a parked defer() is answered 503
          if ($Config->deferredTimeout !== null) {
             Response::$deferredTimeout = $Config->deferredTimeout;
+         }
+         if ($Config->deferredEviction !== null) {
+            Response::$deferredEviction = $Config->deferredEviction;
+         }
+         if ($Config->maxStreams !== null) {
+            Response::$maxStreams = $Config->maxStreams;
          }
          if ($Config->Resources !== null) {
             self::$Response->Resources->load($Config->Resources);
@@ -598,14 +677,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $user = $Config->user;
       $group = $Config->group;
       $health = $Config->health;
-      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols}> $raw */
+      /** @var list<array{host:string,port:int,secure:null|array<string,mixed>,AutoTLS:null|AutoTLS,protocols:Protocols,health:null|string}> $raw */
       $raw = [
          [
             'host' => $Config->host,
             'port' => $Config->port,
             'secure' => $Config->secure,
             'AutoTLS' => $Config->AutoTLS,
-            'protocols' => $Config->protocols
+            'protocols' => $Config->protocols,
+            'health' => $health
          ]
       ];
       foreach ($Config->Listeners as $Listener) {
@@ -615,7 +695,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             'port' => $Listener->port,
             'secure' => $Listener->secure,
             'AutoTLS' => $Listener->AutoTLS,
-            'protocols' => $Listener->protocols
+            'protocols' => $Listener->protocols,
+            'health' => $Listener->health === null
+               ? $health
+               : ($Listener->health === false ? null : $Listener->health)
          ];
       }
 
@@ -670,23 +753,82 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          // ! The NEW configuration must prove servable BEFORE the previous
          //   runtime is torn down — a throwing forge() leaves the old
-         //   Auto-TLS untouched (rollback-safe transition)
-         $AutoTLS->forge();
-         $Snapshot = $AutoTLS->snapshot();
-         if ($Snapshot === null) {
-            throw new RuntimeException(
-               'Auto-TLS did not produce a fully validated startup credential.'
-            );
-         }
-         // No swap pathname operation is allowed while privileged. A storage
-         // tree from an earlier run belongs to the runtime identity, so the
-         // initial rendezvous is deferred until start() irreversibly demotes
-         // the master. Workers join it inside their fail-closed wire().
-         if (posix_geteuid() !== 0) {
-            if ($AutoTLS->Swaps->request($Snapshot) === null) {
+         //   Auto-TLS untouched (rollback-safe transition). During a reload
+         //   preflight probe, never mutate the certificate store or swap
+         //   rendezvous of the live running server.
+         $preflight = getenv(self::RELOAD_PREFLIGHT_TOKEN);
+         $preflighting = is_string($preflight) && preg_match('/^[a-f0-9]{64}$/D', $preflight) === 1;
+         $degraded = false;
+         if ($preflighting) {
+            if (Context::prepare($AutoTLS->path, create: false) === false) {
+               $reason = Context::$reason;
                throw new RuntimeException(
-                  'Auto-TLS could not persist its initial generation rendezvous.'
+                  "Auto-TLS storage directory `{$AutoTLS->path}` could not be prepared safely: {$reason}"
                );
+            }
+            $Snapshot = $AutoTLS->snapshot();
+            // ? When `$AutoTLS->path` does not exist yet or no valid unexpired
+            //   certificate is stored, real boot will create directories and
+            //   write a bootstrap cert. Verify without creating anything that
+            //   no existing path component is a symlink and that the nearest
+            //   existing ancestor is a writable directory (under the runtime
+            //   identity when launching as root).
+            $pathTarget = rtrim($AutoTLS->path, '/');
+            clearstatcache(true, $pathTarget);
+            $pathMissing = @lstat($pathTarget) === false;
+            if ($pathMissing || $Snapshot === null || $Snapshot->expires <= time()) {
+               $probeTarget = $pathMissing
+                  ? $pathTarget
+                  : rtrim($AutoTLS->Certificates->path, '/');
+               $pathError = $this->inspect($probeTarget, $user, $group);
+               if ($pathError !== null) {
+                  throw new RuntimeException(
+                     "Auto-TLS storage directory `{$AutoTLS->path}` cannot be prepared: {$pathError}"
+                  );
+               }
+            }
+            // ? When `challenges` lives outside `$AutoTLS->path`, `booting()`
+            //   validates and creates it on real boot even if a valid unexpired
+            //   certificate is already stored. Verify it read-only here without
+            //   mutating disk so an uncreatable or unsafe `challenges` path
+            //   aborts in preflight instead of crashing after draining workers.
+            if (str_starts_with($AutoTLS->challenges, $AutoTLS->path) === false) {
+               if (Context::prepare($AutoTLS->challenges, create: false) === false) {
+                  $reason = Context::$reason;
+                  throw new RuntimeException(
+                     "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely: {$reason}"
+                  );
+               }
+               $challengesTarget = rtrim($AutoTLS->challenges, '/');
+               clearstatcache(true, $challengesTarget);
+               if (is_link($challengesTarget) || is_dir($challengesTarget) === false) {
+                  $challengesError = $this->inspect($challengesTarget, $user, $group);
+                  if ($challengesError !== null) {
+                     throw new RuntimeException(
+                        "Auto-TLS challenge directory `{$AutoTLS->challenges}` cannot be prepared: {$challengesError}"
+                     );
+                  }
+               }
+            }
+         }
+         else {
+            $AutoTLS->forge();
+            $Snapshot = $AutoTLS->snapshot();
+            if ($Snapshot === null) {
+               throw new RuntimeException(
+                  'Auto-TLS did not produce a fully validated startup credential.'
+               );
+            }
+            // No swap pathname operation is allowed while privileged. A storage
+            // tree from an earlier run belongs to the runtime identity, so the
+            // initial rendezvous is deferred until start() irreversibly demotes
+            // the master. Workers join it inside their fail-closed wire(). When
+            // `{path}/swaps/` cannot be written on a valid store (TLS-13), start
+            // degraded and let the 15 s manifest watch publish once it is writable.
+            if (posix_geteuid() !== 0) {
+               if ($AutoTLS->Swaps->request($Snapshot) === null) {
+                  $degraded = true;
+               }
             }
          }
 
@@ -722,6 +864,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->AutoTLS = $AutoTLS;
          $this->autoTLSListeners = $autoTLSListeners;
+         $this->managed = [];
+         foreach ($autoTLSListeners as $listenerIndex) {
+            $this->managed[$listenerIndex] = $AutoTLS->bits;
+         }
 
          // ! Enable responders under an instance-owned lease. Other server
          //   objects keep their own paths; responders search all charters.
@@ -739,7 +885,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
          $this->swapFallbackQueued = false;
-         $autoTLSSecure = $AutoTLS->options + $Snapshot->secure();
+         $this->BootSnapshot = $Snapshot;
+         $this->swapsDegraded = $degraded;
+         $this->swapsReported = false;
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
+         $this->announced = 0;
+         $autoTLSSecure = $Snapshot !== null
+            ? $AutoTLS->options + $Snapshot->secure()
+            : $AutoTLS->options;
       }
       else {
          // ! Reconfiguration is never sticky: a manual array or null fully
@@ -764,11 +920,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->AutoTLS = null;
          $this->autoTLSListeners = [];
+         $this->managed = [];
          $this->applied = '';
          $this->appliedGeneration = '';
          $this->appliedAttempt = '';
          $this->PendingSnapshot = null;
          $this->pendingAttempt = '';
+         $this->swapFallbackQueued = false;
+         $this->BootSnapshot = null;
+         $this->swapsDegraded = false;
+         $this->swapsReported = false;
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
+         $this->announced = 0;
       }
 
       // @ Resolve every listener's TLS context (Auto-TLS credential, safe
@@ -834,7 +1000,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       // @ Health endpoint — opt-in; unconditional assign so statics never
       //   inherit a previous configuration in the same process
+      $healths = [];
+      $healthUniform = true;
+      $ports = [];
+      foreach ($raw as $index => $item) {
+         $ports[$index] = $item['port'];
+         $healths[$index] = $item['health'];
+         if ($item['health'] !== $health) {
+            $healthUniform = false;
+         }
+      }
       self::$health = $health;
+      self::$healths = $healthUniform ? [] : $healths;
+      self::$ports = $ports;
 
       // @ Metrics endpoint — opt-in, the same unconditional assign; its
       //   snapshot directory is set up at boot, once the instance is named
@@ -1013,12 +1191,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       return $this;
    }
 
-   private function listen (Closure $Callback): void
+   private function listen (Closure $Callback, bool $auto = false): void
    {
       if (isset(SAPI::$Middlewares) === false) {
          SAPI::$Middlewares = new Middlewares;
       }
 
+      $this->autoWired = $auto;
       SAPI::$Handler = $Callback;
    }
 
@@ -1042,8 +1221,15 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if (
          $this->Mode === Modes::Test
          && (self::$Encoder instanceof Encoder_Testing) === false
-         && isSet(SAPI::$Handler)
+         && (isSet(SAPI::$Handler) || self::$Router->populated)
       ) {
+         if (isSet(SAPI::$Handler) === false) {
+            $this->listen(
+               static fn (Request $Request, Response $Response, Router $Router): Generator => $Router->routing(),
+               auto: true
+            );
+         }
+
          return;
       }
 
@@ -1054,9 +1240,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                : Environments::Production
          );
       }
-      else if (isSet(SAPI::$Handler) === false) {
-         $this->Logger->log(error: '@\;No request handler defined. Call on(Events::RequestReceived, ...) before start().@\;');
-         exit(1);
+
+      if (
+         isSet(SAPI::$Handler) === false
+         && (self::$Encoder instanceof Encoder_Testing) === false
+      ) {
+         if (self::$Router->populated) {
+            $this->listen(
+               static fn (Request $Request, Response $Response, Router $Router): Generator => $Router->routing(),
+               auto: true
+            );
+         }
+         else if (self::$Application === null) {
+            $this->Logger->log(error: '@\;No request handler defined. Call on(Events::RequestReceived, ...) before start().@\;');
+            exit(1);
+         }
       }
    }
 
@@ -1404,90 +1602,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       if ($PID === 0) {
-         if (is_array($Pair)) {
-            fclose($Pair[0]);
-         }
-         // Auxiliary children must not retain descriptors that represent the
-         // serving process or share the upload controller's flock identity.
-         // ! An auxiliary child's exit is a handoff — the project keeps serving
-         if (defined('BOOTGLY_PROJECT')) {
-            $Project = BOOTGLY_PROJECT;
-            $Project->detached = true;
-         }
-         $this->Process->State->detach();
-         Downloads::destroy();
-         $AutoTLS = $this->AutoTLS;
-         if ($AutoTLS !== null) {
-            $AutoTLS->Swaps->release();
-         }
-
-         if (is_resource($this->daemonReady)) {
-            fclose($this->daemonReady);
-            $this->daemonReady = null;
-         }
-         $this->forget();
-
-         foreach ($this->Listeners as $Listener) {
-            fclose($Listener);
-         }
-         $this->Listeners = [];
-
-         // The master's handlers can stop or reload the server and must never
-         // execute inside this filesystem-only auxiliary child.
-         foreach ([
-            SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
-            SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
-         ] as $signal) {
-            pcntl_signal($signal, SIG_DFL);
-         }
-         pcntl_sigprocmask(SIG_SETMASK, []);
-
-         $this->demote();
-         if (posix_geteuid() === 0) {
-            if (is_array($Pair)) {
-               @fclose($Pair[1]);
-            }
-            exit(1);
-         }
-
-         // @ Verify deferred RateLimit SysV shared-memory stores under the
-         //   real runtime UID before workers serve live traffic.
+         // # Sweep child
+         // ! As in `guard()`: what it throws ends here. The master reads the
+         //   signal as a sweep that was not completed, and goes on: `exit(1)`
+         //   would refuse the start
          try {
-            RateLimit::verify();
+            $this->reclaim($Pair);
          }
-         catch (Throwable $Error) {
-            $message = trim(Reporter::defuse($Error->getMessage()));
-            if ($message === '') {
-               $message = 'Deferred RateLimit verification failed.';
-            }
-            $message = substr($message, 0, 4092);
-            if (is_array($Pair)) {
-               @fwrite($Pair[1], "ERR:{$message}");
-               @fclose($Pair[1]);
-            }
-            elseif (defined('STDERR') && is_resource(STDERR)) {
-               @fwrite(STDERR, "Server not started: {$message}\n");
-            }
-            exit(1);
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'uploads.purge']);
+            $this->perish();
          }
-         if (is_array($Pair)) {
-            @fwrite($Pair[1], "OK\n");
-            @fclose($Pair[1]);
-         }
-
-         // @ The metrics endpoint's instance directory first — the sweep may
-         //   outlast this child's budget: made by the runtime identity inside
-         //   the `observability/` it was handed (the master checks it before
-         //   forking the workers), then emptied
-         $Census = self::$Census;
-         if ($Census !== null) {
-            if (@lstat($Census->directory) === false) {
-               @mkdir($Census->directory, 0o700);
-            }
-            $Census->clear();
-         }
-         Downloads::sweep();
-         exit(0);
       }
 
       if (is_array($Pair)) {
@@ -1560,6 +1685,101 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             exit(1);
          }
       }
+   }
+
+   /**
+    * Startup sweep child body: drop root for good, verify the deferred
+    * RateLimit stores, then remove what a previous run left behind.
+    *
+    * @param array<int,resource>|false $Pair The channel to the master: this child answers on its second end.
+    */
+   private function reclaim (false|array $Pair): never
+   {
+      if (is_array($Pair)) {
+         fclose($Pair[0]);
+      }
+      // Auxiliary children must not retain descriptors that represent the
+      // serving process or share the upload controller's flock identity.
+      // ! An auxiliary child's exit is a handoff — the project keeps serving
+      if (defined('BOOTGLY_PROJECT')) {
+         $Project = BOOTGLY_PROJECT;
+         $Project->detached = true;
+      }
+      $this->unlock(release: false);
+      $this->Process->State->detach();
+      Downloads::destroy();
+      $AutoTLS = $this->AutoTLS;
+      if ($AutoTLS !== null) {
+         $AutoTLS->Swaps->release();
+      }
+
+      if (is_resource($this->daemonReady)) {
+         fclose($this->daemonReady);
+         $this->daemonReady = null;
+      }
+      $this->forget();
+
+      foreach ($this->Listeners as $Listener) {
+         fclose($Listener);
+      }
+      $this->Listeners = [];
+
+      // The master's handlers can stop or reload the server and must never
+      // execute inside this filesystem-only auxiliary child.
+      foreach ([
+         SIGALRM, SIGUSR1, SIGURG, SIGHUP, SIGINT, SIGQUIT, SIGTERM,
+         SIGTSTP, SIGCONT, SIGUSR2, SIGCHLD, SIGIOT, SIGIO
+      ] as $signal) {
+         pcntl_signal($signal, SIG_DFL);
+      }
+      pcntl_sigprocmask(SIG_SETMASK, []);
+
+      $this->demote();
+      if (posix_geteuid() === 0) {
+         if (is_array($Pair)) {
+            @fclose($Pair[1]);
+         }
+         exit(1);
+      }
+
+      // @ Verify deferred RateLimit SysV shared-memory stores under the
+      //   real runtime UID before workers serve live traffic.
+      try {
+         RateLimit::verify();
+      }
+      catch (Throwable $Error) {
+         $message = trim(Reporter::defuse($Error->getMessage()));
+         if ($message === '') {
+            $message = 'Deferred RateLimit verification failed.';
+         }
+         $message = substr($message, 0, 4092);
+         if (is_array($Pair)) {
+            @fwrite($Pair[1], "ERR:{$message}");
+            @fclose($Pair[1]);
+         }
+         elseif (defined('STDERR') && is_resource(STDERR)) {
+            @fwrite(STDERR, "Server not started: {$message}\n");
+         }
+         exit(1);
+      }
+      if (is_array($Pair)) {
+         @fwrite($Pair[1], "OK\n");
+         @fclose($Pair[1]);
+      }
+
+      // @ The metrics endpoint's instance directory first — the sweep may
+      //   outlast this child's budget: made by the runtime identity inside
+      //   the `observability/` it was handed (the master checks it before
+      //   forking the workers), then emptied
+      $Census = self::$Census;
+      if ($Census !== null) {
+         if (@lstat($Census->directory) === false) {
+            @mkdir($Census->directory, 0o700);
+         }
+         $Census->clear();
+      }
+      Downloads::sweep();
+      exit(0);
    }
 
    /**
@@ -1760,6 +1980,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    {
       parent::forfeit($index);
 
+      unset(self::$ports[$index]);
+      if (self::$healths !== []) {
+         unset(self::$healths[$index]);
+      }
+
       // ?
       if ($this->AutoTLS === null || in_array($index, $this->autoTLSListeners, true) === false) {
          return;
@@ -1779,6 +2004,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       return [
          ...parent::recall(),
          'protocols' => (self::$modes[0] ?? self::$protocols)->name,
+         'health' => self::$healths === [] ? self::$health : (self::$healths[0] ?? null),
          // ! Auto-TLS renews its certificate: only one of the same domains can go on doing it
          'domains' => in_array(0, $this->autoTLSListeners, true) ? $this->AutoTLS?->domains : null
       ];
@@ -1793,6 +2019,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    protected function restore (array $former, #[SensitiveParameter] array $primary): int
    {
       $modes = self::$modes !== [] ? self::$modes : [0 => self::$protocols];
+      $healths = self::$healths;
 
       $index = parent::restore($former, $primary);
 
@@ -1803,6 +2030,23 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
       }
       $this->negotiate($modes);
+
+      self::$ports[$index] = (int) $this->listeners[$index]['port'];
+      // ? An older image (v1.5.9 / v1.6.0-beta.1) sends no `health` key in
+      //   `$primary`: keep the new server's default `self::$health` instead of
+      //   silently disabling health on the retained address.
+      $restoredHealth = array_key_exists('health', $primary)
+         ? (is_string($primary['health']) ? $primary['health'] : null)
+         : self::$health;
+      if ($healths !== [] || $restoredHealth !== self::$health) {
+         if ($healths === []) {
+            foreach ($this->listeners as $listenerIndex => $_) {
+               $healths[$listenerIndex] = self::$health;
+            }
+         }
+         $healths[$index] = $restoredHealth;
+         self::$healths = $healths;
+      }
 
       // ?
       $AutoTLS = $this->AutoTLS;
@@ -1837,6 +2081,16 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
       [$modes[0], $modes[$index]] = [$modes[$index], $modes[0]];
       $this->negotiate($modes);
+      if (isSet(self::$ports[0], self::$ports[$index])) {
+         [self::$ports[0], self::$ports[$index]] = [self::$ports[$index], self::$ports[0]];
+      }
+      if (self::$healths !== []) {
+         $primaryHealth = self::$healths[0] ?? null;
+         $otherHealth = self::$healths[$index] ?? null;
+         self::$healths[0] = $otherHealth;
+         self::$healths[$index] = $primaryHealth;
+         self::$health = $otherHealth;
+      }
       $listeners = [];
       foreach ($this->autoTLSListeners as $listener) {
          $listeners[] = match ($listener) {
@@ -1919,49 +2173,86 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       // also performs the lease-proved stale-namespace sweep.
       $AutoTLS->Swaps->sweep();
       $crossed = $this->exchange();
-      if ($crossed === false) {
-         $this->fault = $this->diagnose($this->Process->Children->PIDs);
-         if ($this->halt() === false) {
-            $this->fault .= ' Auto-TLS auxiliary children could not be proved retired.';
-         }
-         $AutoTLS->retire();
-         return false;
-      }
-
-      // ! A worker that dies inside the barrier can never acknowledge — its
-      //   startup credential was rejected, or it crashed. The barrier reaps
-      //   without reforking (`$starting`), so a lost worker is a definitive
-      //   failure: fail fast instead of waiting out the whole ACK budget.
-      //   A worker that recycled served and left on purpose: not lost
-      //   (`audit()`) — its slot is reforked once the barrier ends, and the
-      //   acknowledgements awaited are the remaining workers'. `heed()`
-      //   classifies each turn's deaths and reads the beacons first.
       $Workers = $this->Process->Children->PIDs;
-
       $deadline = microtime(true)
          + ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout))
          + 1.0;
-      while ($this->PendingSnapshot !== null && microtime(true) < $deadline) {
-         pcntl_signal_dispatch();
-         $this->heed();
-         if ($this->audit($Workers) !== []) {
-            break;
-         }
-         $this->reconcile();
-         if ($this->PendingSnapshot === null) {
-            break;
-         }
-         usleep(10000);
-      }
 
-      $this->heed();
-      $desired = $AutoTLS->Swaps->fetch();
-      $ready = $desired !== null
-         && $this->audit($Workers) === []
-         && $this->PendingSnapshot === null
-         && $this->swapFallbackQueued === false
-         && $this->appliedGeneration === $desired['generation']
-         && $this->appliedAttempt === $desired['attempt'];
+      if ($crossed === false) {
+         // ? Degraded start/reload (TLS-13): when a valid certificate is in
+         //   the store and only `{path}/swaps/` could not be written, activate
+         //   the validated snapshot on the master, signal workers on their
+         //   beacons and require every worker to prove activation via `!`.
+         if ($this->swapsDegraded === false || $this->activate($AutoTLS) === false) {
+            $this->fault = $this->diagnose($Workers);
+            if ($this->halt() === false) {
+               $this->fault .= ' Auto-TLS auxiliary children could not be proved retired.';
+            }
+            $AutoTLS->retire();
+            return false;
+         }
+
+         $this->notify('D');
+
+         while (microtime(true) < $deadline) {
+            pcntl_signal_dispatch();
+            $this->heed();
+            if ($this->audit($Workers) !== [] || $this->attest($Workers)) {
+               break;
+            }
+            usleep(10000);
+         }
+
+         $this->heed();
+         $ready = $this->audit($Workers) === [] && $this->attest($Workers);
+      }
+      else {
+         // ! A worker that dies inside the barrier can never acknowledge — its
+         //   startup credential was rejected, or it crashed. The barrier reaps
+         //   without reforking (`$starting`), so a lost worker is a definitive
+         //   failure: fail fast instead of waiting out the whole ACK budget.
+         //   A worker that recycled served and left on purpose: not lost
+         //   (`audit()`) — its slot is reforked once the barrier ends, and the
+         //   acknowledgements awaited are the remaining workers'. `heed()`
+         //   classifies each turn's deaths and reads the beacons first.
+         while ($this->PendingSnapshot !== null && microtime(true) < $deadline) {
+            pcntl_signal_dispatch();
+            $this->heed();
+            if ($this->audit($Workers) !== []) {
+               break;
+            }
+            $this->reconcile();
+            if ($this->PendingSnapshot === null) {
+               break;
+            }
+            usleep(10000);
+         }
+
+         $this->heed();
+         if ($this->swapsDegraded) {
+            // ? Store became unwritable mid-barrier after `request.json` landed:
+            //   workers activated locally and prove readiness via `!`.
+            while (microtime(true) < $deadline) {
+               pcntl_signal_dispatch();
+               $this->heed();
+               if ($this->audit($Workers) !== [] || $this->attest($Workers)) {
+                  break;
+               }
+               usleep(10000);
+            }
+            $this->heed();
+            $ready = $this->audit($Workers) === [] && $this->attest($Workers);
+         }
+         else {
+            $desired = $AutoTLS->Swaps->fetch();
+            $ready = $desired !== null
+               && $this->audit($Workers) === []
+               && $this->PendingSnapshot === null
+               && $this->swapFallbackQueued === false
+               && $this->appliedGeneration === $desired['generation']
+               && $this->appliedAttempt === $desired['attempt'];
+         }
+      }
       if ($ready === false) {
          $this->fault = $this->diagnose($Workers);
          if ($this->halt() === false) {
@@ -2039,6 +2330,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             return "Auto-TLS credential store unreachable at `{$walk}` (uid {$uid}): {$detail}.";
          }
          $previous = $status;
+      }
+
+      // # Sealing failure (e.g. all temporary directories full or unwritable)
+      if ($this->sealError !== '') {
+         return "Auto-TLS: {$this->sealError}.";
       }
 
       // # Failed worker acknowledgements carry their own reason
@@ -2184,7 +2480,9 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          // # HTTP/2 — no new stream here; closed once its streams are done
          $Decoder = $Connection->Decoder;
+         $retired = false;
          if ($Decoder instanceof Decoder_HTTP2) {
+            $retired = $Decoder->retired;
             // ! A GOAWAY the socket refuses closes the connection
             $Decoder->retire();
 
@@ -2193,6 +2491,12 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                || $Connection->status !== Connections::STATUS_ESTABLISHED // @phpstan-ignore notIdentical.alwaysFalse (retire() may close it)
             ) {
                continue;
+            }
+            // ? Already told the peer via GOAWAY on a prior pass and no stream
+            //   remains open: a new stream would be refused, so PING answers or
+            //   queued control frames are not work worth another pass (`TCP-114`)
+            if ($retired) {
+               $awaited = false;
             }
          }
          // ? A request body arriving, a stream (SSE), a download
@@ -2217,6 +2521,18 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
 
          if (is_resource($Connection->Socket) === false) {
+            continue;
+         }
+
+         if ($retired) {
+            $Settle = self::$Settle ??= Closure::bind(
+               static function (Connection $Target): void {
+                  Connection::settle($Target);
+               },
+               null,
+               Connection::class
+            );
+            ($Settle)($Connection);
             continue;
          }
 
@@ -2249,6 +2565,20 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     */
    protected function wire (int $index): void
    {
+      // @ Resolve ephemeral bound ports (`port: 0`) so `$Request->serverPort`
+      //   reports the real kernel-assigned listening port on every listener.
+      foreach ($this->Sockets as $listenerIndex => $Socket) {
+         if ((self::$ports[$listenerIndex] ?? 0) === 0 && is_resource($Socket)) {
+            $bound = @stream_socket_get_name($Socket, false);
+            if (is_string($bound)) {
+               $colon = strrpos($bound, ':');
+               if ($colon !== false) {
+                  self::$ports[$listenerIndex] = (int) substr($bound, $colon + 1);
+               }
+            }
+         }
+      }
+
       // @ Metrics endpoint — the request telemetry (once per registry), this
       //   worker's first snapshot, then one every `Census::INTERVAL` seconds
       $Census = self::$Census;
@@ -2280,6 +2610,184 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          ($Upgrade['wire'])($this->buses[$class] ?? [], $index, $this->workers);
       }
 
+      // @ Warm declarative Router sets before the first connection arrives so
+      //   streamed HTTP/2 routes (`route(..., stream: true)`) are active on stream 1
+      if (self::$Encoder instanceof Encoder_Testing) {
+         Decoder_HTTP2::$Streamed = null;
+      }
+      else {
+         $Router = self::$Router;
+         if ($Router->cached === false) {
+            if ($this->autoWired || isSet(SAPI::$Handler) === false) {
+               if ($Router->populated) {
+                  $Router->warm();
+               }
+            }
+            else {
+               $Ref = new ReflectionFunction(SAPI::$Handler);
+               $Return = $Ref->getReturnType();
+               if (
+                  $Ref->isGenerator()
+                  || ($Return instanceof ReflectionNamedType && $Return->getName() === Generator::class)
+               ) {
+                  // ! `Router::warm()` reverts `$Router` in-place on abort or
+                  //   throw so `$Router` and `$Router->Route` preserve identity
+                  //   for captured `use ($Router)` groups and pre-bound closures;
+                  //   snapshot `Route` mutable fields and worker-persistent
+                  //   `Response` config (`Header`, `Body`, `Resources`, `View`)
+                  //   against rollback.
+                  $BaselineRoute = $Router->Route;
+                  $BaselineParams = clone $BaselineRoute->Params;
+                  $baselinePath = $BaselineRoute->path;
+                  $baselineMiddlewares = $BaselineRoute->Middlewares;
+                  $Response = self::$Response;
+                  $BaselineHeader = $Response->Header;
+                  $BaselineBody = $Response->Body;
+                  $BaselineResources = clone $Response->Resources;
+                  $MountedView = $BaselineResources->resources['View'] ?? null;
+                  $baselineViewLayout = $MountedView instanceof View ? $MountedView->layout : null;
+                  /** @var Closure(Header):array{0:array<string,string|true>,1:int} $CaptureHeader */
+                  $CaptureHeader = Closure::bind(
+                     static fn (Header $Header): array => [$Header->preset, $Header->presetFraming],
+                     null,
+                     Header::class
+                  );
+                  [$baselinePreset, $baselinePresetFraming] = $CaptureHeader($BaselineHeader);
+                  Router::$Warming = $Router;
+                  try {
+                     // @ Drain through `Router::warm()` so pre-start `intercept()`
+                     //   middlewares are cleared before advancing `SAPI::$Handler`
+                     //   and aborts unwind before `flatten()` executes. Pass the
+                     //   worker's persistent `self::$Response` so pre-yield config
+                     //   (`$Response->View->layout`, `$Response->Header->preset()`)
+                     //   survives onto live requests.
+                     $Router->warm((static function () use ($Router, $Response): Generator {
+                        $Routes = (SAPI::$Handler)(new Request, $Response, $Router);
+                        if ($Routes instanceof Generator === false) {
+                           throw new RuntimeException('Speculative warm-up aborted: non-Generator handler.');
+                        }
+                        foreach ($Routes as $Yielded) {
+                           if ($Yielded instanceof Response) {
+                              throw new RuntimeException('Speculative warm-up aborted: handler yielded a Response.');
+                           }
+                           yield $Yielded;
+                        }
+                     })());
+                  }
+                  catch (Throwable) {
+                     // @ Reverted in-place by `Router::warm()`; first real request runs normally
+                  }
+                  finally {
+                     Router::$Warming = null;
+                     if (self::$Router->cached === false) {
+                        $BaselineRoute->Params = $BaselineParams;
+                        $BaselineRoute->path = $baselinePath;
+                        $BaselineRoute->Middlewares = $baselineMiddlewares;
+                        $Router->Route = $BaselineRoute;
+                        // @ Preserve original `Header` object identity on abort and
+                        //   restore worker-persistent preset state in-place.
+                        $Response->Header = $BaselineHeader;
+                        /** @var Closure(Header,array<string,string|true>,int):void $RestoreHeader */
+                        $RestoreHeader = Closure::bind(
+                           static function (Header $Header, array $preset, int $presetFraming): void {
+                              $Header->preset = $preset;
+                              $Header->presetFraming = $presetFraming;
+                              $Header->dirty = true;
+                              $Header->clean();
+                           },
+                           null,
+                           Header::class
+                        );
+                        $RestoreHeader($BaselineHeader, $baselinePreset, $baselinePresetFraming);
+                        $Response->Body = $BaselineBody;
+                        $Response->Resources = $BaselineResources;
+                        if ($MountedView instanceof View && $baselineViewLayout !== null) {
+                           $MountedView->layout = $baselineViewLayout;
+                        }
+                     }
+                     // @ Scrub every per-request field on `self::$Response` so Request #1
+                     //   (including pre-reset `RequestEvents::Received` listeners) never
+                     //   observes warm-up state while keeping worker-persistent config.
+                     /** @var Closure(Response):void $ScrubResponse */
+                     $ScrubResponse = Closure::bind(
+                        static function (Response $Target): void {
+                           $Target->Package = null;
+                           $Target->Request = null;
+                           $Target->Router = null;
+                           $Target->RouteParams = null;
+                           $Target->routePath = '';
+                           $Target->RouteMiddlewares = [];
+                           $Target->Exchange = null;
+                           $Target->Cancellation = null;
+                           $Target->linked = false;
+                           $Target->Route = null;
+                           $Target->Owner = $Target;
+
+                           $Target->source = null;
+                           $Target->type = null;
+                           $Target->cache = 0;
+                           $Target->cacheable = true;
+                           $Target->cacheGeneration = Cache::$generation;
+                           if ($Target->scoped) {
+                              $Target->Scope = new stdClass;
+                              $Target->scoped = false;
+                           }
+                           $Target->content = '';
+                           $Target->files = [];
+
+                           $Target->chunked = false;
+                           $Target->encoded = false;
+                           $Target->hints = '';
+                           $Target->stream = false;
+                           $Target->initied = false;
+                           $Target->prepared = true;
+                           $Target->processed = true;
+                           $Target->sent = false;
+                           $Target->deferred = false;
+                           if ($Target->committed || $Target->opening) {
+                              $Target->opening = false;
+                              $Target->committed = false;
+                              $Target->Writer = null;
+                              $Target->budget = 0;
+                              $Target->retired = false;
+                              if ($Target->confined) {
+                                 $Target->confined = false;
+                                 if (Response::$Confines !== null && isSet(Response::$Confines[$Target])) {
+                                    Response::$Confines[$Target]->release();
+                                    unset(Response::$Confines[$Target]);
+                                 }
+                              }
+                              if ($Target->counted) {
+                                 $Target->counted = false;
+                                 if (Response::$streams > 0) {
+                                    Response::$streams--;
+                                 }
+                              }
+                           }
+                           $Target->Header->clean();
+                           $Target->Body->raw = '';
+                           $Resources = $Target->Resources;
+                           if ($Resources->resettable) {
+                              $Resources->reset();
+                           }
+                           if ($Target->code !== 200) {
+                              $Target->code(200);
+                           }
+                           $Target->touches = 0;
+                        },
+                        null,
+                        Response::class
+                     );
+                     $ScrubResponse($Response);
+                  }
+               }
+            }
+         }
+         Decoder_HTTP2::$Streamed = $Router->cached
+            ? $Router->Streamed
+            : null;
+      }
+
       if (is_resource($this->Gate)) {
          fclose($this->Gate);
       }
@@ -2294,24 +2802,41 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($AutoTLS === null) {
          return;
       }
-      $master = $this->Process->master;
-      $budget = max(
-         5,
-         ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout)) + 1
-      );
-      $deadline = microtime(true) + $budget;
-      do {
-         $desired = $AutoTLS->Swaps->fetch();
-         if ($desired !== null) {
-            break;
-         }
-         if (posix_getppid() !== $master) {
-            break;
-         }
-         usleep(10000);
-      } while (microtime(true) < $deadline);
 
-      if ($desired === null || $this->exchange() === false) {
+      // ? Degraded start or refork (TLS-13): check once in case the rendezvous
+      //   store recovered before fork; otherwise activate the validated
+      //   snapshot directly through the same seal, probe and hash check.
+      $desired = $AutoTLS->Swaps->fetch();
+      $degraded = $desired === null && $this->swapsDegraded;
+
+      if ($desired === null && $degraded === false) {
+         $master = $this->Process->master;
+         $budget = max(
+            5,
+            ((self::$swapAckRetries + 1) * max(1, self::$swapAckTimeout)) + 1
+         );
+         $deadline = microtime(true) + $budget;
+         do {
+            $desired = $AutoTLS->Swaps->fetch();
+            if ($desired !== null) {
+               break;
+            }
+            if (str_contains($this->peek(), 'D')) {
+               $degraded = true;
+               break;
+            }
+            if (posix_getppid() !== $master) {
+               break;
+            }
+            usleep(10000);
+         } while (microtime(true) < $deadline);
+      }
+
+      $activated = $desired !== null
+         ? $this->exchange()
+         : ($degraded && $this->activate($AutoTLS));
+
+      if ($activated === false) {
          $this->Logger->log(
             critical: '@\\;Auto-TLS: worker startup credential activation/acknowledgement failed; refusing to accept traffic.@\\;'
          );
@@ -2376,6 +2901,37 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * Keep a draining worker open while evicted deferrals are still running
+    * their `finally` blocks during the grace window, still bounded by
+    * `drainDeadline`.
+    */
+   protected function linger (): bool
+   {
+      // :
+      return Evictions::count() > 0;
+   }
+
+   /**
+    * Stage Auto-TLS for reload only after the base class' preflight check has
+    * proved the fresh image boots cleanly.
+    */
+   protected function stage (): bool
+   {
+      // The certifier cannot survive a code/config reload, but a proven ready
+      // helper can: pcntl_exec preserves this master PID, and the relay carries
+      // both its Gate and authenticated process generation to the fresh image.
+      if ($this->halt(preserveGate: true, preserveHelper: true) === false) {
+         $this->Logger->log(
+            error: '@\\;Reload aborted: the live HTTP-01 helper generation could not be authenticated safely.@\\;'
+         );
+
+         return false;
+      }
+
+      return true;
+   }
+
+   /**
     * Reload (SIGUSR2 re-exec): retain the ready HTTP-01 helper and bound gate
     * through the base class' same-UID descriptor handoff. The fresh image
     * replaces that inherited responder only after a new helper is ready.
@@ -2388,27 +2944,17 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       if ($this->Process->level !== 'master') {
          return;
       }
-      $entry = self::$argv[0] ?? '';
-      if ($entry === '' || is_file($entry) === false) {
-         parent::reload(); // surfaces the abort log; tears nothing down
-
-         return;
-      }
-
-      // The certifier cannot survive a code/config reload, but a proven ready
-      // helper can: pcntl_exec preserves this master PID, and the relay carries
-      // both its Gate and authenticated process generation to the fresh image.
-      if ($this->halt(preserveGate: true, preserveHelper: true) === false) {
-         $this->Logger->log(
-            error: '@\\;Reload aborted: the live HTTP-01 helper generation could not be authenticated safely.@\\;'
-         );
-         return;
-      }
 
       parent::reload();
 
-      // parent::reload() returns only when feasibility/handoff failed before
-      // worker drain. Restore HTTP-01 availability on the still-running image.
+      // ? A pending stop cancelled the reload: never re-charter Auto-TLS
+      if ($this->Process->stopping) {
+         return;
+      }
+
+      // parent::reload() returns only when preflight, staging or handoff
+      // failed before worker drain. Restore HTTP-01 availability on the
+      // still-running image.
       if ($this->AutoTLS !== null) {
          $this->chartered = Challenges::charter(
             $this->challengeOwner,
@@ -2422,9 +2968,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $this->helperStarted = '';
             }
          }
-         // reload() runs inside SIGUSR2 dispatch. Never fork a helper here:
-         // a child would inherit PHP's active signal-dispatch state. The next
-         // ordinary master tick runs immediately after dispatch and retries.
+         // The next master tick re-evaluates Auto-TLS helper availability.
          $this->watched = 0;
       }
    }
@@ -2980,6 +3524,132 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * Verify without creating any directory that `$target` crosses no existing
+    * symlink and that its nearest existing ancestor is a writable, searchable
+    * directory. When launching as root with a runtime `user`/`group`, performs
+    * the check in a short-lived demoted child matching `TCP_Server_CLI::vet()`.
+    */
+   private function inspect (string $target, null|string $user, null|string $group): null|string
+   {
+      $Probe = static function (string $path): null|string {
+         $walk = '';
+         foreach (explode('/', trim($path, '/')) as $segment) {
+            if ($segment === '') {
+               continue;
+            }
+            $walk .= "/{$segment}";
+            clearstatcache(true, $walk);
+            $st = @lstat($walk);
+            if ($st === false) {
+               break;
+            }
+            if (((int) $st['mode'] & 0170000) === 0120000) {
+               return "path crosses a symlink at '{$walk}'.";
+            }
+         }
+
+         $cursor = $path;
+         while ($cursor !== '') {
+            clearstatcache(true, $cursor);
+            $st = @lstat($cursor);
+            if (is_array($st)) {
+               if (((int) $st['mode'] & 0170000) === 0120000) {
+                  return "path '{$cursor}' is a symbolic link.";
+               }
+               if (((int) $st['mode'] & 0170000) !== 0040000 || is_dir($cursor) === false) {
+                  return "path '{$cursor}' is not a directory.";
+               }
+               if (is_writable($cursor) === false || is_executable($cursor) === false) {
+                  return "ancestor directory '{$cursor}' is not writable.";
+               }
+
+               return null;
+            }
+            if ($cursor === '/') {
+               break;
+            }
+            $parent = dirname($cursor);
+            if ($parent === $cursor) {
+               break;
+            }
+            $cursor = $parent;
+         }
+
+         return "could not resolve an existing writable ancestor for '{$path}'.";
+      };
+
+      if (posix_getuid() === 0 && $user !== null) {
+         $userInfo = posix_getpwnam($user);
+         if ($userInfo === false) {
+            return "runtime user '{$user}' not found.";
+         }
+         $UID = $userInfo['uid'];
+         $GID = $userInfo['gid'];
+         if ($group !== null) {
+            $groupInfo = posix_getgrnam($group);
+            if ($groupInfo === false) {
+               return "runtime group '{$group}' not found.";
+            }
+            $GID = $groupInfo['gid'];
+         }
+
+         $Pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         if ($Pair === false) {
+            return "could not create channel to verify Auto-TLS path as runtime user '{$user}'.";
+         }
+         $PID = @pcntl_fork();
+         if ($PID < 0) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+
+            return "could not fork process to verify Auto-TLS path as runtime user '{$user}'.";
+         }
+         if ($PID === 0) {
+            fclose($Pair[0]);
+            $result = 'OK';
+            if (
+               @posix_setgid($GID) === false
+               || @posix_initgroups($user, $GID) === false
+               || @posix_setuid($UID) === false
+            ) {
+               $result = "ERR:could not drop privileges to verify Auto-TLS path as runtime user '{$user}'.";
+            }
+            else {
+               $error = $Probe($target);
+               if ($error !== null) {
+                  $result = "ERR:{$error} (as runtime user '{$user}')";
+               }
+            }
+            @fwrite($Pair[1], $result);
+            @fflush($Pair[1]);
+            fclose($Pair[1]);
+            posix_kill(posix_getpid(), SIGKILL);
+         }
+
+         fclose($Pair[1]);
+         stream_set_timeout($Pair[0], 5);
+         $payload = (string) @stream_get_contents($Pair[0], 4096);
+         fclose($Pair[0]);
+         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+         do {
+            $reaped = pcntl_waitpid($PID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+
+         if ($payload !== 'OK') {
+            if (str_starts_with($payload, 'ERR:')) {
+               return substr($payload, 4);
+            }
+
+            return "Auto-TLS storage path verification failed as runtime user '{$user}'.";
+         }
+
+         return null;
+      }
+
+      return $Probe($target);
+   }
+
+   /**
     * Fork the port-80 helper child on the already-bound gate. Never joins
     * `Process->Children` — `recover()` must not refork it as a TLS worker.
     */
@@ -3022,7 +3692,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          stream_set_blocking($Pair[0], false);
          $ready = '';
-         $deadline = microtime(true) + 2.0;
+         $deadline = microtime(true) + self::$helperAckTimeout;
          while (strlen($ready) < 5 && microtime(true) < $deadline) {
             $remaining = max(0.0, $deadline - microtime(true));
             $seconds = (int) $remaining;
@@ -3129,14 +3799,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // # Helper child
-      // ! An auxiliary child's exit is a handoff — the project keeps serving
-      if (defined('BOOTGLY_PROJECT')) {
-         $Project = BOOTGLY_PROJECT;
-         $Project->detached = true;
+      // ! It stands on the application's frames: what it throws must end here,
+      //   not in the `catch`, the `finally` or the code around `start()`
+      try {
+         // ! An auxiliary child's exit is a handoff — the project keeps serving
+         if (defined('BOOTGLY_PROJECT')) {
+            $Project = BOOTGLY_PROJECT;
+            $Project->detached = true;
+         }
+         $this->forget();
+         fclose($Pair[0]);
+         $this->attend($Pair[1], $master);
       }
-      $this->forget();
-      fclose($Pair[0]);
-      $this->attend($Pair[1], $master);
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, ['origin' => 'autotls.helper']);
+         $this->perish();
+      }
    }
 
    /**
@@ -3150,6 +3828,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private function attend ($Ready, int $master): never
    {
       cli_set_process_title("{$this->process}: ACME helper");
+      $this->unlock(release: false);
       $this->Process->State->detach();
 
       // The helper reads only the challenge spool. Closing its inherited swap
@@ -3194,10 +3873,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       stream_set_blocking($Gate, false);
       $offset = 0;
       while ($offset < 5) {
-         $written = fwrite($Ready, substr('ready', $offset));
+         $written = @fwrite($Ready, substr('ready', $offset));
+         // ? A master that stopped waiting closed the pair, and reports this
+         //   helper itself
          if ($written === false || $written === 0) {
-            fclose($Ready);
-            exit(1);
+            $this->perish();
          }
          $offset += $written;
       }
@@ -3377,10 +4057,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $host = $candidate;
          }
       }
-      $targetPort = $this->port;
-      if ($this->autoTLSListeners !== []) {
-         $endpoints = $this->resolve();
-         $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+      $targetPort = $this->AutoTLS?->publicPort;
+      if ($targetPort === null) {
+         $targetPort = $this->port;
+         if ($this->autoTLSListeners !== []) {
+            $endpoints = $this->resolve();
+            $targetPort = $endpoints[$this->autoTLSListeners[0]]['port'] ?? $this->port;
+         }
       }
       $port = $targetPort !== null && $targetPort !== 443 ? ":{$targetPort}" : '';
 
@@ -3402,6 +4085,74 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       $now = time();
+
+      // # Reap a finished certifier and advance master in-memory backoff on
+      //   failure so a full/unwritable store (where `AutoTLS::record()` cannot
+      //   persist `order.json`) cannot spend a certificate every 60 s (TLS-20).
+      if ($this->certifier > 0) {
+         $status = 0;
+         $reaped = pcntl_waitpid($this->certifier, $status, WNOHANG);
+         if ($reaped === $this->certifier) {
+            $this->certifier = 0;
+            if (pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0) {
+               $this->certifierFailures = 0;
+               $this->certifierRetry = 0;
+               $this->backoffUnpersisted = false;
+               $this->certifierSignal = 0;
+               $this->announced = 0;
+               $Snapshot = $AutoTLS->snapshot(allowBootstrap: false);
+               $schedule = $Snapshot !== null ? $AutoTLS->schedule($Snapshot) : null;
+               if ($Snapshot !== null && $schedule !== null && $now < $schedule['due']) {
+                  if ($schedule['clamped'] && $this->thresholdWarned !== $Snapshot->generation) {
+                     $this->thresholdWarned = $Snapshot->generation;
+                     $lifetimeDays = round($schedule['lifetime'] / 86400, 1);
+                     $windowHours = round($schedule['window'] / 3600, 1);
+                     $this->Logger->log(
+                        warning: "@\\;Auto-TLS: configured threshold ({$AutoTLS->threshold}d) is >= certificate lifetime ({$lifetimeDays}d); clamping renewal window to {$windowHours}h (1/3 of lifetime).@\\;"
+                     );
+                  }
+                  $this->checked = min($now + 43200, $schedule['due']);
+               }
+            }
+            else {
+               $backoff = $AutoTLS->backoff;
+               if ($backoff['retry'] > $now) {
+                  $this->certifierFailures = 0;
+                  $this->certifierRetry = 0;
+                  $this->backoffUnpersisted = false;
+                  $this->certifierSignal = 0;
+               }
+               else {
+                  $this->certifierFailures++;
+                  $delays = [60, 300, 900, 3600, 21600];
+                  $delay = $delays[$this->certifierFailures - 1] ?? 21600;
+                  $this->certifierRetry = $now + $delay;
+                  $this->backoffUnpersisted = true;
+                  $signal = pcntl_wifsignaled($status)
+                     ? (int) pcntl_wtermsig($status)
+                     : 0;
+                  // ? `SIGUSR1` is the certifier's own `perish(SIGUSR1)` sentinel
+                  //   after logging a caught issuance failure (never an external
+                  //   kill such as OOM `SIGKILL` or `SIGTERM`).
+                  $this->certifierSignal = $signal === SIGUSR1 ? 0 : $signal;
+                  $schedule = $AutoTLS->schedule();
+                  if ($schedule === null || $now >= $schedule['due']) {
+                     $this->announced = $this->certifierRetry;
+                     $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+                     $cause = $this->certifierSignal > 0
+                        ? "the certifier was killed by signal {$this->certifierSignal}"
+                        : 'backoff could not be persisted to disk';
+                     $this->Logger->log(
+                        warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); {$cause}).@\\;"
+                     );
+                  }
+               }
+            }
+         }
+         else if ($reaped === -1 && $this->ping($this->certifier) === false) {
+            $this->certifier = 0;
+         }
+      }
 
       // # Swap convergence is checked every master tick (0.5s in daemon /
       //   foreground), independently from the slower manifest/helper watch.
@@ -3482,32 +4233,82 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          return;
       }
 
-      $days = $AutoTLS->Certificates->inspect();
-      $due = $AutoTLS->check() === false
-         || $days === null
-         || $days <= $AutoTLS->threshold;
-
-      $this->checked = $now + ($due ? 60 : 43200);
-
-      if ($due === false) {
+      // ? A certifier is still active (or exited mid-tick and awaits reaping
+      //   with backoff accounting at the top of the next supervise() turn)
+      if ($this->certifier > 0) {
          return;
       }
+
+      $Snapshot = $AutoTLS->snapshot(allowBootstrap: false);
+      $schedule = $Snapshot !== null ? $AutoTLS->schedule($Snapshot) : null;
+      if (
+         $Snapshot !== null
+         && $schedule !== null
+         && $schedule['clamped']
+         && $this->thresholdWarned !== $Snapshot->generation
+      ) {
+         $this->thresholdWarned = $Snapshot->generation;
+         $lifetimeDays = round($schedule['lifetime'] / 86400, 1);
+         $windowHours = round($schedule['window'] / 3600, 1);
+         $this->Logger->log(
+            warning: "@\\;Auto-TLS: configured threshold ({$AutoTLS->threshold}d) is >= certificate lifetime ({$lifetimeDays}d); clamping renewal window to {$windowHours}h (1/3 of lifetime).@\\;"
+         );
+      }
+
+      if ($schedule !== null && $now < $schedule['due']) {
+         $this->certifierFailures = 0;
+         $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
+         $this->announced = 0;
+         $this->checked = min($now + 43200, $schedule['due']);
+
+         return;
+      }
+
+      // ? Persisted backoff (`order.json`) — announce the deadline and last
+      //   error once per boot/failure without forking a redundant certifier.
+      $backoff = $AutoTLS->backoff;
+      if ($backoff['retry'] > $now) {
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
+         if ($this->announced !== $backoff['retry']) {
+            $this->announced = $backoff['retry'];
+            $until = gmdate('Y-m-d H:i:s', $backoff['retry']);
+            $error = Reporter::defuse($backoff['error']);
+            $suffix = $error !== '' ? " — last error: {$error}" : '';
+            $this->Logger->log(
+               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$backoff['attempts']} failed attempt(s)){$suffix}@\\;"
+            );
+         }
+         $this->checked = min($backoff['retry'], $now + 60);
+
+         return;
+      }
+
+      if ($now < $this->certifierRetry) {
+         if ($this->backoffUnpersisted && $this->announced !== $this->certifierRetry) {
+            $this->announced = $this->certifierRetry;
+            $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+            $cause = $this->certifierSignal > 0
+               ? "the certifier was killed by signal {$this->certifierSignal}"
+               : 'backoff could not be persisted to disk';
+            $this->Logger->log(
+               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); {$cause}).@\\;"
+            );
+         }
+         $this->checked = min($this->certifierRetry, $now + 60);
+
+         return;
+      }
+
+      $this->checked = $now + 60;
 
       // A locally owned gate must have a helper that explicitly reached its
       // event loop before an ACME validation can be triggered.
       if ($this->helperReady === false) {
          return;
       }
-
-      // ? A certifier is still running (parentage-checked — a recycled PID
-      //   never suppresses renewal)
-      if ($this->certifier > 0 && $this->ping($this->certifier)) {
-         return;
-      }
-      if ($this->certifier > 0) {
-         pcntl_waitpid($this->certifier, $status, WNOHANG);
-      }
-      $this->certifier = 0;
 
       $this->certify();
    }
@@ -3636,6 +4437,47 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    }
 
    /**
+    * End this auxiliary child on a failure, its caller having reported it.
+    *
+    * The child is a copy of the whole process: `exit()` would run the shutdown
+    * functions and the destructors of the application in it, beside a server
+    * that goes on. PHP has no exit that skips them, so the child kills itself.
+    */
+   private function perish (int $signal = SIGKILL): never
+   {
+      // ! Disarm timers and async PHP signal callbacks before terminating so no
+      //   foreign handler can run or invoke `exit()` (running destructors/shutdown)
+      //   inside a dying auxiliary child.
+      pcntl_alarm(0);
+      pcntl_async_signals(false);
+      try {
+         // ? Until a root launch demotes, what it logs is only held in memory:
+         //   the system logger gets it, as when such a process exits
+         if (Display::$segments === Display::NONE) {
+            Memory::hold()?->replay(new Syslog);
+         }
+      }
+      finally {
+         if ($signal !== SIGKILL) {
+            try {
+               pcntl_signal($signal, SIG_DFL);
+               // ! Unblock ONLY `$signal` (never `SIG_SETMASK, []`) so any pending
+               //   foreign blocked signal (`SIGTERM`, `SIGQUIT`, `SIGALRM`, `SIGUSR2`)
+               //   stays masked and cannot hijack termination or containment.
+               pcntl_sigprocmask(SIG_UNBLOCK, [$signal]);
+               posix_kill(posix_getpid(), $signal);
+            }
+            catch (Throwable) {
+               // @ Fall through to unconditional SIGKILL containment
+            }
+         }
+         posix_kill(posix_getpid(), SIGKILL);
+      }
+
+      exit(1);
+   }
+
+   /**
     * Fork the certifier child: obtain/renew the certificate in background
     * (lock-, threshold- and backoff-guarded by `AutoTLS::renew()`), then
     * signal the master to hot-swap. Never joins `Process->Children`.
@@ -3661,6 +4503,22 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       // # Certifier child
+      // ! As in `guard()`: what it throws ends here
+      try {
+         $this->issue($AutoTLS);
+      }
+      catch (Throwable $Throwable) {
+         Throwables::notify($Throwable, ['origin' => 'autotls.certifier']);
+         $this->perish(SIGUSR1);
+      }
+   }
+
+   /**
+    * Certifier child body: renew the certificate, publish its generation and
+    * wake the master.
+    */
+   private function issue (AutoTLS $AutoTLS): never
+   {
       cli_set_process_title("{$this->process}: ACME certifier");
       // ! An auxiliary child's exit is a handoff — the project keeps serving
       if (defined('BOOTGLY_PROJECT')) {
@@ -3668,6 +4526,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $Project->detached = true;
       }
 
+      $this->unlock(release: false);
       $this->Process->State->detach();
       $master = $this->Process->master;
 
@@ -3715,10 +4574,14 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          //   the current certificate — zero availability impact
          // ! A CA's problem document or resource URL reaches this message — made inert
          $message = Reporter::defuse($Throwable->getMessage());
+         $backoff = $AutoTLS->backoff;
+         $retryNote = $backoff['retry'] > time()
+            ? ' (next retry at ' . gmdate('Y-m-d H:i:s', $backoff['retry']) . ' UTC)'
+            : '';
          $this->Logger->log(
-            error: "@\\;Auto-TLS: issuance failed — {$message}@\\;"
+            error: "@\\;Auto-TLS: issuance failed{$retryNote} — {$message}@\\;"
          );
-         exit(1);
+         $this->perish(SIGUSR1);
       }
 
       // @ Publish the exact desired generation, then wake the master. The
@@ -3855,21 +4718,30 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $success,
                $desired['certificateHash'],
                $desired['keyHash'],
-               $success ? '' : 'replacement worker rejected the inherited active artifact'
+               $success ? '' : ($this->sealError !== '' ? $this->sealError : 'replacement worker rejected the inherited active artifact')
             );
             if ($success && $acknowledged) {
                $this->appliedGeneration = $desired['generation'];
                $this->appliedAttempt = $desired['attempt'];
             }
 
-            return $success && $acknowledged;
+            // ! Worker activation is its own result (TLS-15): leaving
+            //   `appliedGeneration`/`appliedAttempt` unset lets a later wake-up
+            //   retry the ACK once the store is writable without crash-looping.
+            return $success;
          }
       }
 
       if (
          $Snapshot === null
          || $mismatch
-         || ($Snapshot->bootstrap && $this->appliedGeneration !== '' && $Snapshot->generation !== $this->appliedGeneration)
+         || (
+            $Snapshot->bootstrap
+            && (
+               ($this->BootSnapshot !== null && $this->BootSnapshot->bootstrap === false)
+               || ($this->appliedGeneration !== '' && $Snapshot->generation !== $this->appliedGeneration)
+            )
+         )
       ) {
          if ($level === 'child' && $desired !== null) {
             $AutoTLS->Swaps->acknowledge(
@@ -3908,15 +4780,21 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
             $success,
             $Snapshot->certificateHash,
             $Snapshot->keyHash,
-            $success ? '' : 'worker stream context rejected the validated generation'
+            $success ? '' : ($this->sealError !== '' ? $this->sealError : 'worker stream context rejected the validated generation')
          );
+         if ($success) {
+            $this->BootSnapshot = $Snapshot;
+         }
          if ($success && $acknowledged) {
             $this->applied = $Snapshot->certificate;
             $this->appliedGeneration = $Snapshot->generation;
             $this->appliedAttempt = $desired['attempt'];
          }
 
-         return $success && $acknowledged;
+         // ! Worker activation is its own result (TLS-15): leaving
+         //   `appliedGeneration`/`appliedAttempt` unset lets a later wake-up
+         //   retry the ACK once the store is writable without crash-looping.
+         return $success;
       }
 
       // # Master — publish before signaling. Repeated/coalesced wake-ups only
@@ -3930,24 +4808,58 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       ) {
          $attempt = $AutoTLS->Swaps->request($Snapshot);
          if ($attempt === null) {
-            $this->Logger->log(error: '@\\;Auto-TLS: could not publish the desired swap generation.@\\;');
+            $this->swapsDegraded = true;
+            if ($this->swapsReported === false) {
+               $this->swapsReported = true;
+               $this->Logger->log(
+                  error: "@\\;Auto-TLS: could not publish the swap rendezvous at `{$AutoTLS->path}swaps`; serving continues on the current certificate until the store is writable.@\\;"
+               );
+            }
             return false;
          }
          $desired = $AutoTLS->Swaps->fetch();
          if ($desired === null || $desired['attempt'] !== $attempt) {
-            $this->Logger->log(error: '@\\;Auto-TLS: desired swap attempt could not be read back safely.@\\;');
+            if ($AutoTLS->Swaps->probe() === false) {
+               $this->swapsDegraded = true;
+               if ($this->swapsReported === false) {
+                  $this->swapsReported = true;
+                  $this->Logger->log(
+                     error: "@\\;Auto-TLS: desired swap attempt could not be read back safely at `{$AutoTLS->path}swaps`; serving continues on the current certificate until the store is writable.@\\;"
+                  );
+               }
+            }
+            else {
+               $this->Logger->log(error: '@\\;Auto-TLS: desired swap attempt could not be read back safely.@\\;');
+            }
             return false;
          }
+         $this->swapsDegraded = false;
       }
+
+      // ? Degraded mode with an already-matching request.json on disk (e.g.
+      //   mid-barrier or mid-swap disk full): verify the store accepts writes
+      //   BEFORE re-sealing and signaling workers, preventing a 15 s storm.
+      if ($this->swapsDegraded) {
+         if ($AutoTLS->Swaps->probe() === false) {
+            return false;
+         }
+         $this->swapsDegraded = false;
+      }
+
       /** @var array<int,array<string,mixed>> $updates */
       $updates = [];
       foreach ($targets as $listenerIndex) {
          $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
       }
       if ($this->replace($updates, $Snapshot->hash()) === false) {
-         $this->Logger->log(error: '@\\;Auto-TLS: master rejected the validated swap generation.@\\;');
+         $detail = $this->sealError !== '' ? " ({$this->sealError})" : '';
+         $this->Logger->log(error: "@\\;Auto-TLS: master rejected the validated swap generation{$detail}.@\\;");
          return false;
       }
+      // ! Keep `BootSnapshot` synchronized with the master's live sealed
+      //   artifact so a replacement worker forked after a mid-swap degradation
+      //   verifies against the active generation rather than a superseded one.
+      $this->BootSnapshot = $Snapshot;
 
       if (
          $this->PendingSnapshot?->generation !== $Snapshot->generation
@@ -3966,6 +4878,97 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
 
       $this->Process->Signals->send(SIGURG, master: false, children: true);
+      return true;
+   }
+
+   /**
+    * Validate, seal, probe and install the active Auto-TLS snapshot without
+    * writing a rendezvous file under `{path}/swaps/` (TLS-13 degraded start,
+    * reload or worker respawn). Fails closed on any hash, chain, pair, window,
+    * SAN, sealing or probe failure.
+    */
+   private function activate (AutoTLS $AutoTLS): bool
+   {
+      $targets = $this->autoTLSListeners !== [] ? $this->autoTLSListeners : [0];
+      $Snapshot = $AutoTLS->snapshot();
+      $Boot = $this->BootSnapshot;
+      $level = isset($this->Process) ? $this->Process->level : 'master';
+
+      // ! Never silently downgrade a CA-issued active generation back to a
+      //   leftover self-signed bootstrap.pem, and pin both master and child
+      //   degraded activation to the exact validated boot generation.
+      $downgrade = $Snapshot !== null
+         && $Boot !== null
+         && $Boot->bootstrap === false
+         && $Snapshot->bootstrap === true;
+      $mismatch = $Snapshot === null
+         || $downgrade
+         || (
+            $Boot !== null
+            && (
+               $Snapshot->generation !== $Boot->generation
+               || $Snapshot->certificateHash !== $Boot->certificateHash
+               || $Snapshot->keyHash !== $Boot->keyHash
+            )
+         );
+
+      // ? Replacement worker forked after a degraded boot whose store was
+      //   later modified or removed: recover from the master's inherited
+      //   sealed artifact verified against the boot snapshot's pinned hashes.
+      if ($level === 'child' && $mismatch && $Boot !== null) {
+         $endpoints = $this->resolve();
+         $recoverable = true;
+         foreach ($targets as $listenerIndex) {
+            if (empty($endpoints[$listenerIndex]['secure'])) {
+               $recoverable = false;
+               break;
+            }
+         }
+         if ($recoverable) {
+            /** @var array<int,array<string,mixed>> $inheritedUpdates */
+            $inheritedUpdates = [];
+            foreach ($targets as $listenerIndex) {
+               /** @var array<string,mixed> $inherited */
+               $inherited = $endpoints[$listenerIndex]['secure'];
+               $inheritedUpdates[$listenerIndex] = $inherited;
+            }
+
+            return $this->replace($inheritedUpdates, $Boot->hash());
+         }
+
+         return false;
+      }
+
+      if ($Snapshot === null || $mismatch) {
+         if ($level === 'master') {
+            $this->Logger->log(
+               error: '@\\;Auto-TLS: degraded startup generation did not match the validated credential or attempted a bootstrap downgrade; refusing to start.@\\;'
+            );
+         }
+
+         return false;
+      }
+
+      /** @var array<int,array<string,mixed>> $updates */
+      $updates = [];
+      foreach ($targets as $listenerIndex) {
+         $updates[$listenerIndex] = $this->compose($AutoTLS, $Snapshot, $listenerIndex);
+      }
+      if ($this->replace($updates, $Snapshot->hash()) === false) {
+         if ($level === 'master') {
+            $detail = $this->sealError !== '' ? " ({$this->sealError})" : '';
+            $this->Logger->log(error: "@\\;Auto-TLS: master rejected the validated swap generation{$detail}.@\\;");
+         }
+
+         return false;
+      }
+
+      if ($level === 'master') {
+         $this->applied = $Snapshot->certificate;
+         $this->BootSnapshot = $Snapshot;
+      }
+
+      // :
       return true;
    }
 
@@ -4068,7 +5071,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $reason = $failed !== []
             ? 'worker rejection: ' . implode(',', $failed)
             : 'missing acknowledgements: ' . implode(',', $missing);
-         $this->retry($reason);
+         $this->retry($reason, rejected: $failed !== []);
       }
    }
 
@@ -4088,21 +5091,45 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $this->applied = $Snapshot->certificate;
       $this->appliedGeneration = $Snapshot->generation;
       $this->appliedAttempt = $attempt;
+      $this->BootSnapshot = $Snapshot;
       $this->PendingSnapshot = null;
       $this->pendingAttempt = '';
       $this->pendingAttempts = 0;
       $this->swapFallbackQueued = false;
+      $this->swapsDegraded = false;
+      $this->swapsReported = false;
       $this->Logger->log(
          info: "@\\;Auto-TLS: generation `{$Snapshot->generation}` acknowledged by every worker; certificate `{$Snapshot->certificate}` is active.@\\;"
       );
    }
 
-   private function retry (string $reason): void
+   private function retry (string $reason, bool $rejected = false): void
    {
       $Snapshot = $this->PendingSnapshot;
       if ($Snapshot === null) {
          return;
       }
+
+      // ? Unwritable rendezvous store (TLS-13): never schedule a SIGUSR2
+      //   reload fallback loop when `{path}/swaps/` itself cannot be written;
+      //   drop the pending attempt and let the 15 s manifest watch publish
+      //   once the store is writable again.
+      $AutoTLS = $this->AutoTLS;
+      if ($rejected === false && $AutoTLS !== null && $AutoTLS->Swaps->probe() === false) {
+         $this->PendingSnapshot = null;
+         $this->pendingAttempt = '';
+         $this->pendingAttempts = 0;
+         $this->swapFallbackQueued = false;
+         $this->swapsDegraded = true;
+         if ($this->swapsReported === false) {
+            $this->swapsReported = true;
+            $this->Logger->log(
+               error: "@\\;Auto-TLS: could not persist swap convergence at `{$AutoTLS->path}swaps` ({$reason}); serving continues on the current certificate until the store is writable.@\\;"
+            );
+         }
+         return;
+      }
+
       if ($this->pendingAttempts < self::$swapAckRetries) {
          $this->pendingAttempts++;
          $this->pendingSince = microtime(true);
@@ -5743,7 +6770,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                      $input = '';
                      // @ Get Response from Server
                      if ( $Connection->reading($Socket, $responseLength, $timeout) ) {
-                        $input = $Connection->input;
+                        $input = $completeBody($Connection->input, $requestData);
                      }
                      // @ Reconnect and retry if response is empty (half-closed
                      //   connection). A sized read never sets `expired`: on a
@@ -5760,7 +6787,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         $Connection->output = $requestData;
                         if ($Connection->writing($Socket, $requestLength)) {
                            if ($Connection->reading($Socket, $responseLength, $timeout)) {
-                              $input = $Connection->input;
+                              $input = $completeBody($Connection->input, $requestData);
                            }
                         }
                      }

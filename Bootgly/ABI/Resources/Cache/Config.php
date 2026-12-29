@@ -126,21 +126,24 @@ class Config
    /**
     * Classes the cache is allowed to reconstruct from a stored record.
     *
-    * The `File` and `Redis` drivers decode records through a fail-closed
+    * The `File`, `Redis` and `Shared` drivers decode records through a fail-closed
     * `unserialize()` allow-list: each permits its own record wrapper, and no
     * other class is reconstructed unless it is named here — so a tampered store
     * cannot run an object-injection gadget while a record is being read. An
     * object cached without being declared reads back as a miss, at any depth.
     *
-    * `Shared` and `APCu` apply the same list, but later: their extension
-    * functions deserialize before any driver code runs, so the list governs
-    * what those two hand back rather than what gets built. A store an attacker
-    * can write is still able to fire a destructor on them — protect the SysV
-    * segment and the APCu store by their permissions, not by this option.
+    * A class that still has the old `Serializable` form alone writes a body by
+    * rules only it knows: whatever reads like the name of a class in there must be
+    * named too, text included. Give it `__serialize()` and `__unserialize()`.
     *
-    * Enums are restored regardless of this list — PHP restores them outside
-    * `allowed_classes` — though an enum can carry no destructor, so none is a
-    * gadget.
+    * `APCu` applies the same list, but later: `apcu_fetch()` deserializes before
+    * any driver code runs, so the list governs what it hands back rather than
+    * what gets built. Only code that runs in the same SAPI can write there; do
+    * not share an APCu pool with code you do not trust.
+    *
+    * Name the enums you cache here as well. `Shared` answers a miss for a value
+    * that holds an enum not named; the other drivers still restore one whose
+    * class is already loaded, and never load one for a record.
     *
     * @var array<int,string>
     */
@@ -159,7 +162,8 @@ class Config
     */
    public private(set) int $segment;
    /**
-    * Shared-memory segment size in bytes.
+    * Size in bytes of the segment `Shared` creates. One that already exists
+    * under the same key is used at the size it has.
     */
    public private(set) int $size;
    /**

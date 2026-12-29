@@ -30,7 +30,8 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -183,6 +184,18 @@ return new Suite(
       //   an application Fiber past it is never interrupted (appended last)
       '10.7-authentication_mode_bound_ends_with_its_generation',
       // # Response::sleep(): a timer-parked deferral never blocks the worker
-      '13.1-sleep_parks_without_blocking'
+      '13.1-sleep_parks_without_blocking',
+      // # 1.6.0: opt-in Eviction lifecycle, RSRC-24/RSRC-25 and grace/boundary guards
+      '14.1-work_ends_by_itself_after_its_client_left',
+      // # 1.6.0 guard: deferrals that wait for the only connection take their turns
+      '14.2-transactions_take_turns_on_one_connection',
+      // # 1.6.0: the Fiber of a client that left is never lent to the next deferral
+      '14.3-destroyed_fiber_is_not_lent_again',
+      // # 1.6.0: work that retries inside a transaction whose client left ends, and commits nothing
+      '14.4-abandoned_transaction_ends',
+      // # 1.6.0: SecureHeaders seals deferred responses with a custom permissionsPolicy
+      '14.5-deferred_custom_permissions_policy',
+      // # 1.6.0: SecureHeaders preserves handler-set Content-Security-Policy on sync and deferred responses
+      '14.6-deferred_preserve_csp'
    ]
 );

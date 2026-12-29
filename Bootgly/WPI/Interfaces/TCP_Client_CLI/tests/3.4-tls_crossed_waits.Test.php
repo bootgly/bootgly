@@ -293,6 +293,8 @@ return new Test(
             // @ A message and a fatal alert at once, while output is owed
             $received = '';
             [$Connection, $Socket, $Raw, $Peer] = $connect($Greet, []);
+            // ! Its owner ends it with the output: the read that meets the alert does not, the write does
+            $Connection->draining = true;
             Handmade::fill($Socket);
             $Connection->output = str_repeat('x', 100_000);
             $Connection->Event->add($Socket, $Connection->Event::EVENT_WRITE, $Connection);

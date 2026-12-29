@@ -47,10 +47,13 @@ return new Suite(
       $oldModes = HTTP_Server_CLI::$modes;
       $oldHTTP2 = HTTP_Server_CLI::$enableHTTP2;
       $oldHealth = HTTP_Server_CLI::$health;
+      $oldHealths = HTTP_Server_CLI::$healths;
+      $oldPorts = HTTP_Server_CLI::$ports;
       $OldEncoder = HTTP_Server_CLI::$Encoder ?? null;
 
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -134,6 +137,8 @@ return new Suite(
          HTTP_Server_CLI::$modes = $oldModes;
          HTTP_Server_CLI::$enableHTTP2 = $oldHTTP2;
          HTTP_Server_CLI::$health = $oldHealth;
+         HTTP_Server_CLI::$healths = $oldHealths;
+         HTTP_Server_CLI::$ports = $oldPorts;
          if ($OldEncoder !== null) {
             HTTP_Server_CLI::$Encoder = $OldEncoder;
          }
@@ -148,5 +153,6 @@ return new Suite(
    tests: [
       '1.1-mixed_protocols_four_listeners',
       '1.2-autotls_secondary_listener',
+      '1.3-scoped_health_and_request_port',
    ]
 );

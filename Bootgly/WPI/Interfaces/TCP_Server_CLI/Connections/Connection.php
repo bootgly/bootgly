@@ -370,6 +370,10 @@ class Connection extends Packages
    // closing socket aborts with `SO_LINGER {1, 0}` (`RST`) instead of leaving a
    // `FIN_WAIT_1`/`LAST_ACK`/`CLOSING` cgroup socket-buffer orphan (H-HSC-32).
    private const int ORPHAN_THRESHOLD = 4_096;
+   // Deadline (seconds) for an incomplete TLS record (or data-less TLS record
+   // such as a TLS 1.3 key update) on a protocol connection with no active
+   // decoder — matches `Decoder_::HEADER_READ_TIMEOUT` (`TCP-115`).
+   private const int TORN_READ_TIMEOUT = 5;
    // Packed close/TLS teardown flags, supervision bucket, and due delta
    // (bits 0..62, non-negative):
    //   bit 0 (1):    $resetOnClose
@@ -836,8 +840,10 @@ class Connection extends Packages
     */
    private static function scan (): Closure
    {
+      $tornTimeout = self::TORN_READ_TIMEOUT;
+
       return self::$InspectPackage ??= Closure::bind(
-         static function (Connection $Connection, int $now, bool $defaultIdle): int {
+         static function (Connection $Connection, int $now, bool $defaultIdle) use ($tornTimeout): int {
             $renewed = 0;
             $readCount = $Connection->readCounts & 0xFFFFFFFF;
             $expiredReads = ($Connection->readCounts >> 32) & 0xFFFFFFFF;
@@ -870,13 +876,24 @@ class Connection extends Packages
             }
 
             if (
-               $carryDeadline !== 0
-               && $Connection->Decoder === null
+               $Connection->Decoder === null
                && $Connection->lingering === 0
                && ($Connection->flags & 512) === 0
-               && $now >= $carryDeadline
             ) {
-               return 2;
+               if ($carryDeadline !== 0 && $now >= $carryDeadline) {
+                  return 2;
+               }
+               if (
+                  $Connection->encrypted
+                  && $Connection->expired
+                  && Packages::$Torn !== null
+                  && (Server::$Decoder !== null || Server::$Decoders !== [])
+               ) {
+                  $tornAt = Packages::$Torn[$Connection] ?? 0;
+                  if ($tornAt > 0 && ($now - $tornAt) >= $tornTimeout) {
+                     return 2;
+                  }
+               }
             }
 
             return $renewed;
@@ -1614,6 +1631,13 @@ class Connection extends Packages
                && $noOutboundTransfer
                && $Candidate->writeRegistered === false
             ) {
+               // ? Idle HTTP/2 over TLS whose next record has begun arriving:
+               //   spare for `$minAge` from `$tornAt`, then classify as Tier 2
+               //   stalled — matching HTTP/1.1 Tier 3 below (`TCP-116`).
+               if (($Candidate->flags & 1) !== 0 && $tornAt > 0) {
+                  return ($now - $tornAt) >= $minAge ? -1 - $tornAt : 0;
+               }
+
                $readAt = $Candidate->readAt > 0 ? $Candidate->readAt : max(0, $Candidate->started);
                $age = $now - $readAt;
                $aged = $age > $minAge

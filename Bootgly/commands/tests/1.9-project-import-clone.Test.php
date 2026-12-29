@@ -31,6 +31,14 @@ use Bootgly\API\Projects;
 return new Test(
    description: 'A git URL import stays a working clone — history, origin and modes kept',
    test: function () {
+      // ? It writes in `projects/` and in its registry: never in the checkout that runs it
+      $Own = (require __DIR__ . '/fixtures/own_checkout.php')(__FILE__);
+      if ($Own !== null) {
+         yield from $Own;
+
+         return;
+      }
+
       // ! The import used to `--depth 1` and strip `.git` before copying.
       //   Projects are the unit of versioning now: the clone that lands in
       //   `projects/` must be the repository the user keeps committing and

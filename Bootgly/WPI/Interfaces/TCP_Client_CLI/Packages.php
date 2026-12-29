@@ -12,17 +12,23 @@ namespace Bootgly\WPI\Interfaces\TCP_Client_CLI;
 
 
 use const PHP_EOL;
+use const STREAM_PEEK;
 use function feof;
 use function fread;
+use function function_exists;
 use function fwrite;
 use function get_resource_type;
 use function hrtime;
 use function is_finite;
 use function is_resource;
 use function microtime;
+use function ord;
 use function restore_error_handler;
 use function set_error_handler;
+use function stream_get_meta_data;
+use function stream_select;
 use function stream_socket_get_name;
+use function stream_socket_recvfrom;
 use function strlen;
 use function substr;
 use Throwable;
@@ -30,6 +36,7 @@ use TypeError;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\WPI;
 use Bootgly\WPI\Connections\TLS;
@@ -47,6 +54,13 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
 {
    use Redactable;
 
+
+   /**
+    * Maximum encrypted bytes peeked before a TLS `fread()` to validate record
+    * framing across split/truncated records (HCLI-49). Covers all TLS 1.2/1.3
+    * alerts and multiple coalesced post-handshake `NewSessionTicket` records.
+    */
+   private const int TLS_PEEK = 2048;
 
    // * Config
    // ...
@@ -102,6 +116,14 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
    private bool $watched = true;
    /** Set with the first write of a TLS session that moved nothing. */
    private null|TLS $TLS = null;
+   /** Whether a TLS read hit an OpenSSL error or an unclean TCP EOF/RST without a closure alert. */
+   private bool $unclean = false;
+   /** Partial 5-byte TLS record header carried across split reads (0..4 bytes). */
+   private string $tlsHeader = '';
+   /** Remaining octets of an in-progress TLS record (`0` = boundary, `>0` = exact, `-1` = large > TLS_PEEK). */
+   private int $tlsRemaining = 0;
+   /** Content-type byte of the in-progress TLS record (e.g. `0x15` Alert, `0x17` AppData). */
+   private int $tlsType = 0;
 
    public Connection $Connection;
 
@@ -141,24 +163,29 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
     */
    public function fail ($Socket, string $operation, mixed $result): bool
    {
-      try {
-         $eof = @feof($Socket);
-      }
-      catch (Throwable) {
-         $eof = false;
-      }
+      // ? On encrypted TLS sockets, `@feof()` silently consumes a bare TCP FIN
+      //   under PHP's `SSL_OP_IGNORE_UNEXPECTED_EOF` without a `close_notify`
+      //   alert — never set `peerEOF` from `fail()` on TLS (HCLI-49).
+      if ($this->Connection->encrypted === false) {
+         try {
+            $eof = @feof($Socket);
+         }
+         catch (Throwable) {
+            $eof = false;
+         }
 
-      // @ Check connection reset?
-      if ($eof) {
-         // $this->log(
-         //    'Failed to ' . $operation . ' package: End-of-file!' . PHP_EOL,
-         //    self::LOG_WARNING_LEVEL
-         // );
+         // @ Check connection reset?
+         if ($eof) {
+            // $this->log(
+            //    'Failed to ' . $operation . ' package: End-of-file!' . PHP_EOL,
+            //    self::LOG_WARNING_LEVEL
+            // );
 
-         $this->Connection->peerEOF = true;
-         $this->Connection->close();
+            $this->Connection->peerEOF = true;
+            $this->Connection->close();
 
-         return true;
+            return true;
+         }
       }
 
       // @ Check connection close intention?
@@ -284,6 +311,36 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
                //   call before close() exposes the remainder to accounting.
                $this->output = substr($buffer, $written);
                $this->sending = false;
+               // @ Peer may have sent an early final response (e.g. HTTP 413)
+               //   and closed/RSTed immediately while unread upload bytes
+               //   remained; drain queued inbound bytes before tearing down
+               if ($this->crossed === TLS::NONE) {
+                  for ($pass = 0; $pass < 16; $pass++) {
+                     if (
+                        is_resource($Socket) === false
+                        || $this->Connection->status !== Connection::STATUS_ESTABLISHED
+                     ) {
+                        return false;
+                     }
+                     try {
+                        $peek = @stream_socket_recvfrom($Socket, 1, STREAM_PEEK);
+                        $unread = ($peek !== false && $peek !== '')
+                           || ($this->Connection->encrypted && stream_get_meta_data($Socket)['unread_bytes'] > 0);
+                     }
+                     catch (TypeError) {
+                        break;
+                     }
+                     if ($unread === false) {
+                        break;
+                     }
+                     if ($this->reading($Socket) === false) {
+                        break;
+                     }
+                  }
+               }
+               if ($this->Connection->status !== Connection::STATUS_ESTABLISHED) {
+                  return false;
+               }
                return $this->fail($Socket, 'write', $written);
             }
             // ? Zero progress — the kernel buffer is full. Yield back to the
@@ -431,10 +488,22 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
       // Close connection if input data is empty to avoid unnecessary loop?
       // TODO remove?
       if ($buffer === '') {
-         // ? Crossed: the session lives, and `feof()` could take its next
-         //   record out of the kernel queue, where no event reports it
+         // ? Over TLS, a read that failed (bad MAC / decrypt error) or hit a
+         //   bare TCP FIN/RST with no closure alert must never be marked as a
+         //   clean peerEOF (RFC 9112 §9.8, HCLI-49)
+         if ($this->unclean) {
+            $this->Connection->close();
+            return false;
+         }
+
+         // ? Crossed: the session lives, and it waits to write
          if ($this->crossed !== TLS::WRITE && $this->check($Socket)) {
-            $this->Connection->peerEOF = true;
+            if (
+               $this->Connection->encrypted === false
+               || (is_resource($Socket) && stream_get_meta_data($Socket)['eof'])
+            ) {
+               $this->Connection->peerEOF = true;
+            }
             $this->Connection->close();
          }
          return false;
@@ -462,7 +531,307 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
          ($Client->onDataRead)($Socket, $this->Connection, $this);
       }
 
+      // ? Over TLS, the read behind the last record may have met the end (a
+      //   `close_notify`, a bare FIN, or a damaged record), and no event tells
+      //   it again. Only a clean closure alert marks `peerEOF`.
+      if (
+         $this->Connection->encrypted
+         && $this->Connection->draining === false
+         && is_resource($Socket)
+         && ($this->unclean || stream_get_meta_data($Socket)['eof'])
+      ) {
+         if ($this->unclean === false) {
+            $this->Connection->peerEOF = true;
+         }
+         $this->Connection->close();
+      }
+
       return true;
+   }
+   /**
+    * Walk TLS record headers inside a pre-read kernel `$peek` buffer against
+    * the partial-record state carried from prior `WANT_READ` calls (HCLI-49).
+    *
+    * @param false|string $peek Raw encrypted bytes currently queued in the socket.
+    *
+    * @return array{header:string,remaining:int,completed:int,type:int}
+    */
+   private function inspect (false|string $peek): array
+   {
+      if ($peek === false || $peek === '') {
+         return [
+            'header' => $this->tlsHeader,
+            'remaining' => $this->tlsRemaining,
+            'completed' => 0,
+            'type' => $this->tlsType,
+         ];
+      }
+
+      if ($this->tlsRemaining === -1) {
+         return [
+            'header' => '',
+            'remaining' => -1,
+            'completed' => 0,
+            'type' => $this->tlsType,
+         ];
+      }
+
+      $header = $this->tlsHeader;
+      $remaining = $this->tlsRemaining;
+      $type = $this->tlsType;
+      $lastType = 0;
+      $completed = 0;
+      $pos = 0;
+      $len = strlen($peek);
+      $capped = $len >= self::TLS_PEEK;
+
+      if ($remaining > 0) {
+         if ($len < $remaining) {
+            return [
+               'header' => '',
+               'remaining' => $capped ? -1 : ($remaining - $len),
+               'completed' => 0,
+               'type' => $type,
+            ];
+         }
+
+         $pos = $remaining;
+         $remaining = 0;
+         $lastType = $type;
+         $type = 0;
+         $completed++;
+      }
+
+      if ($header !== '' && $pos < $len) {
+         $need = 5 - strlen($header);
+         if ($len - $pos < $need) {
+            return [
+               'header' => $header . substr($peek, $pos),
+               'remaining' => 0,
+               'completed' => $completed,
+               'type' => $lastType,
+            ];
+         }
+
+         $fullHeader = $header . substr($peek, $pos, $need);
+         $pos += $need;
+         $header = '';
+         $recordType = ord($fullHeader[0]);
+         $recordLen = (ord($fullHeader[3]) << 8) | ord($fullHeader[4]);
+         if ($len - $pos < $recordLen) {
+            return [
+               'header' => '',
+               'remaining' => $capped ? -1 : ($recordLen - ($len - $pos)),
+               'completed' => $completed,
+               'type' => $recordType,
+            ];
+         }
+
+         $pos += $recordLen;
+         $lastType = $recordType;
+         $completed++;
+      }
+
+      while ($pos < $len) {
+         if ($len - $pos < 5) {
+            $header = substr($peek, $pos);
+            break;
+         }
+
+         $recordType = ord($peek[$pos]);
+         $recordLen = (ord($peek[$pos + 3]) << 8) | ord($peek[$pos + 4]);
+         $total = 5 + $recordLen;
+         if ($pos + $total <= $len) {
+            $pos += $total;
+            $lastType = $recordType;
+            $completed++;
+            continue;
+         }
+
+         $remaining = $capped ? -1 : (($pos + $total) - $len);
+         $type = $recordType;
+         break;
+      }
+
+      // :
+      return [
+         'header' => $header,
+         'remaining' => $remaining,
+         'completed' => $completed,
+         'type' => $remaining !== 0 ? $type : $lastType,
+      ];
+   }
+   /**
+    * Perform one read on an encrypted stream while distinguishing OpenSSL read
+    * errors, bare TCP FIN/RST, and truncated TLS records from a clean TLS
+    * `close_notify` EOF (HCLI-49).
+    *
+    * Tracks TLS record header + payload boundaries across partial reads so a
+    * legitimate TCP-fragmented `close_notify` succeeds while bare FIN, TCP RST,
+    * truncated 1..4-byte headers, forged 5-byte headers with truncated payload,
+    * and corrupt records/bad MACs all mark `$this->unclean = true`.
+    *
+    * @param resource $Socket
+    * @param int<1,max> $length
+    *
+    * @return false|string
+    */
+   private function fetch ($Socket, int $length): false|string
+   {
+      $peek = @stream_socket_recvfrom($Socket, self::TLS_PEEK, STREAM_PEEK);
+
+      $warned = false;
+      set_error_handler(static function () use (&$warned): bool {
+         $warned = true;
+
+         return true;
+      });
+      try {
+         $chunk = @fread($Socket, $length);
+      }
+      finally {
+         restore_error_handler();
+      }
+
+      if ($warned) {
+         $this->unclean = true;
+         $this->tlsHeader = '';
+         $this->tlsRemaining = 0;
+         $this->tlsType = 0;
+      }
+      else if ($chunk !== '' && $chunk !== false) {
+         // @ Plaintext decrypted — OpenSSL stopped cleanly on a TLS record boundary
+         $this->tlsHeader = '';
+         $this->tlsRemaining = 0;
+         $this->tlsType = 0;
+      }
+      else {
+         $state = $this->inspect($peek);
+         $meta = is_resource($Socket) ? stream_get_meta_data($Socket) : null;
+         $eof = $meta !== null && $meta['eof'];
+         if ($eof) {
+            $protocol = isset($meta['crypto']) ? $meta['crypto']['protocol'] : null;
+            $tls12NonAlert = $protocol !== null && $protocol !== 'TLSv1.3' && $state['type'] !== 0x15;
+            if (
+               $peek === false
+               || $peek === ''
+               || $state['completed'] === 0
+               || $state['header'] !== ''
+               || $state['remaining'] !== 0
+               || $tls12NonAlert
+            ) {
+               $this->unclean = true;
+            }
+            $this->tlsHeader = '';
+            $this->tlsRemaining = 0;
+            $this->tlsType = 0;
+         }
+         else if ($peek !== false && $peek !== '') {
+            // ? Only advance partial-record framing if OpenSSL actually consumed bytes
+            //   (if WANT_WRITE left `$peek` untouched in the kernel queue, keep prior state)
+            $after = is_resource($Socket)
+               ? @stream_socket_recvfrom($Socket, strlen($peek), STREAM_PEEK)
+               : false;
+            if ($after !== $peek) {
+               $this->tlsHeader = $state['header'];
+               $this->tlsRemaining = $state['remaining'];
+               $this->tlsType = $state['type'];
+            }
+         }
+      }
+
+      // :
+      return $chunk;
+   }
+   /**
+    * Wrapper around `TLS::probe()` that keeps warning and TLS record-framing
+    * accounting consistent on PHP 8.5 (where `TLS::probe()` performs a fallback `fread()`).
+    *
+    * @param resource $Socket
+    * @param false|string $buffer
+    * @param int<1,max> $length
+    *
+    * @param-out false|string $buffer
+    */
+   private function probe ($Socket, false|string &$buffer, int $length): bool
+   {
+      if (function_exists('stream_socket_get_crypto_status')) {
+         return TLS::probe($Socket, $buffer, $length);
+      }
+
+      // ? Already at EOF from `fetch()` — never re-inspect or re-read
+      $before = stream_get_meta_data($Socket);
+      if ($before['eof']) {
+         return false;
+      }
+
+      $peek = @stream_socket_recvfrom($Socket, self::TLS_PEEK, STREAM_PEEK);
+
+      $warned = false;
+      set_error_handler(static function () use (&$warned): bool {
+         $warned = true;
+
+         return true;
+      });
+      try {
+         $wantsWrite = TLS::probe($Socket, $buffer, $length);
+      }
+      finally {
+         restore_error_handler();
+      }
+
+      if ($warned) {
+         $this->unclean = true;
+         $this->tlsHeader = '';
+         $this->tlsRemaining = 0;
+         $this->tlsType = 0;
+
+         return false;
+      }
+
+      if ($wantsWrite === false) {
+         if ($buffer !== '' && $buffer !== false) {
+            $this->tlsHeader = '';
+            $this->tlsRemaining = 0;
+            $this->tlsType = 0;
+         }
+         else {
+            $meta = is_resource($Socket) ? stream_get_meta_data($Socket) : null;
+            if ($meta !== null && $meta['eof']) {
+               $state = $this->inspect($peek);
+               $protocol = isset($meta['crypto']) ? $meta['crypto']['protocol'] : null;
+               $tls12NonAlert = $protocol !== null && $protocol !== 'TLSv1.3' && $state['type'] !== 0x15;
+               if (
+                  $peek === false
+                  || $peek === ''
+                  || $state['completed'] === 0
+                  || $state['header'] !== ''
+                  || $state['remaining'] !== 0
+                  || $tls12NonAlert
+               ) {
+                  $this->unclean = true;
+               }
+               $this->tlsHeader = '';
+               $this->tlsRemaining = 0;
+               $this->tlsType = 0;
+            }
+            else if ($peek !== false && $peek !== '') {
+               // ? Persist partial TLS record framing if fallback `fread()` consumed bytes
+               $after = is_resource($Socket)
+                  ? @stream_socket_recvfrom($Socket, strlen($peek), STREAM_PEEK)
+                  : false;
+               if ($after !== $peek) {
+                  $state = $this->inspect($peek);
+                  $this->tlsHeader = $state['header'];
+                  $this->tlsRemaining = $state['remaining'];
+                  $this->tlsType = $state['type'];
+               }
+            }
+         }
+      }
+
+      // :
+      return $wantsWrite;
    }
    /**
     * Check whether the server ended the stream, after a read that returned nothing.
@@ -475,7 +844,8 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
    private function check ($Socket): bool
    {
       try {
-         return @feof($Socket);
+         // ! `feof()` can move a TLS record out of the event loop's sight
+         return $this->Connection->encrypted ? Probe::end($Socket) : @feof($Socket);
       }
       catch (TypeError) {
          return false;
@@ -511,25 +881,32 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             // ! Contract: null uses 65535; a sized read re-enters only while
             //   positive bytes remain. PHPStan loses that loop invariant after
             //   `$length -= $bytes`.
-            // @phpstan-ignore argument.type
-            $buffer = @fread($Socket, $length ?? 65535);
+            if ($this->Connection->encrypted) {
+               // @phpstan-ignore argument.type
+               $buffer = $this->fetch($Socket, $length ?? 65535);
+            }
+            else {
+               // @phpstan-ignore argument.type
+               $buffer = @fread($Socket, $length ?? 65535);
+            }
             #$buffer = @stream_socket_recvfrom($Socket, $length ?? 65535);
 
             // ? The read of a dispatch: the session may have to write first
             if (
                $buffer === ''
+               && $this->unclean === false
                && $length === null
                && $timeout === null
-               && TLS::probe($Socket, $buffer, 65535)
+               && $this->probe($Socket, $buffer, 65535)
             ) {
                $this->cross($Socket, TLS::WRITE);
                $this->expired = true;
                break;
             }
 
-            if ($buffer === false) break;
+            if ($buffer === false || $this->unclean) break;
             if ($buffer === '') {
-               if (@feof($Socket)) {
+               if (Probe::end($Socket)) {
                   break;
                }
                if ($timeout === null || $timed === false || microtime(true) - $started >= $timeout) {
@@ -559,12 +936,18 @@ class Packages implements WPI\Connections\Packages, WPI\Connections\Drain
             }
 
             // @ TLS may buffer additional decrypted data that stream_select() cannot see.
-            //   Try one more non-blocking read to drain any remaining SSL-layer bytes.
+            //   Probe readability first so a clean close_notify cannot race an EAGAIN peek,
+            //   then try one non-blocking read to drain any remaining SSL-layer bytes.
             if ($this->Connection->encrypted) {
-               $extra = @fread($Socket, 65535);
-               if ($extra !== false && $extra !== '') {
-                  $input .= $extra;
-                  $received += strlen($extra);
+               $read = [$Socket];
+               $write = null;
+               $except = null;
+               if (@stream_select($read, $write, $except, 0, 0) === 1) {
+                  $extra = $this->fetch($Socket, 65535);
+                  if ($extra !== false && $extra !== '') {
+                     $input .= $extra;
+                     $received += strlen($extra);
+                  }
                }
             }
 

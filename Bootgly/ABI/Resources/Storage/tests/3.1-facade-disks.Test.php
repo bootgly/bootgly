@@ -11,8 +11,8 @@ require_once __DIR__ . '/disk.php';
 return new Test(
    description: 'Storage(facade): disks resolve and cache; unknown disks throw; custom drivers register',
    test: function () {
-      $rootA = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
-      $rootB = sys_get_temp_dir() . '/bootgly-storage-' . uniqid();
+      $rootA = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
+      $rootB = sys_get_temp_dir() . '/bootgly-storage-' . uniqid('', true);
 
       $Storage = new Storage([
          'default' => 'a',

@@ -480,7 +480,9 @@ if ($WorkerPID > 0) {
    $Final['term_sent'] = posix_kill($WorkerPID, SIGTERM);
    $waitStatus = 0;
    $waited = 0;
-   $waitDeadline = hrtime(true) + 1_000_000_000;
+   // ! A signal that lands between the loop's dispatch and its wait is handled at
+   //   the next wakeup, and an idle worker wakes once a second: three of them
+   $waitDeadline = hrtime(true) + 3_000_000_000;
    do {
       $waited = pcntl_waitpid($WorkerPID, $waitStatus, WNOHANG);
       if ($waited === $WorkerPID) {

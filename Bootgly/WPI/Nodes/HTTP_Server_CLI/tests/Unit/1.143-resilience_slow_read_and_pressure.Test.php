@@ -747,11 +747,14 @@ return new Test(
                $C = new Connection($p[0], '127.0.0.1', 0, secure: false);
                $padConns[] = $C;
             }
+            // ! 383 placeholders are one below DRAINING_CAP by themselves, and over it with any two connections of $Draining: every
+            //   probe past the cooldown of 10 ms drops 64 of the pads, so after a pause of the machine the pads alone would leave
+            //   the legs below it. Never over it alone: a leg would not tell whether both maps are counted
             $fakeSlow = [];
-            for ($i = 0; $i < 260; $i++) {
+            for ($i = 0; $i < 383; $i++) {
                $fakeSlow[900_000 + $i] = $padConns[$i % 257];
             }
-            $SlowLingeringProp->setValue(null, $fakeSlow); // +260 -> $unacked = 518 (> 512!)
+            $SlowLingeringProp->setValue(null, $fakeSlow); // +383 -> $unacked = 641 (> 512!)
 
             $drainingMap = [spl_object_id($ConnInline) => $ConnInline];
             $metaMap = [spl_object_id($ConnInline) => [time(), (int) hrtime(true), $qIn, $GetWrittenTotal($ConnInline)]];
@@ -767,9 +770,12 @@ return new Test(
             $DrainPressuredProp->setValue(null, false);
             $PressuredProp->setValue(null, false);
 
-            // Unaged real TCP client at head past 512 ($unacked=518): MUST BE SPARED (no zero-grace RST!), no false pressure,
+            // Unaged real TCP client at head past 512 ($unacked=641): MUST BE SPARED (no zero-grace RST!), no false pressure,
             // AND arms coalesced 50 ms overflow timer on $unacked > DRAINING_CAP even when $SlowLingering supplies the overflow (Test Proof #4, Correctness #1)
             $UnarmOverflow();
+            // ! Dated here, not above: the grace of 50 ms runs from now
+            $metaMap[spl_object_id($ConnInline)][1] = (int) hrtime(true);
+            $DrainingMetaProp->setValue(null, $metaMap);
             $Track($padConns[256], false);
             $timer1 = $OverflowTimerProp->getValue(null);
             $Track($padConns[256], false);
@@ -778,6 +784,13 @@ return new Test(
             $over512UnagedSpared = $ConnInline->status === Connections::STATUS_ESTABLISHED
                && $DrainPressuredProp->getValue() === false
                && $PressuredProp->getValue() === false;
+
+            // ! From here until the leg that wants it old, a minute ahead of the clock: it stays the head of the queue, over the
+            //   cap, and a pause of the machine must not make it evictable in the middle of legs about other connections
+            $metaMap = $DrainingMetaProp->getValue(null);
+            $metaMap[spl_object_id($ConnInline)][0] = time() + 60;
+            $metaMap[spl_object_id($ConnInline)][1] = (int) hrtime(true) + 60_000_000_000;
+            $DrainingMetaProp->setValue(null, $metaMap);
 
             // Above-DRAINING_CAP enrollment-time baselining (Connections.php:840-906) + TP-R8-5 ($retrack under pressure) + PERF-R8-1 (head rotation at exact 384):
             // 1) Already-drained NEW TCP socket is dropped immediately without entering $Draining (+65_536 unpressured vs +32_768 pressured);
@@ -980,6 +993,8 @@ return new Test(
             $DrainingProp->setValue(null, $drainingMap2);
             $DrainingMetaProp->setValue(null, $metaMap2);
 
+            // ! The cooldown of 10 ms runs from now: the probe of a leg above may be older
+            $LastProbeProp->setValue(null, (int) hrtime(true));
             $Track($padConns[256], false);
             $cooldownSpared = $ConnInline->status === Connections::STATUS_ESTABLISHED;
 

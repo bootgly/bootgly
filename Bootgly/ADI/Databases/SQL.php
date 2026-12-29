@@ -12,6 +12,7 @@ namespace Bootgly\ADI\Databases;
 
 
 use function count;
+use function is_numeric;
 use function is_string;
 use function microtime;
 use function str_starts_with;
@@ -58,7 +59,12 @@ class SQL extends Database implements Awaiting, Querying
    public protected(set) bool $pipelining = true;
 
    // * Data
-   /** @var array<int,Pool> */
+   /**
+    * One pool per read replica. A write made while there is none opens no
+    * read-after-write window: one attached later does not know of it.
+    *
+    * @var array<int,Pool>
+    */
    public array $ReplicaPools = [];
 
    // * Metadata
@@ -120,8 +126,10 @@ class SQL extends Database implements Awaiting, Querying
       }
 
       $Normalized = new Normalized($query, $parameters);
-      $Scope = $this->resolve($Scope);
-      $Pool = $this->route($Normalized, $Scope);
+      // ! Never kept in this frame: resolved, the scope may be the running Fiber,
+      //   and a listener may suspend it below. A strong local on its own stack
+      //   would keep a destroyed request, and its sessions, until a GC run.
+      $Pool = $this->route($Normalized, $this->resolve($Scope));
       $Operation = new Operation(null, $Normalized->SQL, $Normalized->parameters, $Pool->Config->timeout);
 
       if ($Pool !== $this->Pool && $Normalized->reading) {
@@ -130,7 +138,7 @@ class SQL extends Database implements Awaiting, Querying
 
       $Pool->assign($Operation);
 
-      if ($Normalized->reading === false) {
+      if ($this->ReplicaPools !== [] && $Normalized->reading === false) {
          $this->touch($Scope);
       }
 
@@ -189,6 +197,72 @@ class SQL extends Database implements Awaiting, Querying
       }
 
       return $this->Schema;
+   }
+
+   /**
+    * Build a primary-pinned statement runner for `ACI\Locks` and `ACI\Queues`.
+    *
+    * Returns `Closure(string $SQL, array<int,mixed> $parameters): array{rows: array<int,array<string,mixed>>, affected: int}`
+    * that runs every statement against the primary (`reading: false`), never a
+    * read replica. When `$dedicated` is `true` (default — required for
+    * session-scoped advisory locks), opens its own single-connection primary
+    * `SQL` session with `replicas: []` and `pool: ['min' => 0, 'max' => 1]`
+    * (reusing this facade directly for in-memory SQLite, whose database is
+    * private to its connection).
+    *
+    * @return Closure(string,array<int,mixed>):array{rows:array<int,array<string,mixed>>,affected:int}
+    */
+   public function pin (bool $dedicated = true): Closure
+   {
+      $Config = $this->SQLConfig;
+      $inMemorySQLite = $Config->driver === 'sqlite'
+         && ($Config->database === ':memory:' || $Config->database === '');
+
+      if ($dedicated && $inMemorySQLite === false) {
+         $Target = new self([
+            'driver' => $Config->driver,
+            'host' => $Config->host,
+            'port' => $Config->port,
+            'database' => $Config->database,
+            'username' => $Config->username,
+            'password' => $Config->password,
+            'timeout' => $Config->timeout,
+            'secure' => $Config->secure,
+            'pool' => ['min' => 0, 'max' => 1],
+            'replicas' => [],
+            'migrations' => $Config->migrations,
+            'statements' => $Config->statements,
+            'routing' => $Config->routing,
+            'datetime' => $Config->datetime,
+            'parameters' => $Config->parameters,
+         ]);
+      }
+      else {
+         $Target = $this;
+      }
+
+      // :
+      return static function (string $SQL, array $parameters = []) use ($Target): array {
+         $Operation = $Target->query(new Query($SQL, $parameters, reading: false));
+
+         try {
+            $Target->await($Operation);
+         }
+         catch (RuntimeException $Exception) {
+            if ($Operation->code !== null && is_numeric($Operation->code)) {
+               throw new RuntimeException($Exception->getMessage(), (int) $Operation->code, $Exception);
+            }
+
+            throw $Exception;
+         }
+
+         $Result = $Operation->Result;
+
+         return [
+            'rows' => $Result !== null ? $Result->rows : [],
+            'affected' => $Result !== null ? $Result->affected : 0,
+         ];
+      };
    }
 
    /**
@@ -500,7 +574,7 @@ class SQL extends Database implements Awaiting, Querying
     */
    private function route (Normalized $Normalized, object $Scope): Pool
    {
-      if ($Normalized->reading === false || $this->ReplicaPools === []) {
+      if ($this->ReplicaPools === [] || $Normalized->reading === false) {
          return $this->Pool;
       }
 

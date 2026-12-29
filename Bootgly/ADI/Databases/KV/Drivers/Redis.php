@@ -160,6 +160,12 @@ class Redis extends Driver
    public bool $detached {
       get => count($this->Abandoned) > 0;
    }
+   /**
+    * The unfinished operation that holds the write stream, if any.
+    */
+   public null|Operation $Writer {
+      get => $this->Writing?->finished === false ? $this->Writing : null;
+   }
    /** Operation currently holding the write stream (partial writes must not interleave). */
    private null|Operation $Writing = null;
    private null|Readiness $ReadReadiness = null;
@@ -409,8 +415,38 @@ class Redis extends Driver
       if ($Operation->state === OperationStates::Querying) {
          // ? A co-located sibling holds the write stream — wait so the
          //   pipelined commands are not interleaved on the socket.
-         if ($this->Writing !== null && $this->Writing !== $Operation && $this->Writing->finished === false) {
-            return $this->await($Operation, Scheduler::SCHEDULE_WRITE);
+         $Holder = $this->Writing;
+
+         if ($Holder !== null && $Holder !== $Operation && $Holder->finished === false) {
+            // ? A holder inside its own deadline is a live writer: its caller
+            //   still advances it. Past it, nobody does any more, so this
+            //   operation writes the rest of that frame: the server reads
+            //   nothing else before it.
+            if (
+               $Holder->deadline <= 0.0
+               || microtime(true) < $Holder->deadline
+               || ($this->flush($Holder) === false && $Holder->write !== '')
+            ) {
+               return $this->await($Operation, Scheduler::SCHEDULE_WRITE);
+            }
+
+            // ? The transport failed under it
+            if ($this->aborted) {
+               return $this->advance($Operation);
+            }
+
+            // ! Whole on the wire, so the server runs it and answers: a
+            //   stand-in takes that reply, and the outcome its caller never
+            //   sees is not to be run again by a fallback.
+            $Stand = new Operation(null, $Holder->command);
+            $Stand->state = OperationStates::Reading;
+
+            $this->Pipeline[] = $Stand;
+            $this->Abandoned[$Stand] = true;
+
+            $Holder->revoked = true;
+            $Holder->expire();
+            $this->Completed[] = $Holder;
          }
 
          $this->Writing = $Operation;

@@ -16,7 +16,7 @@ return new Test(
          return $now;
       };
 
-      $dir = sys_get_temp_dir() . '/bootgly-session-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-session-test-' . uniqid('', true);
       $Handler = new Cache(new CacheResource([
          'driver' => 'file',
          'path' => $dir,

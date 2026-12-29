@@ -31,5 +31,16 @@ return new Suite(
       '10.13-schema_mysql_datetime',
       '10.14-schema_mysql_datetime_live',
       '10.15-schema_decimal_size',
+      '10.16-schema_blueprint_constraints',
+      '10.17-schema_blueprint_sqlite',
+      '10.18-schema_blueprint_postgresql_live',
+      '10.19-schema_blueprint_mysql_live',
+      '10.20-schema_migration_generator',
+      // # 1.6.0: distinguish permission/filesystem failures from active SQL lock contention
+      '10.21-schema_lock_permissions',
+      // # 1.6.0: temporal fractional seconds precision ->size(0..6) on Time/Timestamp/Timestamptz
+      '10.22-schema_temporal_precision',
+      // # 1.6.0: full-disk lock write cleanup and 0-byte abandoned lock reclaim
+      '10.23-schema_lock_empty_and_write_failure',
    ]
 );

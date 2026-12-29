@@ -237,6 +237,12 @@ class PostgreSQL extends Driver
    public bool $detached {
       get => $this->abandoned !== [];
    }
+   /**
+    * The unfinished operation that holds the write stream, if any.
+    */
+   public null|Operation $Writer {
+      get => $this->Writing?->finished === false ? $this->Writing : null;
+   }
    private null|Readiness $ReadReadiness = null;
    private null|Readiness $WriteReadiness = null;
    /** @var resource|null */
@@ -2578,19 +2584,27 @@ class PostgreSQL extends Driver
          return 701;
       }
 
-      // ?: Strings carry no reliable OID — declaring text (25) pinned the
-      //    backend to that type and broke most column targets. The cast scan
-      //    below is a plain text match, so a `$N::type` written inside a
-      //    literal or a comment would pin the wrong type just as hard: a
-      //    string parameter is always left for the backend to infer.
-      if (is_string($parameter)) {
+      // ?: Strings and arrays carry no reliable OID — declaring a scalar OID
+      //    pinned the backend to that type and broke column targets or array
+      //    casts (`$1::bigint[]`). Always leave them for the backend to infer.
+      if (is_string($parameter) || is_array($parameter)) {
          return 0;
       }
 
       $position = $index + 1;
-      $pattern = '/\\$' . $position . '\\s*::\\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\\s+([a-zA-Z_][a-zA-Z0-9_]*))?/i';
+      $pattern = '/\\$' . $position
+         . '\\s*::\\s*([a-zA-Z_][a-zA-Z0-9_]*)'
+         . '(?:\\s+(precision|varying)\\b)?'
+         . '(?:\\s*\\([^)]*\\))?'
+         . '(\\s*(?:\\[|\\barray\\b))?/i';
 
       if (preg_match($pattern, $Operation->SQL, $matches) !== 1) {
+         return 0;
+      }
+
+      // ?: An array cast (`$1::int[]`, `$1::char(64)[]`, `$1::integer ARRAY`,
+      //    `$1::double precision ARRAY`) must not infer its scalar element OID.
+      if (($matches[3] ?? '') !== '') {
          return 0;
       }
 

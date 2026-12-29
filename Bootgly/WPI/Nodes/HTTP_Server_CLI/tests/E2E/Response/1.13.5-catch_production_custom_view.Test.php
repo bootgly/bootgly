@@ -29,7 +29,7 @@ return new Test(
    },
 
    test: function ($response) {
-      // ! Cleanup — keep the Demo project pristine for the next run
+      // ! Cleanup — a later case may want the built-in page again
       $errors = BOOTGLY_PROJECT->path . 'views/errors';
       @unlink("$errors/500.template.php");
       @rmdir($errors);

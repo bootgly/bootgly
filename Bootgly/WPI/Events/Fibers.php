@@ -550,19 +550,31 @@ final class Fibers
                return false;
             }
 
-            $rejected = $this->reject(
-               $Fiber,
-               $generation,
-               $bindingId,
-               $Token,
-               (int) getmypid(),
-               $entryDetach,
-               $reads,
-               $writes,
-               $connecting,
-               $reading,
-               $writing,
-            );
+            $Active = $Fiber;
+            unset($Fiber);
+            try {
+               $rejected = $this->reject(
+                  $Active,
+                  $generation,
+                  $bindingId,
+                  $Token,
+                  (int) getmypid(),
+                  $entryDetach,
+                  $reads,
+                  $writes,
+                  $connecting,
+                  $reading,
+                  $writing,
+               );
+            }
+            catch (Throwable $Caught) {
+               $Fiber = $Active;
+               unset($Active);
+
+               throw $Caught;
+            }
+            $Fiber = $Active;
+            unset($Active);
             $this->finalize($Fiber, $Token, $generation, $bindingId, $entryDetach, $value);
 
             return $rejected;
@@ -778,22 +790,30 @@ final class Fibers
          if ($this->State->open && $this->State->pid !== getmypid()) {
             $this->guard();
          }
-         $this->drive(
-            $Fiber,
-            $generation,
-            $bindingId,
-            $Token,
-            $entryDetach,
-            $entryPid,
-            $reads,
-            $writes,
-            $connecting,
-            $reading,
-            $writing,
-            $Throwable,
-            false,
-            $delivered,
-         );
+         $Active = $Fiber;
+         unset($Fiber);
+         try {
+            $this->drive(
+               $Active,
+               $generation,
+               $bindingId,
+               $Token,
+               $entryDetach,
+               $entryPid,
+               $reads,
+               $writes,
+               $connecting,
+               $reading,
+               $writing,
+               $Throwable,
+               false,
+               $delivered,
+            );
+         }
+         finally {
+            $Fiber = $Active;
+            unset($Active);
+         }
 
          return $delivered;
       }
@@ -3708,27 +3728,31 @@ final class Fibers
       $handled = false;
       $seated = false;
       $detached = false;
+      $Active = $Fiber;
       try {
          try {
             $entered = false;
+            unset($Fiber);
             if ($throwing === false && $bindingId === 0 && $currentId === 0) {
                $Binding = null;
                try {
-                  $value = $Fiber->resume();
+                  $value = $Active->resume();
                }
                catch (Throwable $ResumeThrowable) {
+                  $Fiber = $Active;
                   if ($this->State->open && $this->State->pid !== getmypid()) {
                      $this->guard();
                   }
                   throw $ResumeThrowable;
                }
+               $Fiber = $Active;
                if ($this->State->open && $this->State->pid !== getmypid()) {
                   $this->guard();
                }
             }
             else {
                $value = $this->advance(
-                  $Fiber,
+                  $Active,
                   $generation,
                   $bindingId,
                   $Token,
@@ -3748,10 +3772,12 @@ final class Fibers
                   $verifiedRunning,
                   $Binding,
                );
+               $Fiber = $Active;
             }
             $detached = $value === Scheduler::DETACH;
          }
          catch (Throwable $Caught) {
+            $Fiber = $Active;
             $verifiedPid = 0;
             $pooled = false;
             if ($this->State->open && $this->State->pid !== getmypid()) {
@@ -4052,8 +4078,11 @@ final class Fibers
          return false;
       }
 
+      $Active = $Fiber;
+      unset($Fiber);
+
       return $this->reject(
-         $Fiber,
+         $Active,
          $generation,
          $bindingId,
          $Token,
@@ -4206,8 +4235,11 @@ final class Fibers
          $this->guard();
       }
 
+      $Active = $Fiber;
+      unset($Fiber);
+
       return $this->drive(
-         $Fiber,
+         $Active,
          $generation,
          $bindingId,
          $Token,
@@ -4342,13 +4374,15 @@ final class Fibers
       }
 
       if ($currentId === 0) {
+         $Active = $Fiber;
+         unset($Fiber);
          try {
             if ($Throwable === null) {
-               $result = $Fiber->resume();
+               $result = $Active->resume();
             }
             else {
                $delivered = true;
-               $result = $Fiber->throw($Throwable);
+               $result = $Active->throw($Throwable);
             }
          }
          catch (Throwable $Caught) {
@@ -4374,9 +4408,11 @@ final class Fibers
          $Leave = null;
          $Context = null;
          $Parked = null;
+         $Active = $Fiber;
+         unset($Fiber);
 
          return $this->execute(
-            $Fiber,
+            $Active,
             $expectedGeneration,
             $expectedBinding,
             $ExpectedToken,
@@ -4404,16 +4440,19 @@ final class Fibers
          $result = null;
          $parkPopped = 0;
          $asyncAfterResume = false;
+         $Active = $Fiber;
          try {
             $entered = true;
             $Enter($Context);
+            unset($Fiber);
             if ($Throwable === null) {
-               $result = $Fiber->resume();
+               $result = $Active->resume();
             }
             else {
                $delivered = true;
-               $result = $Fiber->throw($Throwable);
+               $result = $Active->throw($Throwable);
             }
+            $Fiber = $Active;
             // ! Snapshot pool-pop counter and async-signal state immediately
             //   upon resume, BEFORE `$Leave()` or `$Context = null` destructors
             //   can pop/trim `$Fiber` or toggle async signals.
@@ -4423,6 +4462,7 @@ final class Fibers
             }
          }
          catch (Throwable $Caught) {
+            $Fiber = $Active;
             $failed = true;
             $Main = $Caught;
          }
@@ -4628,11 +4668,35 @@ final class Fibers
                $result = Scheduler::DETACH;
             }
             else if ($Throwable === null) {
-               $result = $Fiber->resume();
+               $Active = $Fiber;
+               unset($Fiber);
+               try {
+                  $result = $Active->resume();
+               }
+               catch (Throwable $Caught) {
+                  $Fiber = $Active;
+                  unset($Active);
+
+                  throw $Caught;
+               }
+               $Fiber = $Active;
+               unset($Active);
             }
             else {
                $delivered = true;
-               $result = $Fiber->throw($Throwable);
+               $Active = $Fiber;
+               unset($Fiber);
+               try {
+                  $result = $Active->throw($Throwable);
+               }
+               catch (Throwable $Caught) {
+                  $Fiber = $Active;
+                  unset($Active);
+
+                  throw $Caught;
+               }
+               $Fiber = $Active;
+               unset($Active);
             }
          }
          else if ($Fiber->isSuspended() && $this->locate($Fiber)) {
@@ -4648,11 +4712,35 @@ final class Fibers
             $result = Scheduler::DETACH;
          }
          else if ($Throwable === null) {
-            $result = $Fiber->resume();
+            $Active = $Fiber;
+            unset($Fiber);
+            try {
+               $result = $Active->resume();
+            }
+            catch (Throwable $Caught) {
+               $Fiber = $Active;
+               unset($Active);
+
+               throw $Caught;
+            }
+            $Fiber = $Active;
+            unset($Active);
          }
          else {
             $delivered = true;
-            $result = $Fiber->throw($Throwable);
+            $Active = $Fiber;
+            unset($Fiber);
+            try {
+               $result = $Active->throw($Throwable);
+            }
+            catch (Throwable $Caught) {
+               $Fiber = $Active;
+               unset($Active);
+
+               throw $Caught;
+            }
+            $Fiber = $Active;
+            unset($Active);
          }
       }
       catch (Throwable $Caught) {
@@ -4950,13 +5038,25 @@ final class Fibers
             ) {
                return Scheduler::DETACH;
             }
-            if ($Throwable === null) {
-               $res = $Fiber->resume();
+            $Active = $Fiber;
+            unset($Fiber);
+            try {
+               if ($Throwable === null) {
+                  $res = $Active->resume();
+               }
+               else {
+                  $delivered = true;
+                  $res = $Active->throw($Throwable);
+               }
             }
-            else {
-               $delivered = true;
-               $res = $Fiber->throw($Throwable);
+            catch (Throwable $Caught) {
+               $Fiber = $Active;
+               unset($Active);
+
+               throw $Caught;
             }
+            $Fiber = $Active;
+            unset($Active);
 
             return ($Parked !== null && $res === $Parked) ? Scheduler::DETACH : $res;
          }
@@ -4974,13 +5074,25 @@ final class Fibers
             return Scheduler::DETACH;
          }
 
-         if ($Throwable === null) {
-            $res = $Fiber->resume();
+         $Active = $Fiber;
+         unset($Fiber);
+         try {
+            if ($Throwable === null) {
+               $res = $Active->resume();
+            }
+            else {
+               $delivered = true;
+               $res = $Active->throw($Throwable);
+            }
          }
-         else {
-            $delivered = true;
-            $res = $Fiber->throw($Throwable);
+         catch (Throwable $Caught) {
+            $Fiber = $Active;
+            unset($Active);
+
+            throw $Caught;
          }
+         $Fiber = $Active;
+         unset($Active);
 
          return ($Parked !== null && $res === $Parked) ? Scheduler::DETACH : $res;
       }

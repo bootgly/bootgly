@@ -6,19 +6,30 @@ subsystem stays isolated to its own project.
 
 ## 1. Per-project storage layout
 
-- Mounted projects always store runtime data inside `projects/<Name>/storage/` (`logs/`, `cache/`,
-  `queues/`, `schedule/`, `sessions/`, `temp/`, `files/`), ignoring `BOOTGLY_STORAGE_DIR`.
+- Mounted projects store runtime data inside `projects/<Name>/storage/` (`logs/`, `cache/`,
+  `queues/`, `schedule/`, `sessions/`, `temp/`, `files/`) by default. When `BOOTGLY_STORAGE_DIR`
+  is explicitly set in the process environment, mounted projects honor it under
+  `<BOOTGLY_STORAGE_DIR>/projects/<slug>/` (with the same safety checks on the chosen root).
 - Add `/storage/` to the project's `.gitignore` so runtime files are never committed.
 - Process tracking (`pids/`) remains global in `storage/pids/` at the kit root so `show`, `stop`,
   and process discovery stay unified across projects.
 - Unmounted kit-level commands continue to use `BOOTGLY_STORAGE_DIR`.
 
-## 2. Session cookies per mounted project
+## 2. Sessions and cookies per mounted project
 
 - `Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session::resolve()` derives the default session cookie
   name per mounted project as `PHPSID_<hash8>` so sibling projects on the same host never overwrite
   or leak each other's session cookies.
 - Override `Session::$name` explicitly only when two apps intentionally share a session cookie.
+- For multi-host SQL session storage, scaffold the table with `migrate create <name> --template=sessions`
+  and configure `Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handler::$class` to
+  `Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Database` (with a database config array
+  or `Bootgly\ADI\Databases\SQL\Config`, never an `SQL` facade). The handler opens its own isolated
+  lazy primary-only connection inside each worker (never pre-fork), supports optional AEAD sealing via
+  `secret` or `secret_path`, and blocks the worker for one short DB round trip per call.
+- Session payloads accept only scalars, `null`, and arrays (depth <= 64, nodes <= 10,000, no object/enum/resource
+  or reference graphs); `Session::save()` throws `InvalidArgumentException` on invalid values. Numeric-string
+  root keys (e.g. `$Session->set('123', 2)`) round-trip intact.
 
 ## 3. Startup readiness and service restarts
 

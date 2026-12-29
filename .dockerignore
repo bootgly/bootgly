@@ -86,6 +86,7 @@ composer.lock
 storage
 tmp
 vendor
+worktrees
 
 # @ Generic noise anywhere
 **/.DS_Store

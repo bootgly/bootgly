@@ -44,6 +44,7 @@ use stdClass;
 use Throwable;
 use UnexpectedValueException;
 
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\RPC\JSON\Fault;
 use Bootgly\API\RPC\MCP\Extension;
 
@@ -875,7 +876,8 @@ final class MCP
 
    /**
     * Hand a failure to the Reporter, when there is one; an exception the
-    * Reporter raises is dropped.
+    * Reporter raises is dropped (except an `Abandonment`, which unwinds the
+    * abandoned call).
     *
     * @param array<string,mixed> $request
     */
@@ -889,6 +891,9 @@ final class MCP
       // @
       try {
          ($this->Reporter)($Throwable, $request, $context);
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Throwable) {
          // ! Dropped: the answer still goes out

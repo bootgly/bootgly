@@ -2,13 +2,13 @@
 
 use Bootgly\ACI\Logs\Backlog;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'Backlog::read() merges files ascending by timestamp, skipping malformed and oversized lines',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-backlog-merge-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('backlog-merge');
 
       $line = static function (float $timestamp, string $channel, string $message, null|string $project = null, null|string $instance = null): string {
          $data = [

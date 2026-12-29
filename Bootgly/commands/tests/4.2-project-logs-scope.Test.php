@@ -6,17 +6,15 @@ namespace Bootgly\commands;
 use function assert;
 use function file_put_contents;
 use function json_encode;
-use function mkdir;
 use function rewind;
 use function rmdir;
 use function str_contains;
 use function stream_get_contents;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 
 use const Bootgly\CLI;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\CLI\Terminal\Output;
 
 
@@ -68,8 +66,7 @@ return new Test(
          description: 'the kit `logs` command is registered (one implementation)'
       );
 
-      $dir = sys_get_temp_dir() . '/bootgly-projlogs-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('projlogs');
       file_put_contents("$dir/App.log", json_encode([
          'timestamp' => 100.0, 'level' => 'INFO', 'project' => 'Demo/HTTP_Server_CLI',
          'channel' => 'App', 'message' => 'scoped-record', 'context' => [], 'extra' => [],

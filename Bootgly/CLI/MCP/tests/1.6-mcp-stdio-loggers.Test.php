@@ -97,7 +97,7 @@ return new Test(
       }
 
       // @ A File handler on the logger keeps writing while serving
-      $directory = sys_get_temp_dir() . '/bootgly-mcp-log-' . uniqid();
+      $directory = sys_get_temp_dir() . '/bootgly-mcp-log-' . uniqid('', true);
       $path = "{$directory}/app.log";
       [$status, $stdout, $stderr] = $run(['MCP_STDIO_LOG' => 'break', 'MCP_STDIO_FILE' => $path]);
       $written = is_file($path) ? (string) file_get_contents($path) : '';

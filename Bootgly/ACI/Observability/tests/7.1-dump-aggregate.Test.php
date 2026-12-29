@@ -9,7 +9,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 return new Test(
    description: 'dump() writes per-worker JSON and aggregate() merges them, skipping stale files',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-obs-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-obs-' . uniqid('', true);
 
       // # Worker 1 snapshot: GET +5
       $O1 = new Observability(collectors: false);

@@ -259,7 +259,11 @@ class Pool
    }
 
    /**
-    * Check whether a parked connection is still usable (non-consuming probe).
+    * Check whether a parked connection is still usable.
+    *
+    * Non-consuming PEEK for HTTP/1.x connections; for multiplexed connections
+    * (HTTP/2) with pending bytes, drains pending frames/alerts via `reading()`
+    * so a TLS `close_notify` closes the connection instead of passing as alive.
     *
     * @param Connection $Connection The connection to probe.
     *
@@ -308,9 +312,25 @@ class Pool
       }
 
       // ?: Multiplexed connections (h2) legitimately park with control
-      //    frames pending (SETTINGS/PING/WINDOW_UPDATE) — still usable
+      //    frames pending (SETTINGS/PING/WINDOW_UPDATE) — drain them now so a
+      //    TLS `close_notify` (which looks like pending bytes to PEEK) closes
+      //    the connection instead of passing as alive (HCLI-35)
       if (($this->capacities[$Connection->id] ?? 1) > 1) {
-         return true;
+         for ($pass = 0; $pass < 16; $pass++) {
+            if ($Connection->reading($Socket) === false) {
+               break;
+            }
+            if (is_resource($Socket) === false || $Connection->status !== Connection::STATUS_ESTABLISHED) { // @phpstan-ignore notIdentical.alwaysFalse (reading() closes dead/EOF connections)
+               return false;
+            }
+            $read = [$Socket];
+            $write = [];
+            if (Selector::poll($read, $write, 0, 0) !== 1) {
+               break;
+            }
+         }
+
+         return is_resource($Socket) && $Connection->status === Connection::STATUS_ESTABLISHED; // @phpstan-ignore identical.alwaysTrue (reading() closes dead/EOF connections)
       }
 
       // : Any byte pending on a parked HTTP/1.x connection is unsolicited

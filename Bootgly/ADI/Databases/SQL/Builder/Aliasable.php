@@ -11,7 +11,9 @@
 namespace Bootgly\ADI\Databases\SQL\Builder;
 
 
+use function str_contains;
 use BackedEnum;
+use InvalidArgumentException;
 use Stringable;
 
 
@@ -26,15 +28,46 @@ trait Aliasable
    abstract private function target (string $identifier, bool $exact = true): string;
 
    /**
-    * Quote one enum or object identifier.
+    * Number one expression with bound values.
     */
-   private function identify (BackedEnum|Stringable $Identifier): string
+   abstract private function register (Expression $Expression): int;
+
+   /**
+    * Quote one enum or object identifier.
+    *
+    * An expression with bound values answers a token, which the builder
+    * replaces where the text is written. `$naming` is for the places that
+    * only take a name.
+    */
+   private function identify (BackedEnum|Stringable $Identifier, bool $naming = false): string
    {
       if ($Identifier instanceof Expression) {
-         return $Identifier->SQL;
+         if ($Identifier->values !== []) {
+            if ($naming) {
+               throw new InvalidArgumentException('SQL name cannot be an expression with bound values.');
+            }
+
+            return "\0{$this->register($Identifier)}\0";
+         }
+
+         $identifier = $Identifier->SQL;
+         $this->raws[] = $identifier;
+      }
+      // ? Its SQL text would be quoted as one name and its parameters lost.
+      else if ($Identifier instanceof Query) {
+         throw new InvalidArgumentException('SQL identifier cannot be a compiled query.');
+      }
+      else {
+         $identifier = Identifier::quote($Identifier, $this->Dialect);
       }
 
-      return Identifier::quote($Identifier, $this->Dialect);
+      // ? No engine takes a NUL, and it delimits the tokens above.
+      if (str_contains($identifier, "\0")) {
+         throw new InvalidArgumentException('SQL identifier cannot hold a NUL byte.');
+      }
+
+      // :
+      return $identifier;
    }
 
    /**
@@ -63,7 +96,8 @@ trait Aliasable
       $alias = $table
          ? $this->tableAliases[$identifier] ?? null
          : $this->columnAliases[$identifier] ?? $this->expressionAliases[$identifier] ?? null;
-      $target = $this->target($identifier, exact: false);
+      // @ Asked for each name of a statement: most have no alias to look for.
+      $target = $this->tableAliases === [] ? $identifier : $this->target($identifier, exact: false);
 
       if ($alias === null) {
          return $target;

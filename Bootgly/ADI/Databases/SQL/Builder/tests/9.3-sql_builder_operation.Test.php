@@ -17,6 +17,7 @@ use InvalidArgumentException;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Builder\Auxiliaries\Operators;
+use Bootgly\ADI\Databases\SQL\Builder\Query;
 use Bootgly\ADI\Databases\SQL\Normalized;
 
 
@@ -68,19 +69,21 @@ return new Test(
          description: 'Builder memoizes repeated compile() calls until the next fluent mutation'
       );
 
-      $blocked = false;
+      foreach (['', '   ', " \n\r\t\v\0", new Query(''), new Query('', [], true), new Query(' ', [], true)] as $empty) {
+         $blocked = false;
 
-      try {
-         new Normalized('   ');
-      }
-      catch (InvalidArgumentException) {
-         $blocked = true;
-      }
+         try {
+            new Normalized($empty);
+         }
+         catch (InvalidArgumentException) {
+            $blocked = true;
+         }
 
-      yield assert(
-         assertion: $blocked,
-         description: 'Normalized rejects empty SQL text'
-      );
+         yield assert(
+            assertion: $blocked,
+            description: 'Normalized rejects empty SQL text, raw or compiled, whatever its flag'
+         );
+      }
 
       $Operation = $Database->query($Builder);
 

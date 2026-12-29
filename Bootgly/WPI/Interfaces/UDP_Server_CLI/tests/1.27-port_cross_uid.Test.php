@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -166,16 +167,6 @@ while (hrtime(true) < $deadline) {
 echo json_encode(['captured' => $captured]), "\n";
 PHP;
 
-      /** A free loopback UDP port. */
-      $Reserve = static function (): int {
-         $Reservation = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
       /** One JSON line from a nonblocking $Pipe within $seconds, or null. */
       $Read = static function (mixed $Pipe, float $seconds): null|array {
          $deadline = hrtime(true) + (int) ($seconds * 1e9);
@@ -326,7 +317,7 @@ PHP;
       $evidence = ['path' => $root ? 'root: setgid/setuid 65534' : 'unshare --user --map-auto --setuid 1000'];
 
       // @ A) steady: the other account tries every bind on a running server
-      $port = $Reserve();
+      $port = Ports::reserve('udp');
       [$Server, $master, $ServerPipes] = $Launch($port);
       $Process = null;
       $intruder = 0;
@@ -349,7 +340,7 @@ PHP;
       }
 
       // @ B) squatter first: the other account holds the port, then a launch
-      $port = $Reserve();
+      $port = Ports::reserve('udp');
       [$Process, $intruder, $IntruderPipes, $report, $host] = $Intrude('squat', $port);
       $Server = null;
       $master = 0;

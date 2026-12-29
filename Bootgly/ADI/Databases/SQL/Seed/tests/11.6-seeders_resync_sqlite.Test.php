@@ -32,7 +32,7 @@ return new Test(
    test: function () {
       $Database = new SQL(['driver' => 'sqlite', 'database' => ':memory:', 'timeout' => 5.0]);
       $Schema = $Database->structure();
-      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-resync-sqlite-' . uniqid();
+      $path = BOOTGLY_STORAGE_DIR . 'tests/seeders-resync-sqlite-' . uniqid('', true);
 
       try {
          is_dir($path) || mkdir($path, 0o775, true);

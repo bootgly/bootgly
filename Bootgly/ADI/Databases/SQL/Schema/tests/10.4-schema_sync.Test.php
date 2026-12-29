@@ -168,7 +168,7 @@ class SyncFixture extends Fixture
    {
       parent::__construct();
 
-      $this->path = BOOTGLY_STORAGE_DIR . 'tests/schema-sync-' . uniqid() . '/';
+      $this->path = BOOTGLY_STORAGE_DIR . 'tests/schema-sync-' . uniqid('', true) . '/';
       $this->Database = new SyncDatabase(['migrations' => 'schema_history', 'pool' => ['min' => 0, 'max' => 0]]);
       // The fixture resolves operations synchronously and does not emulate pooled transactions.
       $this->Database->structure()->Dialect->transactions = false;

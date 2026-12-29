@@ -91,6 +91,7 @@ use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Logs\Handler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Process;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Endpoints\Server\Status;
@@ -154,16 +155,6 @@ return new Test(
       $tempDirs = [];
       Display::show(Display::NONE);
 
-      $Reserve = static function (): int {
-         $Sock = stream_socket_server('tcp://127.0.0.1:0');
-         if ($Sock === false) {
-            throw new RuntimeException('Could not reserve loopback port.');
-         }
-         $name = (string) stream_socket_get_name($Sock, false);
-         fclose($Sock);
-
-         return (int) substr($name, (int) strrpos($name, ':') + 1);
-      };
 
       $ReclaimExhaustedProp = new ReflectionProperty(Connections::class, 'reclaimExhaustedAt');
       $StalledExhaustedProp = new ReflectionProperty(Connections::class, 'stalledExhaustedAt');
@@ -1274,7 +1265,7 @@ return new Test(
          );
 
          // @ listen() partial bind failure + port: 0 multi-worker pinning + runtime alias collision (127.0.0.1 vs 127.1)
-         $portA = $Reserve();
+         $portA = Ports::reserve();
          $Blocker = stream_socket_server(
             'tcp://127.0.0.1:0',
             $ec,
@@ -1335,7 +1326,7 @@ return new Test(
          $PoolProp->setValue($EphServer, []);
 
          // @ Runtime alias collision: 127.0.0.1 vs 127.1 on same port fails closed in listen()
-         $aliasPort = $Reserve();
+         $aliasPort = Ports::reserve();
          $AliasServer = new TCP_Server_CLI(Mode: Modes::Test);
          $AliasServer->configure(new Configs(
             host: '127.0.0.1', port: $aliasPort, workers: 1, Listeners: [new Listener(host: '127.1', port: $aliasPort)]
@@ -1451,9 +1442,9 @@ return new Test(
          //      ephemeral port: 0 reload (positive + sibling mismatch), cross-listener collision, non-list resources,
          //      and AF_UNIX/host validate() rejection
          if (function_exists('socket_sendmsg') && function_exists('pcntl_fork')) {
-            $p0 = $Reserve();
-            $p1 = $Reserve();
-            $pWrong = $Reserve();
+            $p0 = Ports::reserve();
+            $p1 = Ports::reserve();
+            $pWrong = Ports::reserve();
 
             $RelayMethod = new ReflectionMethod(TCP_Server_CLI::class, 'relay');
             $ReceiveMethod = new ReflectionMethod(TCP_Server_CLI::class, 'receive');

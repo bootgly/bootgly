@@ -97,7 +97,8 @@ class Runner
    }
 
    /**
-    * Preview all seeders or one named seeder without executing SQL.
+    * Preview all seeders or one named seeder: runs each seeder closure to
+    * compose its queries without executing the returned SQL.
     *
     * @return array<string,array<int,array{sql:string,parameters:array<int|string,mixed>}>>
     */

@@ -4,6 +4,7 @@ use Bootgly\WPI\Nodes\HTTP_Client_CLI;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Response;
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Tests\Suite\Test;
 
+$originPort = null;
 $portAfter = null;
 
 return new Test(
@@ -32,7 +33,8 @@ return new Test(
    ],
 
    requests: [
-      function (HTTP_Client_CLI $Client) use (&$portAfter): Response {
+      function (HTTP_Client_CLI $Client) use (&$originPort, &$portAfter): Response {
+         $originPort = $Client->port;
          $Client->connectTimeout = 2;
 
          $Response = $Client->request(method: 'GET', URI: '/start');
@@ -40,8 +42,8 @@ return new Test(
          $portAfter = $Client->port;
 
          // ? Keep the mock cursor aligned while follow() still hijacks the client
-         if ($Client->port !== 9999) {
-            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: 9999));
+         if ($Client->port !== $originPort) {
+            $Client->configure(new HTTP_Client_CLI\Configs(host: '127.0.0.1', port: (int) $originPort));
          }
 
          $Client->connectTimeout = 30; // @ Restore default
@@ -53,7 +55,7 @@ return new Test(
       },
    ],
 
-   test: function (Response $Response1, Response $Response2) use (&$portAfter) {
+   test: function (Response $Response1, Response $Response2) use (&$originPort, &$portAfter) {
       yield assert(
          assertion: $Response1->code === 0,
          description: "Undialable redirect leg fails: {$Response1->code}"
@@ -66,12 +68,12 @@ return new Test(
       );
 
       yield assert(
-         assertion: $portAfter === 9999,
+         assertion: $portAfter === $originPort,
          description: 'Client origin restored after the failed leg: ' . var_export($portAfter, true)
       );
 
       yield assert(
-         assertion: $Response2->Header->get('X-Seen-Host') === '127.0.0.1:9999',
+         assertion: $Response2->Header->get('X-Seen-Host') === "127.0.0.1:{$originPort}",
          description: 'The next request went home: '
             . var_export($Response2->Header->get('X-Seen-Host'), true)
       );

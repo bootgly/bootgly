@@ -39,7 +39,9 @@ return new Test(
          description: 'a boot() after mount() throws — one project per process'
       );
 
-      // # Temp project dir verifies mount() binds "{$Project->path}storage/" ignoring BOOTGLY_STORAGE_DIR
+      // # Temp project dir verifies mount() binds "{$Project->path}storage/" by default
+      //   and honors an explicit BOOTGLY_STORAGE_DIR from the environment under
+      //   "<BOOTGLY_STORAGE_DIR>/projects/<slug>/"
       $lab = (string) realpath(Temporaries::reserve('project-mount-local'));
       $otherStorage = "{$lab}/other-storage/";
       $tempProjectDir = "{$lab}/TempProj";
@@ -74,18 +76,32 @@ echo json_encode([
 ]);
 PHP);
       try {
-         $localOut = trim((string) shell_exec(
+         // # Default (without BOOTGLY_STORAGE_DIR in env): stays in "{$Project->path}storage/"
+         $defaultOut = trim((string) shell_exec(
+            'unset BOOTGLY_STORAGE_DIR; BOOTGLY_MOUNT_ROOT=' . escapeshellarg(BOOTGLY_ROOT_BASE)
+            . ' ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tempProbe) . ' 2>/dev/null'
+         ));
+         $defaultData = json_decode($defaultOut, true);
+         yield assert(
+            assertion: is_array($defaultData)
+               && ($defaultData['root'] ?? null) === "{$tempProjectDir}/storage/"
+               && ($defaultData['locate'] ?? null) === "{$tempProjectDir}/storage/files",
+            description: "mount() binds {\$Project->path}storage/ when BOOTGLY_STORAGE_DIR is unset (got: {$defaultOut})"
+         );
+
+         // # Explicit BOOTGLY_STORAGE_DIR in env: relocates mounted project storage under <BOOTGLY_STORAGE_DIR>/projects/<slug>/
+         $envOut = trim((string) shell_exec(
             'BOOTGLY_MOUNT_ROOT=' . escapeshellarg(BOOTGLY_ROOT_BASE)
             . ' BOOTGLY_STORAGE_DIR=' . escapeshellarg($otherStorage)
             . ' ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tempProbe) . ' 2>/dev/null'
          ));
-         $localData = json_decode($localOut, true);
+         $envData = json_decode($envOut, true);
          yield assert(
-            assertion: is_array($localData)
-               && ($localData['root'] ?? null) === "{$tempProjectDir}/storage/"
-               && ($localData['locate'] ?? null) === "{$tempProjectDir}/storage/files"
-               && ($localData['storageEnv'] ?? null) === $otherStorage,
-            description: "mount() binds {\$Project->path}storage/ ignoring BOOTGLY_STORAGE_DIR (got: {$localOut})"
+            assertion: is_array($envData)
+               && ($envData['root'] ?? null) === ''
+               && ($envData['locate'] ?? null) === "{$otherStorage}projects/Temp~Proj/files"
+               && ($envData['storageEnv'] ?? null) === $otherStorage,
+            description: "mount() honors explicit env BOOTGLY_STORAGE_DIR under <BOOTGLY_STORAGE_DIR>/projects/<slug>/ (got: {$envOut})"
          );
       }
       finally {

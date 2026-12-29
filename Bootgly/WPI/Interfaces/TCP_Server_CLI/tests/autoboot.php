@@ -130,6 +130,8 @@ return new Suite(
       '1.71-connection-zero-cycle-and-lazy-storage',
       // # 1.5.5 (Phase 2B): Connection 768 B Zend MM bin (<= 43 backed slots), lazy cold Transfer split (25 properties), bitfields, WeakMap storage & PATCH BC
       '1.72-connection-cold-state-transfer-split',
+      // # 1.6.0: the workers reforked in one supervision turn are saved once, after the last of them
+      '1.73-revive-burst-save',
       // # 1.5.6: a reload waits only for the work in progress
       '1.74-reload-drain',
       // # 1.5.6: the pace of a reload's drain, and whom it sends away
@@ -150,5 +152,19 @@ return new Suite(
       '1.82-reload-listener-parts',
       // # 1.5.9: over TLS, a client that ended its half gets the whole download
       '1.83-tls-half-closed-small-send-buffer',
+      // # 1.6.0: a download takes a body in parts, and always returns
+      '1.90-download-parts',
+      // # 1.6.0: stops around and across reload, second SIGUSR2 during boot, failed state save and unwritable/long TMPDIR
+      '1.91-reload-signals-and-resilience',
+      // # 1.6.0: SIGTERM gracefully drains in-flight requests up to stopTimeout before fast teardown
+      '1.92-graceful-stop-sigterm',
+      // # 1.6.0-rc.1 (Items 26/TCP-10+132, 25/TCP-123, 24/TCP-120): exclusive bind probe on startup/reload, static TLS validation & read-only reload preflight
+      '1.93-bind-exclusivity-tls-validation-preflight',
+      // # 1.6.0-beta.3 (Items 41-43, 26, 47-51): preflight shutdown isolation, AutoTLS vet/seal, post-start resilience, localhost + race exclusivity, preflightTimeout + worker respawn, drain drift, script FD hygiene, error FD & PID-reuse/sys_temp_dir key sweep
+      '1.94-reload-preflight-exclusivity-and-sweep',
+      // # 1.6.0-beta.4 (Cluster B — Items 56, 57, 51, 59, 60, 42, 58-TCP, 48): boot-fork exit, tick-based btime-immune key sweep, symlink TMPDIR sweep, tmpfile cleanup before SIGKILL, helper bind-lock release, unseeded AutoTLS options/path preflight, symlink-flip deploy reload & mid-preflight drift retry cap
+      '1.95-reload-beta4-regressions-and-autotls',
+      // # 1.6.0-beta.5 (Cluster A — Items 72, 73, 70, 75, 74, 71, 76): full-release symlink storage guard + PREFLIGHT_STATE scrub, hidepid sweep fallback, bootgly symlink-deploy + WorkingDirectory CWD + Scripts::validate() realpath, AutoTLS 3072-bit @SECLEVEL=3 probe retry, external challenges preflight, spilled php://temp cleanup & cross-container flock key protection
+      '1.96-reload-beta5-regressions-and-autotls',
    ]
 );

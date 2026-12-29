@@ -29,6 +29,8 @@ use Bootgly\API\Environment\Configs;
 use Bootgly\API\Environment\Configs\Config;
 use Bootgly\API\Environment\Configs\KVConfig;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Eviction;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resource\Scheduling;
 
@@ -183,6 +185,12 @@ class KV extends Resource implements Scheduling
     */
    public function command (string $command, array $arguments = []): Operation
    {
+      // ? Deliver any postponed or running-cancel Eviction before creating
+      //   and flushing a new Redis command onto the wire.
+      if (Evictions::$pending > 0) {
+         Evictions::check();
+      }
+
       // @ Advance immediately: flushing the write lets later commands
       //   pipeline on the connection while this reply is in flight
       $Operation = $this->KV->advance($this->KV->command($command, $arguments));
@@ -231,13 +239,22 @@ class KV extends Resource implements Scheduling
 
    /**
     * Await one key-value operation through the bound response scheduler.
+    *
+    * Inside the work `defer()` started, the worker answers other requests
+    * meanwhile. Anywhere else — a route that awaits directly, a `finally` once
+    * the client left — the wait is synchronous: the worker sleeps until the
+    * operation ends.
     */
    public function await (Operation $Operation): Operation
    {
       $returned = false;
-      $thrown = false;
+      $Thrown = null;
 
       try {
+         if (Evictions::$pending > 0) {
+            Evictions::check();
+         }
+
          while ($Operation->finished === false) {
             $Operation = $this->KV->advance($Operation);
 
@@ -251,7 +268,12 @@ class KV extends Resource implements Scheduling
                throw new RuntimeException('KV response resource is not bound.');
             }
 
-            $Wait($Operation->Readiness);
+            $Waited = $Wait($Operation->Readiness);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->KV->block([$Operation]);
+            }
          }
 
          $returned = true;
@@ -259,22 +281,23 @@ class KV extends Resource implements Scheduling
          return $Operation;
       }
       catch (Throwable $Throwable) {
-         $thrown = true;
+         $Thrown = $Throwable;
 
          throw $Throwable;
       }
       finally {
-         // ? The wait never came back: refused, interrupted, or the Fiber is
-         //   being destroyed (only this block runs then) — nobody will advance
-         //   the command again, so its connection is taken back here.
+         // ? The wait never came back: refused, interrupted, evicted, or the
+         //   Fiber is being destroyed (only this block runs then) — nobody will
+         //   advance the command again, so its connection is taken back here.
          if ($returned === false) {
-            $this->withdraw([$Operation], $thrown);
+            $this->withdraw([$Operation], $Thrown);
          }
       }
    }
 
    /**
-    * Await a group of key-value operations through the bound scheduler.
+    * Await a group of key-value operations through the bound scheduler, as
+    * `await()` does for one.
     *
     * @param array<int,Operation> $Operations
     * @return array<int,Operation>
@@ -282,9 +305,13 @@ class KV extends Resource implements Scheduling
    public function drain (array $Operations): array
    {
       $returned = false;
-      $thrown = false;
+      $Thrown = null;
 
       try {
+         if (Evictions::$pending > 0) {
+            Evictions::check();
+         }
+
          while (true) {
             foreach ($Operations as $id => $Operation) {
                if ($Operation->finished) {
@@ -318,7 +345,12 @@ class KV extends Resource implements Scheduling
                throw new RuntimeException('KV response resource is not bound.');
             }
 
-            $Wait($waiting);
+            $Waited = $Wait($waiting);
+
+            // ? Nothing parked: a synchronous wait
+            if ($Waited instanceof Response && $Waited->parked === false) {
+               $this->KV->block($Operations);
+            }
          }
 
          $returned = true;
@@ -326,14 +358,14 @@ class KV extends Resource implements Scheduling
          return $Operations;
       }
       catch (Throwable $Throwable) {
-         $thrown = true;
+         $Thrown = $Throwable;
 
          throw $Throwable;
       }
       finally {
          // ? Same as await(): whatever the group still has in flight is withdrawn.
          if ($returned === false) {
-            $this->withdraw($Operations, $thrown);
+            $this->withdraw($Operations, $Thrown);
          }
       }
    }
@@ -341,15 +373,19 @@ class KV extends Resource implements Scheduling
    /**
     * Withdraw what a wait that never came back leaves in flight.
     *
-    * On an exception only the awaited operations go: the handler may catch it
-    * and keep using the others. A destroyed Fiber (no exception in flight) will
-    * never run again, so every command it issued through this resource goes too.
+    * On an ordinary exception only the awaited operations go: the handler may
+    * catch it and keep using the others. An evicted or destroyed Fiber will not
+    * answer its client, so every command it issued through this resource goes
+    * too and `finally` cleanups see an idle connection immediately.
     *
     * @param array<int,Operation> $Operations
+    * @param null|Throwable $Thrown What ended the wait; `null` in a destroyed Fiber.
     */
-   private function withdraw (array $Operations, bool $thrown): void
+   private function withdraw (array $Operations, null|Throwable $Thrown): void
    {
-      if ($thrown === false) {
+      $orphaned = $Thrown === null || $Thrown instanceof Eviction;
+
+      if ($orphaned) {
          $Fiber = Fiber::getCurrent();
 
          foreach ($this->Operations as [$Operation, $Owner]) {
@@ -357,6 +393,8 @@ class KV extends Resource implements Scheduling
                $Operations[] = $Operation;
             }
          }
+
+         unset($Fiber);
       }
 
       $Unfinished = $this->settle($Operations);
@@ -365,11 +403,10 @@ class KV extends Resource implements Scheduling
          return;
       }
 
-      // ? A destroyed Fiber has no exception in flight and nobody to report to:
-      //   a failed withdrawal must not turn its unwinding into an error that
-      //   runs handler code inside a Fiber that can no longer suspend. Under
-      //   an exception it propagates, chained to the one in flight.
-      if ($thrown === false) {
+      // ? Nobody to report to: a failed withdrawal must not turn the unwinding
+      //   of a destroyed or evicted Fiber into an unrelated error. Under any
+      //   other exception it propagates, chained to the one in flight.
+      if ($orphaned) {
          try {
             $this->KV->withdraw(...$Unfinished);
          }

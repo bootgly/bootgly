@@ -32,6 +32,7 @@ use Bootgly\WPI\Nodes\DNS_Client_CLI\Answer\Outcomes;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Cache;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Query;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Harness;
+use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Nameserver;
 
 
 return new Test(
@@ -43,6 +44,17 @@ return new Test(
       $data = static fn ($Answer): array => array_column(array_map(static fn ($R): array => [$R->data], $Answer->Records), 0);
 
       try {
+         // @ The fake's port is its own: another UDP server there would take its queries, and every
+         //   lookup of the case would time out
+         $Rival = @stream_socket_server("udp://127.0.0.1:{$NS->port}", $code, $message, STREAM_SERVER_BIND);
+         if ($Rival !== false) {
+            fclose($Rival);
+         }
+         yield assert(
+            assertion: $Rival === false,
+            description: "no other UDP server binds the fake nameserver's port ({$NS->port})"
+         );
+
          // @ Spoofed datagrams before the answer: never read, never cached
          $NS->script('spoof.test', DNS::TYPE_A, [
             'answers' => [['spoof.test', DNS::TYPE_A, 60, '192.0.2.1']],
@@ -172,7 +184,7 @@ return new Test(
          $Rotating = new DNS_Client_CLI()->configure($Harness->configure([
             'nameservers' => ['127.0.0.2', '127.0.0.1'], 'timeout' => 0.3, 'rotate' => true,
          ]));
-         $NS->script('*', DNS::TYPE_A, ['answers' => []]);
+         $NS->script('*', 0, ['answers' => []]);
          $took = [];
          foreach (['r1.test', 'r2.test'] as $rotated) {
             $started = microtime(true);
@@ -204,7 +216,7 @@ return new Test(
          );
 
          // @ Nobody listening (ICMP port unreachable): Failed at once, no timeout wait
-         $Probe = stream_socket_server('udp://127.0.0.1:0', $code, $message, STREAM_SERVER_BIND);
+         $Probe = Nameserver::bind();
          $name = (string) stream_socket_get_name($Probe, false);
          fclose($Probe);
          $Closed = new DNS_Client_CLI()->configure($Harness->configure(['port' => (int) substr($name, (int) strrpos($name, ':') + 1), 'timeout' => 2]));

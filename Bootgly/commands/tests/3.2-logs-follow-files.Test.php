@@ -9,24 +9,21 @@ use function file_put_contents;
 use function glob;
 use function json_encode;
 use function microtime;
-use function mkdir;
 use function rmdir;
 use function str_contains;
-use function sys_get_temp_dir;
-use function uniqid;
 use function unlink;
 use ReflectionMethod;
 
 use Bootgly\ACI\Logs\Backlog;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: '`bootgly logs -f` file lane: the follow source yields only appended, filter-passing lines',
    test: function () {
       // ! Fixture logs directory with pre-existing content
-      $dir = sys_get_temp_dir() . '/bootgly-logsfollow-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('logsfollow');
 
       $line = static function (string $level, string $message, null|string $instance = null): string {
          $data = [

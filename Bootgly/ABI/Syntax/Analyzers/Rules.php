@@ -34,4 +34,6 @@ enum Rules: string
    case Casing = 'casing';
    /** Config/Data/Metadata property sections: order, membership and visibility (check-only) */
    case Sections = 'sections';
+   /** Passing a non-default or dynamic value to a `#[Relaxation]` parameter without an exemption (check-only) */
+   case Relaxations = 'relaxations';
 }

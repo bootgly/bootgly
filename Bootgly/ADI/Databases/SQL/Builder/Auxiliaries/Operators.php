@@ -16,7 +16,9 @@ namespace Bootgly\ADI\Databases\SQL\Builder\Auxiliaries;
  */
 enum Operators: string
 {
+   case Any = 'ANY';
    case Between = 'BETWEEN';
+   case Distinct = 'IS DISTINCT FROM';
    case Equal = '=';
    case Greater = '>';
    case GreaterOrEqual = '>=';
@@ -27,5 +29,9 @@ enum Operators: string
    case IsTrue = 'IS TRUE';
    case Less = '<';
    case LessOrEqual = '<=';
+   case NotAny = 'NOT ANY';
+   case NotBetween = 'NOT BETWEEN';
+   case NotDistinct = 'IS NOT DISTINCT FROM';
+   case NotIn = 'NOT IN';
    case Unequal = '<>';
 }

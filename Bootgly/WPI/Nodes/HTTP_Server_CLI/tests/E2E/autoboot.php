@@ -51,9 +51,8 @@ return new Suite(
 
       // @ Define BOOTGLY_PROJECT for upload tests (requires project path)
       if ( !defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
-         $TestProject = require $projectFile;
-         define('BOOTGLY_PROJECT', $TestProject);
+         // ! A copy: cases of this suite write in the project
+         define('BOOTGLY_PROJECT', require __DIR__ . '/../fixtures/demo_project.php');
       }
 
       // @ Scripted upstream fixtures (BG-13 probes) — forked BEFORE start() so
@@ -614,6 +613,10 @@ return new Suite(
          '8.2-cold_router-rewind',
          // The site root with a query string reaches the root route
          '1.4-route_root-query_string',
+         // Unmatched 404 + intercept(), multi-request large bodies, UTF-8 filename + boundary params
+         '8.3-unmatched_404_and_multirequest_large',
+         // RFC 9110 §9.3.2 HEAD-to-GET fallback across root, static, dynamic, explicit HEAD, and non-GET 404
+         '8.4-head_fallback_to_get',
       ],
       'Router/Middleware/' => [
          // CORS

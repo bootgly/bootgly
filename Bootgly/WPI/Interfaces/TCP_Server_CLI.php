@@ -15,18 +15,24 @@ use const AF_UNIX;
 use const BOOTGLY_ENVIRONMENT;
 use const LOCK_EX;
 use const LOCK_NB;
+use const LOCK_SH;
 use const LOCK_UN;
 use const MSG_CTRUNC;
 use const MSG_TRUNC;
+use const OPENSSL_KEYTYPE_RSA;
 use const P_PID;
+use const PCNTL_EINTR;
 use const PCNTL_EPERM;
 use const PHP_BINARY;
+use const PHP_OS_FAMILY;
 use const PHP_SAPI;
+use const POSIX_F_OK;
 use const SCM_RIGHTS;
 use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_IGN;
 use const SIG_SETMASK;
+use const SIG_UNBLOCK;
 use const SIGALRM;
 use const SIGCHLD;
 use const SIGCONT;
@@ -37,6 +43,7 @@ use const SIGIOT;
 use const SIGKILL;
 use const SIGPIPE;
 use const SIGQUIT;
+use const SIGSTOP;
 use const SIGTERM;
 use const SIGTSTP;
 use const SIGURG;
@@ -62,6 +69,7 @@ use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
 use const STREAM_SERVER_BIND;
 use const STREAM_SERVER_LISTEN;
+use const STREAM_SHUT_WR;
 use const STREAM_SOCK_DGRAM;
 use const STREAM_SOCK_STREAM;
 use const TCP_NODELAY;
@@ -80,24 +88,32 @@ use function array_keys;
 use function array_map;
 use function array_merge;
 use function array_pad;
+use function array_pop;
 use function array_search;
 use function array_slice;
+use function array_unique;
 use function array_values;
 use function basename;
 use function bin2hex;
 use function chdir;
 use function chmod;
 use function class_exists;
+use function clearstatcache;
 use function constant;
 use function count;
+use function ctype_digit;
 use function defined;
+use function dirname;
 use function explode;
 use function fclose;
 use function feof;
 use function fflush;
+use function file_exists;
 use function file_get_contents;
+use function flock;
 use function fopen;
 use function fread;
+use function fstat;
 use function fsync;
 use function function_exists;
 use function fwrite;
@@ -117,8 +133,10 @@ use function intdiv;
 use function is_array;
 use function is_dir;
 use function is_file;
+use function is_float;
 use function is_int;
 use function is_link;
+use function is_readable;
 use function is_resource;
 use function is_string;
 use function json_decode;
@@ -132,16 +150,24 @@ use function microtime;
 use function min;
 use function mkdir;
 use function net_get_interfaces;
+use function openssl_csr_new;
+use function openssl_csr_sign;
+use function openssl_error_string;
+use function openssl_pkey_export;
+use function openssl_pkey_get_private;
+use function openssl_pkey_new;
 use function openssl_x509_check_private_key;
+use function openssl_x509_export;
 use function openssl_x509_fingerprint;
+use function openssl_x509_read;
 use function pack;
 use function pcntl_async_signals;
-use function pcntl_exec;
 use function pcntl_fork;
 use function pcntl_get_last_error;
 use function pcntl_signal;
 use function pcntl_signal_dispatch;
 use function pcntl_sigprocmask;
+use function pcntl_sigtimedwait;
 use function pcntl_strerror;
 use function pcntl_waitid;
 use function pcntl_waitpid;
@@ -149,7 +175,9 @@ use function pcntl_wexitstatus;
 use function pcntl_wifexited;
 use function pcntl_wifsignaled;
 use function pcntl_wtermsig;
+use function posix_access;
 use function posix_get_last_error;
+use function posix_geteuid;
 use function posix_getgid;
 use function posix_getgrnam;
 use function posix_getpid;
@@ -163,17 +191,24 @@ use function posix_setsid;
 use function posix_setuid;
 use function posix_strerror;
 use function preg_match;
+use function preg_quote;
 use function putenv;
 use function random_bytes;
 use function random_int;
 use function range;
+use function readlink;
+use function realpath;
 use function register_shutdown_function;
 use function restore_error_handler;
 use function rmdir;
 use function round;
 use function rtrim;
 use function scandir;
+use function set_error_handler;
+use function socket_bind;
+use function socket_close;
 use function socket_cmsg_space;
+use function socket_create;
 use function socket_create_pair;
 use function socket_export_stream;
 use function socket_get_option;
@@ -185,11 +220,15 @@ use function socket_recvmsg;
 use function socket_send;
 use function socket_sendmsg;
 use function socket_set_option;
+use function sort;
+use function stat;
 use function str_contains;
+use function str_ends_with;
 use function str_starts_with;
 use function stream_context_create;
 use function stream_context_get_options;
 use function stream_context_set_options;
+use function stream_get_contents;
 use function stream_get_meta_data;
 use function stream_isatty;
 use function stream_set_blocking;
@@ -200,11 +239,13 @@ use function stream_socket_enable_crypto;
 use function stream_socket_get_name;
 use function stream_socket_pair;
 use function stream_socket_server;
+use function stream_socket_shutdown;
 use function strlen;
 use function strrpos;
 use function substr;
 use function sys_get_temp_dir;
 use function time;
+use function trim;
 use function umask;
 use function unlink;
 use function unpack;
@@ -215,6 +256,7 @@ use Closure;
 use Exception;
 use InvalidArgumentException;
 use LogicException;
+use OpenSSLCertificateSigningRequest;
 use RuntimeException;
 use SensitiveParameter;
 use Socket;
@@ -312,11 +354,25 @@ class TCP_Server_CLI implements Servers
    private const string RELOAD_HANDOFF_PATH = 'BOOTGLY_RELOAD_HANDOFF_PATH';
    private const string RELOAD_HANDOFF_TOKEN = 'BOOTGLY_RELOAD_HANDOFF_TOKEN';
    private const string RELOAD_HANDOFF_PID = 'BOOTGLY_RELOAD_HANDOFF_PID';
+   // State folder of the running server, told to a reload preflight child: the
+   // state lock is handed over, so the new version must keep its state there.
+   private const string PREFLIGHT_STATE = 'BOOTGLY_PREFLIGHT_STATE';
+   protected const string RELOAD_PREFLIGHT_TOKEN = Preflight::TOKEN;
+   // Maximum AF_UNIX socket pathname length safe across POSIX kernels
+   // (104 - 1 on BSD/macOS, safely under Linux's 108 - 1) so stream_socket_server()
+   // never silently truncates the handoff path.
+   private const int RELOAD_HANDOFF_MAX_PATH = 103;
    // Linux caps one SCM_RIGHTS control message at 253 descriptors. Transfer
    // descriptors in stop-and-wait batches under that ceiling so high-core
    // multi-listener servers (L × W > 253) reload cleanly, bounded overall.
    private const int RELOAD_HANDOFF_BATCH_SIZE = 200;
    private const int RELOAD_HANDOFF_MAX_RESOURCES = 4096;
+   // Stop signals drained before execve during reload().
+   private const array RELOAD_STOPS = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+   // Signals kept blocked across execve until the fresh master installs its
+   // handlers: stops (including on PID 1) and a second SIGUSR2 stay pending in
+   // the kernel instead of hitting SIG_DFL or being discarded by PID 1.
+   private const array RELOAD_HOLD = [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2];
    // Bound each Monitor turn so continuous logging cannot starve signals,
    // worker supervision, input handling or redraws.
    private const int LOG_DRAIN_FRAMES = 16;
@@ -508,6 +564,19 @@ class TCP_Server_CLI implements Servers
    // # Reload — graceful drain budget (seconds) each worker gets to finish its
    //   in-flight connections before the master force-kills it during a reload.
    public static int $drainTimeout = 30;
+   // # Reload — maximum time (seconds) the master waits for the reload
+   //   preflight child to boot the new image up to `start()`.
+   //   The running master's value applies during a reload, so raising it
+   //   requires a stop/start once before later reloads use the new budget.
+   public static int $preflightTimeout = Preflight::DEFAULT_TIMEOUT;
+   // # Stop — graceful drain budget (seconds) on SIGTERM: each worker stops
+   //   accepting, closes idle connections and finishes its in-flight requests
+   //   (reusing the reload drain) for at most this many seconds, after which
+   //   stragglers receive a fast stop (SIGINT, then SIGKILL 2 s later). Default
+   //   5 s keeps worst-case teardown (7 s) below `docker stop`'s 10 s SIGKILL.
+   //   A second SIGTERM or SIGINT during the drain cuts it short immediately;
+   //   0 disables the stop drain (immediate fast shutdown).
+   public static int $stopTimeout = 5;
    // # Recycling — set by the transport Configs (`maxRequests`, `jitter`,
    //   `maxMemory`). A worker past its dispatch limit (drawn once per worker
    //   within ±jitter of maxRequests) or past maxMemory bytes tells the
@@ -602,6 +671,43 @@ class TCP_Server_CLI implements Servers
    private int $refusals = 0;
    /** Whether the persisted process state lags behind: a supervision save failed (`publish()`), and each turn retries it. */
    private bool $stale = false;
+   /** Whether the initial process state was published at least once: lets a start on a full disk retry until space frees up without resurrecting a tombstone after `clean()`. */
+   private bool $published = false;
+   /** @var array<int> The launcher's signal mask, carried across `reload()` so the fresh master restores it once handlers are installed. */
+   private static array $mask = [];
+   /** Whether a SIGUSR2 asked for a reload that `revive()` has yet to run. */
+   private bool $reloadPending = false;
+   /** Whether a reload preflight check is currently in flight (guards against re-entrant reload in `revive()`). */
+   private bool $proving = false;
+   /** Last OpenSSL / stream diagnostic captured during `probe()`. */
+   private string $probeError = '';
+   /**
+    * Cross-installation per-port bind reservation locks held from before
+    * `reserve()` until after `listen()` binds the listening sockets.
+    *
+    * @var array<int,Socket|resource>
+    */
+   private array $portLocks = [];
+   /** Pending master stop recorded by `handle()` and executed from plain loop context (`0` = none, `1` = graceful SIGTERM, `2` = immediate fast stop). */
+   private int $stopPending = 0;
+   /** Whether a second SIGTERM or SIGINT interrupted an active `finish()` drain. */
+   private bool $interrupted = false;
+   /** Whether the next `stop()` on this master drains in-flight work before exiting (armed by SIGTERM). */
+   private bool $graceful = false;
+   /** Worker-side drain budget override (seconds; 0 = `$drainTimeout`). */
+   private int $drainBudget = 0;
+   /** Worker-side monotonic drain deadline (ns) read by the drain ticker. */
+   private int $drainDeadline = 0;
+   /** @var null|Closure(): void Worker-side drain tick callback, retained so re-entry can upgrade a 1 s recycle timer to `DRAIN_INTERVAL`. */
+   private null|Closure $DrainPass = null;
+   /** Worker-side drain repeat timer id (0 when none), cancelled when upgrading from recycle (1 s) to reload/stop (`DRAIN_INTERVAL`). */
+   private int $drainTimer = 0;
+   /** Last timer id registered by `repeat()` on a `Repeating` loop (0 when none). */
+   private int $lastTimer = 0;
+   /** PID of the active reload handoff relay child while `reload()` drains workers (0 when none). */
+   private int $relayPID = 0;
+   /** Socket pathname of the active reload handoff relay while `reload()` drains workers. */
+   private string $relayPath = '';
 
    public static Events & Loops & Scheduler $Event;
 
@@ -682,6 +788,16 @@ class TCP_Server_CLI implements Servers
    protected $daemonReady = null;
    /** Why the startup readiness barrier failed — node-set, shipped to the daemon launcher. */
    protected string $fault = '';
+   /** Why the most recent TLS credential sealing failed (names tried directories). */
+   protected string $sealError = '';
+   /**
+    * Listener indices whose TLS lifecycle is managed externally (e.g. Auto-TLS)
+    * and therefore skipped by static `secure:` file pre-validation, mapped to
+    * their configured RSA key size in bits (`listenerIndex => bits`).
+    *
+    * @var array<int,int>
+    */
+   protected array $managed = [];
    /**
     * Inside the startup readiness barrier. A worker lost here is a definitive
     * startup failure: it is reaped but never reforked (reforking would rebuild
@@ -712,6 +828,8 @@ class TCP_Server_CLI implements Servers
    private static array $options = [];
    /** @var array<int,string> */
    protected static array $argv = [];
+   /** @var array{dev?:int,ino?:int,real?:string} Initial entry-script identity captured at start(). */
+   private static array $scriptOrigin = [];
    protected static string $directory = '';
    // # Socket
    protected null|string $socket;
@@ -1092,21 +1210,62 @@ class TCP_Server_CLI implements Servers
             break;
 
          // ! Server
-         // @ stop() — fast shutdown (in-flight connections dropped immediately)
+         // @ stop() — fast shutdown (in-flight connections dropped immediately).
+         //   On the master, deferred out of `pcntl_signal_dispatch()` so any
+         //   signals queued behind SIGTERM in `PCNTL_G` drain first and
+         //   `finish()` never runs inside `pcntl_signal_dispatch()`'s hidden
+         //   all-signal block mask.
          case SIGHUP:  // 1
          case SIGINT:  // 2 (CTRL + C)
-         case SIGTERM: // 15
-            $this->stop();
+            if ($this->Process->level === 'master') {
+               if ($this->Process->stopping) {
+                  $this->interrupted = true;
+               }
+               else {
+                  $this->stopPending = 2;
+               }
+            }
+            else {
+               $this->stop();
+            }
             break;
-         // @ drain() — graceful worker shutdown: stop accepting, finish in-flight
-         //   connections, then exit. The master has no in-flight work of its own,
-         //   so it falls back to a fast stop(); reload() drives workers here.
-         case SIGQUIT: // 3
-            if ($this->Process->level === 'child') {
+         // @ stop() — graceful shutdown on SIGTERM (drains in-flight work up to
+         //   `stopTimeout` seconds, below `docker stop`'s 10 s ceiling). On a
+         //   master, a first SIGTERM arms graceful stop (`stopPending = 1`) and
+         //   a second SIGTERM upgrades it to immediate fast stop (`2`, or sets
+         //   `$interrupted` if `stop()` is already running). On a worker,
+         //   SIGTERM enters or tightens the bounded drain idempotently so both
+         //   process-group SIGTERM (`kill -TERM -<pgid>`, systemd
+         //   `KillMode=control-group`) and the master's `finish()` SIGTERM
+         //   converge on one drain without sending SIGQUIT into PHP shutdown.
+         case SIGTERM: // 15
+            if ($this->Process->level === 'master') {
+               if ($this->Process->stopping) {
+                  $this->interrupted = true;
+               }
+               else {
+                  $this->stopPending = $this->stopPending > 0 ? 2 : 1;
+               }
+            }
+            else if ($this->Mode !== Modes::Test && self::$stopTimeout > 0) {
+               $this->drainBudget = self::$stopTimeout;
                $this->drain();
             }
             else {
                $this->stop();
+            }
+            break;
+         // @ drain() — graceful worker shutdown (self-recycle via `count()` or
+         //   external SIGQUIT). On the master, falls back to immediate stop.
+         case SIGQUIT: // 3
+            if ($this->Process->level === 'child') {
+               $this->drain();
+            }
+            else if ($this->Process->stopping) {
+               $this->interrupted = true;
+            }
+            else {
+               $this->stopPending = 2;
             }
             break;
          // @ pause()
@@ -1121,13 +1280,20 @@ class TCP_Server_CLI implements Servers
          case SIGCONT: // 18
             $this->resume();
             break;
-         // @ reload() — master-only: graceful re-exec (drain workers, then replace
-         //   the master image with a fresh one so ALL code reloads, same PID). A
-         //   worker that somehow receives it does nothing; the master drives the
-         //   worker drain via SIGQUIT from inside reload().
+         // @ reload() — on the master, defers graceful re-exec out of signal
+         //   dispatch; on a worker, enters graceful drain (`reload()` signals
+         //   workers with SIGUSR2 instead of SIGQUIT so exiting workers never
+         //   core-dump during `zend_signal_deactivate()`).
          case SIGUSR2: // 12
             if ($this->Process->level === 'master') {
-               $this->reload();
+               // ! Never re-exec inside this dispatch: pcntl holds the signals
+               //   queued behind this one until it returns, and the exec
+               //   discards them — a stop among them would be lost. The
+               //   master loops reload from plain loop context via revive().
+               $this->reloadPending = true;
+            }
+            else {
+               $this->drain();
             }
             break;
 
@@ -1165,6 +1331,14 @@ class TCP_Server_CLI implements Servers
    }
    public function start (): bool
    {
+      // ? Reload preflight probe (Item 24 / TCP-120): if booted by a live
+      //   master to verify the fresh image, complete the read-only check and
+      //   exit before touching storage, locks, ports, or Project.Shutdown.
+      $this->endorse();
+      // ! Scrub any stale or externally supplied preflight state marker so
+      //   neither this master nor its forked workers ever inherit it.
+      putenv(self::PREFLIGHT_STATE);
+
       // ! The log sinks first — installed, or on a root launch withheld — so
       //   not one record start() writes is ever written as root
       $this->store(starting: true);
@@ -1189,19 +1363,188 @@ class TCP_Server_CLI implements Servers
 
       // ! Capture the launch command NOW — before any daemon chdir — so reload()
       //   can re-exec a faithful copy of this master later (fresh PHP image =
-      //   reloaded code, same PID). get_included_files()[0] is the absolute entry
-      //   script, so it survives a working-directory change.
+      //   reloaded code, same PID). Preserve the invoked path from `argv[0]`
+      //   (anchored against launch `getcwd()`, without resolving symlinks)
+      //   whenever it stats to the same `(dev, ino)` as `get_included_files()[0]`,
+      //   so symlink-flip deploys (`php atual/servidor.php`) load the new target
+      //   on reload while `$scriptOrigin` retains the resolved launch inode so
+      //   `Preflight::replace()` still closes the old entry-script FD.
       $Included = get_included_files();
       self::$binary = PHP_BINARY;
       // ! Before the process title is set: it is written over the command line
       self::$options = Interpreter::inspect();
       /** @var array<int,string> $argv */
       $argv = $_SERVER['argv'] ?? [];
+      $realCwd = getcwd() ?: '';
+      $resolvedEntry = $Included[0] ?? ($argv[0] ?? '');
+      $originStat = false;
+      $originReal = false;
+      if ($resolvedEntry !== '') {
+         clearstatcache(true, $resolvedEntry);
+         $originStat = @stat($resolvedEntry);
+         $originReal = @realpath($resolvedEntry);
+      }
+
+      // ! Lexically normalize an absolute path while preserving symlinks (only
+      //   collapsing `..` when the immediately preceding segment is not a link).
+      $Normalize = static function (string $path): string {
+         $parts = [];
+         foreach (explode('/', $path) as $segment) {
+            if ($segment === '' || $segment === '.') {
+               continue;
+            }
+            if ($segment === '..') {
+               if ($parts !== []) {
+                  $last = $parts[count($parts) - 1];
+                  if ($last !== '..') {
+                     $prefix = '/' . implode('/', $parts);
+                     if (is_link($prefix) === false) {
+                        array_pop($parts);
+                        continue;
+                     }
+                  }
+               }
+               else {
+                  continue;
+               }
+            }
+            $parts[] = $segment;
+         }
+
+         return '/' . implode('/', $parts);
+      };
+
+      // ! Preserve the invoked launch directory by its symlink path whenever
+      //   `PWD` (or, under systemd `WorkingDirectory` without `PWD`, the parent
+      //   of an absolute `argv[0]`) stats to the same `(dev, ino)` as `getcwd()`.
+      $invoked = $argv[0] ?? '';
+      $directory = $realCwd;
+      if ($realCwd !== '') {
+         clearstatcache(true, $realCwd);
+         $cwdStat = @stat($realCwd);
+         if (is_array($cwdStat)) {
+            $MatchesCwd = static function (string $candidate) use ($cwdStat, $Normalize): null|string {
+               if ($candidate === '' || $candidate[0] !== '/') {
+                  return null;
+               }
+               $normalized = $Normalize($candidate);
+               clearstatcache(true, $normalized);
+               $st = @stat($normalized);
+               if (
+                  is_array($st)
+                  && (int) $st['dev'] === (int) $cwdStat['dev']
+                  && (int) $st['ino'] === (int) $cwdStat['ino']
+               ) {
+                  return $normalized;
+               }
+
+               return null;
+            };
+
+            $rawPwd = is_string($_SERVER['PWD'] ?? null)
+               ? $_SERVER['PWD']
+               : getenv('PWD');
+            $preserved = is_string($rawPwd) ? $MatchesCwd($rawPwd) : null;
+            if (($preserved === null || $preserved === $realCwd) && $invoked !== '' && $invoked[0] === '/') {
+               $cursor = dirname($Normalize($invoked));
+               while ($cursor !== '/') {
+                  $candidate = $MatchesCwd($cursor);
+                  if ($candidate !== null && $candidate !== $realCwd) {
+                     $preserved = $candidate;
+                     break;
+                  }
+                  $parent = dirname($cursor);
+                  if ($parent === $cursor) {
+                     break;
+                  }
+                  $cursor = $parent;
+               }
+            }
+            if ($preserved !== null) {
+               $directory = $preserved;
+            }
+         }
+      }
+
+      $entry = $resolvedEntry;
+      if ($invoked !== '' && is_array($originStat)) {
+         $handoffPath = getenv(self::RELOAD_HANDOFF_PATH);
+         $handoffToken = getenv(self::RELOAD_HANDOFF_TOKEN);
+         $handoffPid = getenv(self::RELOAD_HANDOFF_PID);
+         $reloading = is_string($handoffPath) && $handoffPath !== '' && strlen($handoffPath) <= self::RELOAD_HANDOFF_MAX_PATH
+            && is_string($handoffToken) && preg_match('/^[a-f0-9]{64}$/D', $handoffToken) === 1
+            && is_string($handoffPid) && preg_match('/^[1-9][0-9]*$/D', $handoffPid) === 1
+            && (int) $handoffPid >= 2;
+
+         /** @var array<int,string> $candidates */
+         $candidates = [];
+         if ($invoked[0] === '/') {
+            $candidates[] = $invoked;
+         }
+         else {
+            if ($directory !== '') {
+               $candidates[] = rtrim($directory, '/') . "/{$invoked}";
+            }
+            if ($realCwd !== '' && $realCwd !== $directory) {
+               $candidates[] = rtrim($realCwd, '/') . "/{$invoked}";
+            }
+            $pwd = is_string($_SERVER['PWD'] ?? null) ? $_SERVER['PWD'] : getenv('PWD');
+            if (is_string($pwd) && $pwd !== '' && $pwd[0] === '/' && $pwd !== $directory && $pwd !== $realCwd) {
+               $candidates[] = rtrim($pwd, '/') . "/{$invoked}";
+            }
+         }
+
+         $matched = false;
+         $fallbackSymlink = null;
+         foreach ($candidates as $candidate) {
+            $normalized = $Normalize($candidate);
+            clearstatcache(true, $normalized);
+            $invokedStat = @stat($normalized);
+            if (
+               is_array($invokedStat)
+               && (int) $invokedStat['dev'] === (int) $originStat['dev']
+               && (int) $invokedStat['ino'] === (int) $originStat['ino']
+            ) {
+               $entry = $normalized;
+               $matched = true;
+               break;
+            }
+            if (
+               $reloading
+               && $fallbackSymlink === null
+               && is_file($normalized)
+               && ($normReal = @realpath($normalized)) !== false
+               && $normReal !== $normalized
+            ) {
+               $fallbackSymlink = $normalized;
+            }
+         }
+         if ($matched === false && $fallbackSymlink !== null) {
+            $entry = $fallbackSymlink;
+         }
+      }
+
       self::$argv = array_merge(
-         [$Included[0] ?? ($argv[0] ?? '')],
+         [$entry],
          array_slice($argv, 1)
       );
-      self::$directory = getcwd() ?: '';
+      self::$scriptOrigin = [];
+      if (is_array($originStat)) {
+         self::$scriptOrigin['dev'] = (int) $originStat['dev'];
+         self::$scriptOrigin['ino'] = (int) $originStat['ino'];
+      }
+      if (is_string($originReal)) {
+         self::$scriptOrigin['real'] = $originReal;
+      }
+      self::$directory = $directory;
+      // ! Snapshot the launcher's signal mask before receive() — a reload
+      //   replaces this with the original mask carried in the relay envelope.
+      //   SIG_BLOCK rejects an empty list in PHP, so probe with SIGWINCH and
+      //   restore the exact prior mask immediately.
+      $Mask = [];
+      pcntl_sigprocmask(SIG_BLOCK, [SIGWINCH], $Mask);
+      pcntl_sigprocmask(SIG_SETMASK, $Mask);
+      self::$mask = $Mask;
 
       // @ Stamp the instance on every record from here on — the qualifier the
       //   registry keys this server by (the port is final since configure());
@@ -1293,9 +1636,19 @@ class TCP_Server_CLI implements Servers
          }
       }
 
-      // ? On an ordinary launch there is no handoff, so retain the early bind
-      //   probe across every configured listener and its permission diagnostic.
+      // ? On an ordinary launch there is no handoff, so validate static TLS
+      //   credentials (Item 25 / TCP-123) and retain the early bind probes
+      //   BEFORE opening any port or daemonizing.
       if ($handoff !== true) {
+         $tlsError = $this->vet();
+         if ($tlsError !== null) {
+            $this->Logger->log(error: "@\\;Server not started: {$tlsError}@\\;");
+            if (Display::$segments === Display::NONE) {
+               fwrite(STDERR, "Server not started: {$tlsError}\n");
+            }
+            exit(1);
+         }
+
          $Probes = [];
          /** @var array<int,array<int,string>> $boundByPort */
          $boundByPort = [];
@@ -1309,7 +1662,7 @@ class TCP_Server_CLI implements Servers
                   "tcp://{$address}",
                   $probeCode,
                   $probeMessage,
-                  STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+                  STREAM_SERVER_BIND,
                   $probeContext
                );
             }
@@ -1349,6 +1702,53 @@ class TCP_Server_CLI implements Servers
          }
          foreach ($Probes as $Opened) {
             fclose($Opened);
+         }
+
+         // ? Serialize simultaneous startups across separate installations
+         //   (`BOOTGLY_STORAGE_DIR` different) on the same non-ephemeral
+         //   port(s) from before `reserve()` until after `listen()` binds them.
+         $lockPorts = [];
+         foreach ($this->resolve() as $spec) {
+            if ($spec['port'] > 0) {
+               $lockPorts[$spec['port']] = $spec['port'];
+            }
+         }
+         if ($lockPorts !== []) {
+            $lockList = array_values($lockPorts);
+            sort($lockList);
+            if ($this->guard($lockList) === false) {
+               $portText = implode(', ', $lockList);
+               $this->Logger->log(
+                  warning: "@\\;Bind lock unavailable for port(s) {$portText}; proceeding with direct exclusive port probe.@\\;"
+               );
+            }
+         }
+
+         // ? The probes above set `so_reuseport`, which silently shares a port
+         //   held by another Bootgly server of the same UID (TCP-10 / TCP-132).
+         //   Re-probe each non-ephemeral endpoint exclusively, one at a time.
+         foreach ($this->resolve() as $spec) {
+            [$free, $probeCode, $probeMessage] = self::reserve($spec['host'], $spec['port']);
+            if ($free) {
+               continue;
+            }
+
+            $this->unlock();
+            $address = self::format($spec['host'], $spec['port']);
+            // ? Preserve the same-project lock message without creating a lock
+            //   file when this refused start is for a different port/project.
+            if (is_file($State->pidLockFile) && $State->lock(LOCK_EX | LOCK_NB) === false) {
+               $message = '@\;Another instance is already running on port ' . ($this->port ?? 0) . '.@\;Use `project stop <name> <port>` to stop it or start this one on another port (PORT env).@.;';
+            }
+            else {
+               $State->lock(LOCK_UN);
+               $message = "@\\;Could not bind to {$address}: {$probeMessage}";
+               if ($probeCode === 13 || str_contains($probeMessage, 'Permission denied')) {
+                  $message .= '@\;Ports below 1024 require elevated privileges. Try running with `sudo`.@.;';
+               }
+            }
+            $this->Logger->log(error: $message);
+            exit(1);
          }
       }
 
@@ -1390,6 +1790,38 @@ class TCP_Server_CLI implements Servers
       $this->Process->Signals->install(self::SIGNALS);
       pcntl_signal(SIGPIPE, SIG_IGN, false);
 
+      // ? Never carry lifecycle signals (`self::SIGNALS`) inside the preserved
+      //   launcher mask: a server launched from a signal-masked parent (e.g.
+      //   inside a signal handler or supervisor) unblocks `self::SIGNALS` when
+      //   handlers are installed, so stripping them here keeps `$Stops` live
+      //   during `reload()` and prevents a reloaded master from re-blocking
+      //   SIGTERM/SIGUSR2/SIGCHLD/SIGURG on handoff.
+      self::$mask = array_values(array_diff(self::$mask, self::SIGNALS));
+
+      // ? A reload kept SIGUSR2 and the stop signals blocked across execve:
+      //   now that the fresh master owns its handlers, restore the launcher's
+      //   non-server mask and dispatch anything held — a pending stop (PID 1
+      //   included) ends the server before any worker is forked, and a second
+      //   SIGUSR2 is queued for the first loop turn.
+      if ($handoff === true) {
+         if (@pcntl_sigprocmask(SIG_SETMASK, self::$mask) === false) {
+            @pcntl_sigprocmask(SIG_SETMASK, []);
+         }
+         pcntl_signal_dispatch();
+         if ($this->halt() || $this->Process->stopping) {
+            $this->unlock();
+            return false;
+         }
+      }
+      else {
+         @pcntl_sigprocmask(SIG_UNBLOCK, self::SIGNALS);
+         pcntl_signal_dispatch();
+         if ($this->halt() || $this->Process->stopping) {
+            $this->unlock();
+            return false;
+         }
+      }
+
       // @ Pre-fork setup hook (e.g. HTTP upload counter, WS broadcast bus).
       $this->booting();
 
@@ -1397,8 +1829,12 @@ class TCP_Server_CLI implements Servers
       //   still has the launch privileges. Each worker inherits only its own
       //   accept queue; the demoted master retains the pool for crash recovery
       //   and a privilege-safe reload handoff.
-      if ($handoff !== true && $this->listen() === false) {
-         exit(1);
+      if ($handoff !== true) {
+         $bound = $this->listen();
+         $this->unlock();
+         if ($bound === false) {
+            exit(1);
+         }
       }
 
       // @ Monitor mode: open the live-log pipe before forking so workers inherit it.
@@ -1407,11 +1843,11 @@ class TCP_Server_CLI implements Servers
       // @ Fork process workers — each runs the overridable worker() boot body.
       $this->Logger->log(notice: "Forking {$this->workers} workers... @.;");
       // ! One beacon pair per slot, before the fork: `classify()` tells a
-      //   worker that died at boot from one that served by its byte, and a
-      //   recycle is announced on it. Test mode never reforks, so it never
-      //   pays for them.
+      //   worker that died at boot from one that served by its byte, `attest()`
+      //   proves startup readiness when a node uses the beacon barrier, and a
+      //   recycle is announced on it.
       $Pairs = [];
-      for ($index = 0; $this->Mode !== Modes::Test && $index < $this->workers; $index++) {
+      for ($index = 0; $index < $this->workers; $index++) {
          $Pairs[$index] = self::pair();
       }
       $this->Process->fork($this->workers, instance: function (Process $Process, int $index) use ($Pairs): void {
@@ -1459,8 +1895,10 @@ class TCP_Server_CLI implements Servers
 
       // @ Save full process state (master + workers + host + port). In Daemon
       //   mode detach() already installed the final master PID before workers
-      //   were created, so every listed PID is its actual child.
-      $this->Process->State->save($this->describe());
+      //   were created, so every listed PID is its actual child. Routed through
+      //   publish() so a full storage disk never ends a reload or blocks a start;
+      //   heed() retries every turn until the save lands.
+      $this->publish();
 
       // @ Drop privileges on master post-fork + post-save. Each worker already
       //   inherited one listener that the privileged master pre-bound, then
@@ -1491,6 +1929,13 @@ class TCP_Server_CLI implements Servers
 
          $this->Process->stopping = true;
          $this->Process->Children->terminate();
+         $this->vacate();
+         $this->sweep();
+         foreach ($this->Beacons as $End) {
+            is_resource($End) && fclose($End);
+         }
+         $this->Beacons = [];
+         $this->words = [];
          foreach ($this->Listeners as $Listener) {
             fclose($Listener);
          }
@@ -1510,8 +1955,27 @@ class TCP_Server_CLI implements Servers
 
       // # Hook — the server is up and ready for connections (master, post-fork,
       //   post-demote). Set by the node `on(Events::ServerStarted, ...)`.
+      //   On initial startup (`$handoff !== true`), an exception propagates so
+      //   daemon launchers and startup callers observe the failure; on `SIGUSR2`
+      //   reload (`$handoff === true`), catch and log so the live reloaded
+      //   server stays online.
       if ($this->onServerStarted !== null) {
-         ($this->onServerStarted)($this);
+         if ($handoff === true) {
+            try {
+               ($this->onServerStarted)($this);
+            }
+            catch (Throwable $Throwable) {
+               Throwables::notify($Throwable, ['origin' => 'server.started']);
+               $class = $Throwable::class;
+               $safe = Reporter::defuse($Throwable->getMessage());
+               $this->Logger->log(
+                  error: "@\\;Unhandled exception in ServerStarted listener ({$class}): {$safe}@\\;"
+               );
+            }
+         }
+         else {
+            ($this->onServerStarted)($this);
+         }
       }
 
       // @ A daemon launcher reports success only after state, workers,
@@ -1521,7 +1985,17 @@ class TCP_Server_CLI implements Servers
       // @ Launch banner on the modes that keep the terminal — on Daemon mode
       //   the launcher fires the same hook on its own side, before detaching
       if ($this->Mode !== Modes::Daemon && $this->onServerAdvertised !== null) {
-         ($this->onServerAdvertised)($this);
+         try {
+            ($this->onServerAdvertised)($this);
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'server.advertised']);
+            $class = $Throwable::class;
+            $safe = Reporter::defuse($Throwable->getMessage());
+            $this->Logger->log(
+               error: "@\\;Unhandled exception in ServerAdvertised listener ({$class}): {$safe}@\\;"
+            );
+         }
       }
 
       // ... Continue to master process:
@@ -1713,6 +2187,13 @@ class TCP_Server_CLI implements Servers
       //   pcntl_fork(); a serving worker must field its own SIGQUIT/SIGTERM
       //   lifecycle signals.
       pcntl_sigprocmask(SIG_SETMASK, []);
+      $this->stopPending = 0;
+      $this->interrupted = false;
+      $this->drainBudget = 0;
+      $this->drainDeadline = 0;
+      $this->DrainPass = null;
+      $this->drainTimer = 0;
+      $this->lastTimer = 0;
 
       // ! A worker forked while the server is paused — a recycle's
       //   replacement, a crash's refork — boots paused: the master's status
@@ -1794,7 +2275,19 @@ class TCP_Server_CLI implements Servers
 
       // @ Events — worker booted (guarded: zero-alloc when no listeners).
       $Emitter = Emitter::$Instance;
-      $Emitter->check(Worker::Boot) && $Emitter->emit(Worker::Boot, $index);
+      if ($Emitter->check(Worker::Boot)) {
+         try {
+            $Emitter->emit(Worker::Boot, $index);
+         }
+         catch (Throwable $Throwable) {
+            Throwables::notify($Throwable, ['origin' => 'worker.boot', 'worker' => $index]);
+            $class = $Throwable::class;
+            $safe = Reporter::defuse($Throwable->getMessage());
+            $this->Logger->log(
+               error: "@\\;Worker #{$index} boot listener threw ({$class}): {$safe}@\\;"
+            );
+         }
+      }
 
       // @ Adopt this worker's pre-bound SO_REUSEPORT listener.
       $this->instance();
@@ -2281,7 +2774,56 @@ class TCP_Server_CLI implements Servers
          for ($worker = 0; $worker < $workers; $worker++) {
             // ! On a reload, `claim()` may hold the first one already
             $Listener = $worker === 0 ? ($this->Claimed[$listenerIndex] ?? null) : null;
+            // ? On reload, newly added non-ephemeral ports not already held by
+            //   this server must pass an exclusive (non-`so_reuseport`) probe so
+            //   another Bootgly server's port is never silently shared (TCP-132).
+            //   First resolve with `so_reuseport` to preserve internal alias
+            //   collision diagnostics (e.g. `127.1` vs `127.0.0.1`).
+            if ($reloaded && $worker === 0 && $Listener === null && $bindPort > 0) {
+               $probeAddress = self::format($spec['host'], $bindPort);
+               $guardedPort = $this->guard([$bindPort]);
+               if ($guardedPort === false) {
+                  $this->Logger->log(
+                     warning: "@\\;Bind lock unavailable for port {$bindPort}; proceeding with direct exclusive port probe.@\\;"
+                  );
+               }
+               $reuseProbe = @stream_socket_server(
+                  "tcp://{$probeAddress}",
+                  $pCode,
+                  $pMsg,
+                  STREAM_SERVER_BIND,
+                  stream_context_create(['socket' => ['so_reuseport' => true, 'ipv6_v6only' => false]])
+               );
+               if ($reuseProbe !== false) {
+                  $resolvedProbe = self::locate($reuseProbe);
+                  fclose($reuseProbe);
+                  $collidesSelf = false;
+                  if ($resolvedProbe !== null) {
+                     foreach ($boundByPort[$resolvedProbe['port']] ?? [] as $existingHost) {
+                        if (Configs::collide($existingHost, $resolvedProbe['host'])) {
+                           $collidesSelf = true;
+                           break;
+                        }
+                     }
+                  }
+                  if ($collidesSelf === false) {
+                     $probeTargetHost = $resolvedProbe['host'] ?? $spec['host'];
+                     [$free, , $probeMessage] = self::reserve($probeTargetHost, $bindPort);
+                     if ($free === false) {
+                        if ($guardedPort) {
+                           $this->unlock();
+                        }
+                        $this->Logger->log(error: "@\\;Could not bind to {$probeAddress}: {$probeMessage}");
+                        $failure = 'it could not be bound';
+                        break;
+                     }
+                  }
+               }
+            }
             $Listener ??= $this->open(assign: false, listener: $listenerIndex, port: $bindPort);
+            if ($reloaded && $worker === 0 && $this->portLocks !== []) {
+               $this->unlock();
+            }
             // ? `open()` logged the cause
             if ($Listener === false) {
                // ?: Out of descriptors, most likely: one is enough, the others are given back
@@ -2512,8 +3054,64 @@ class TCP_Server_CLI implements Servers
             }
          }
 
+         // ? Newly claimed primary port not already held by any relayed socket
+         //   of this server: refuse if another Bootgly server of this UID holds
+         //   it via `so_reuseport` (TCP-132), while preserving self-alias and
+         //   same-port host widening diagnostics.
+         $guardedClaim = false;
+         if ($endpoint['port'] > 0) {
+            $probeAddress = self::format($endpoint['host'], $endpoint['port']);
+            $guardedClaim = $this->guard([$endpoint['port']]);
+            if ($guardedClaim === false) {
+               $this->Logger->log(
+                  warning: "@\\;Bind lock unavailable for port {$endpoint['port']}; proceeding with direct exclusive port probe.@\\;"
+               );
+            }
+            $reuseProbe = @stream_socket_server(
+               "tcp://{$probeAddress}",
+               $pCode,
+               $pMsg,
+               STREAM_SERVER_BIND,
+               stream_context_create(['socket' => ['so_reuseport' => true, 'ipv6_v6only' => false]])
+            );
+            if ($reuseProbe !== false) {
+               $resolvedProbe = self::locate($reuseProbe);
+               fclose($reuseProbe);
+               $heldBySelf = false;
+               if ($resolvedProbe !== null) {
+                  foreach ($Grouped as $Group) {
+                     $served = self::locate($Group[0] ?? null);
+                     if (
+                        $served !== null
+                        && $served['port'] === $resolvedProbe['port']
+                        && Configs::collide($served['host'], $resolvedProbe['host'])
+                     ) {
+                        $heldBySelf = true;
+                        break;
+                     }
+                  }
+               }
+               if ($heldBySelf === false) {
+                  $probeTargetHost = $resolvedProbe['host'] ?? $endpoint['host'];
+                  [$free, , $probeMessage] = self::reserve($probeTargetHost, $endpoint['port']);
+                  if ($free === false) {
+                     if ($guardedClaim) {
+                        $this->unlock();
+                     }
+                     $this->Logger->log(error: "@\\;Could not bind to {$probeAddress}: {$probeMessage}");
+                     $locked && $State->lock(LOCK_UN);
+
+                     return ['it could not be bound', null];
+                  }
+               }
+            }
+         }
+
          // ? `open()` logs the cause
          $Listener = $this->open(assign: false);
+         if ($guardedClaim) {
+            $this->unlock();
+         }
          if ($Listener === false) {
             $locked && $State->lock(LOCK_UN);
 
@@ -2646,6 +3244,1035 @@ class TCP_Server_CLI implements Servers
 
       // :
       return $index;
+   }
+
+   /**
+    * Probe one TCP endpoint exclusively (without `so_reuseport`, bind-only) so
+    * a port already bound by another Bootgly server of the same UID fails with
+    * `EADDRINUSE` instead of silently sharing traffic.
+    *
+    * When `$host` is a hostname (e.g. `localhost` resolving to both `::1` and
+    * `127.0.0.1`), first resolve the exact numeric IP that a `so_reuseport`
+    * bind selects so the exclusive probe checks that exact address rather than
+    * silently falling through to a free fallback address family.
+    *
+    * @return array{bool,int,string} [free, code, message]
+    */
+   private static function reserve (string $host, int $port): array
+   {
+      if ($port === 0) {
+         return [true, 0, ''];
+      }
+
+      $probeHost = $host;
+      if (@inet_pton(Configs::normalize($host)) === false) {
+         $reuseCode = 0;
+         $reuseMessage = '';
+         $reuseAddress = self::format($host, $port);
+         try {
+            $ReuseSocket = @stream_socket_server(
+               "tcp://{$reuseAddress}",
+               $reuseCode,
+               $reuseMessage,
+               STREAM_SERVER_BIND,
+               stream_context_create(['socket' => ['so_reuseport' => true, 'ipv6_v6only' => false]])
+            );
+         }
+         catch (Throwable) {
+            $ReuseSocket = false;
+         }
+         if ($ReuseSocket === false) {
+            return [false, (int) $reuseCode, (string) $reuseMessage];
+         }
+         $resolved = self::locate($ReuseSocket);
+         fclose($ReuseSocket);
+         if ($resolved !== null) {
+            $probeHost = $resolved['host'];
+         }
+      }
+
+      $code = 0;
+      $message = '';
+      $address = self::format($probeHost, $port);
+      try {
+         $Socket = @stream_socket_server(
+            "tcp://{$address}",
+            $code,
+            $message,
+            STREAM_SERVER_BIND,
+            stream_context_create(['socket' => ['ipv6_v6only' => false]])
+         );
+      }
+      catch (Throwable) {
+         $Socket = false;
+      }
+      if ($Socket !== false) {
+         fclose($Socket);
+
+         return [true, 0, ''];
+      }
+
+      // :
+      return [false, (int) $code, (string) $message];
+   }
+
+   /**
+    * Acquire cross-installation per-port reservation locks (sorted ascending to
+    * avoid deadlock) held from before `reserve()` until after `listen()` binds
+    * the real listening sockets.
+    *
+    * Tier 1 (preferred): `flock()` inside a verified per-UID `0700` runtime
+    * directory (`/run/bootgly` for root; `$XDG_RUNTIME_DIR/bootgly` or
+    * `/run/user/<euid>/bootgly` for non-root) that foreign UIDs cannot squat.
+    * Tier 2 (fallback): Linux abstract Unix socket `\0bootgly-tcp-bind-<euid>-<port>`
+    * with `/proc/net/unix` + `/proc/<pid>/fd` ownership inspection so a foreign
+    * local user squatting the name cannot stall startup.
+    * Tier 3 (last resort): `flock()` in a temporary shelf, skipping foreign-owned
+    * or symlinked lock paths cleanly.
+    *
+    * @param array<int,int> $ports Sorted positive TCP port numbers.
+    */
+   private function guard (array $ports): bool
+   {
+      $euid = function_exists('posix_geteuid') ? posix_geteuid() : 0;
+
+      // @ Tier 1: resolve/create a private per-UID 0700 runtime directory
+      $privateDir = null;
+      if ($euid === 0) {
+         $rootParents = is_dir('/run') ? ['/run'] : ['/var/run'];
+         foreach ($rootParents as $base) {
+            $baseStat = @lstat($base);
+            if (
+               is_array($baseStat) === false
+               || ((int) $baseStat['mode'] & 0170000) !== 0040000
+               || (int) $baseStat['uid'] !== 0
+               || ((int) $baseStat['mode'] & 0022) !== 0
+            ) {
+               continue;
+            }
+            $candidate = "{$base}/bootgly";
+            if (file_exists($candidate) === false && is_link($candidate) === false) {
+               $previousMask = umask(0077);
+               @mkdir($candidate, 0700);
+               umask($previousMask);
+            }
+            $dirStat = @lstat($candidate);
+            if (
+               is_array($dirStat)
+               && ((int) $dirStat['mode'] & 0170000) === 0040000
+               && (int) $dirStat['uid'] === 0
+               && ((int) $dirStat['mode'] & 0077) === 0
+            ) {
+               $privateDir = $candidate;
+               break;
+            }
+         }
+      }
+      else {
+         $userParents = [];
+         $xdg = $_SERVER['XDG_RUNTIME_DIR'] ?? getenv('XDG_RUNTIME_DIR');
+         if (is_string($xdg) && $xdg !== '') {
+            $trimmed = rtrim($xdg, '/');
+            if ($trimmed !== '' && $trimmed[0] === '/' && str_contains($trimmed, "\0") === false) {
+               $userParents[] = $trimmed;
+            }
+         }
+         $runUser = "/run/user/{$euid}";
+         if (in_array($runUser, $userParents, true) === false) {
+            $userParents[] = $runUser;
+         }
+         foreach ($userParents as $base) {
+            if (realpath($base) !== $base) {
+               continue;
+            }
+            $baseStat = @lstat($base);
+            if (
+               is_array($baseStat) === false
+               || ((int) $baseStat['mode'] & 0170000) !== 0040000
+               || (int) $baseStat['uid'] !== $euid
+               || ((int) $baseStat['mode'] & 0077) !== 0
+            ) {
+               continue;
+            }
+            $candidate = "{$base}/bootgly";
+            if (file_exists($candidate) === false && is_link($candidate) === false) {
+               $previousMask = umask(0077);
+               @mkdir($candidate, 0700);
+               umask($previousMask);
+            }
+            $dirStat = @lstat($candidate);
+            if (
+               is_array($dirStat)
+               && ((int) $dirStat['mode'] & 0170000) === 0040000
+               && (int) $dirStat['uid'] === $euid
+               && ((int) $dirStat['mode'] & 0077) === 0
+            ) {
+               $privateDir = $candidate;
+               break;
+            }
+         }
+      }
+
+      /**
+       * Inspect `/proc/net/unix` and `/proc/<pid>/fd` to determine whether an
+       * abstract Unix socket `@bootgly-tcp-bind-<euid>-<port>` is held by a
+       * same-UID process or squatted by a foreign UID.
+       *
+       * @return array{inode:null|string,owned:bool,blind:bool}
+       */
+      $InspectAbstract = static function (int $port, int $uid): array {
+         $table = @file_get_contents('/proc/net/unix');
+         if (is_string($table) === false) {
+            return ['inode' => null, 'owned' => false, 'blind' => true];
+         }
+         $needle = "@bootgly-tcp-bind-{$uid}-{$port}";
+         $inode = null;
+         foreach (explode("\n", $table) as $line) {
+            $trimmed = trim($line);
+            if (str_ends_with($trimmed, $needle) === false) {
+               continue;
+            }
+            if (preg_match('/\s(\d+)\s+' . preg_quote($needle, '/') . '$/D', $trimmed, $m) === 1) {
+               $inode = $m[1];
+               break;
+            }
+         }
+         if ($inode === null) {
+            return ['inode' => null, 'owned' => false, 'blind' => false];
+         }
+
+         $procs = @scandir('/proc');
+         if ($procs === false) {
+            return ['inode' => $inode, 'owned' => false, 'blind' => true];
+         }
+         $target = "socket:[{$inode}]";
+         $blind = false;
+         foreach ($procs as $entry) {
+            if (ctype_digit($entry) === false) {
+               continue;
+            }
+            $procPath = "/proc/{$entry}";
+            $pst = @lstat($procPath);
+            if (is_array($pst) === false || (int) $pst['uid'] !== $uid) {
+               continue;
+            }
+            $fds = @scandir("{$procPath}/fd");
+            if ($fds === false) {
+               if (is_dir($procPath)) {
+                  $blind = true;
+               }
+               continue;
+            }
+            foreach ($fds as $fd) {
+               if (ctype_digit($fd) === false) {
+                  continue;
+               }
+               if (@readlink("{$procPath}/fd/{$fd}") === $target) {
+                  return ['inode' => $inode, 'owned' => true, 'blind' => false];
+               }
+            }
+         }
+
+         return ['inode' => $inode, 'owned' => false, 'blind' => $blind];
+      };
+
+      $useAbstract = PHP_OS_FAMILY === 'Linux' && function_exists('socket_create');
+      $deadline = hrtime(true) + 5_000_000_000;
+
+      foreach ($ports as $port) {
+         if ($port < 1 || isSet($this->portLocks[$port])) {
+            continue;
+         }
+
+         $acquired = false;
+         $portStart = hrtime(true);
+         $portDeadline = $deadline;
+         $squatInode = null;
+         $squatAt = 0;
+
+         while (true) {
+            if ($privateDir !== null) {
+               $path = "{$privateDir}/tcp-bind-{$port}.lock";
+               $previousMask = umask(0177);
+               try {
+                  $Handle = is_link($path) ? false : @fopen($path, 'c+b');
+               }
+               finally {
+                  umask($previousMask);
+               }
+               if (is_resource($Handle)) {
+                  $st = @lstat($path);
+                  $fst = @fstat($Handle);
+                  if (
+                     is_array($st)
+                     && is_array($fst)
+                     && ((int) $st['mode'] & 0170000) === 0100000
+                     && (int) $st['uid'] === $euid
+                     && $st['dev'] === $fst['dev']
+                     && $st['ino'] === $fst['ino']
+                  ) {
+                     if (@flock($Handle, LOCK_EX | LOCK_NB)) {
+                        $this->portLocks[$port] = $Handle;
+                        $acquired = true;
+                        break;
+                     }
+                     fclose($Handle);
+                  }
+                  else {
+                     fclose($Handle);
+                     $privateDir = null;
+                     continue;
+                  }
+               }
+               else {
+                  $privateDir = null;
+                  continue;
+               }
+            }
+            else if ($useAbstract) {
+               $Lock = @socket_create(AF_UNIX, SOCK_STREAM, 0);
+               if ($Lock instanceof Socket) {
+                  if (@socket_bind($Lock, "\0bootgly-tcp-bind-{$euid}-{$port}")) {
+                     $this->portLocks[$port] = $Lock;
+                     $acquired = true;
+                     break;
+                  }
+                  $errno = socket_last_error($Lock);
+                  socket_close($Lock);
+                  if ($errno !== SOCKET_EADDRINUSE) {
+                     // ? Abstract namespace unavailable (e.g. restricted sandbox): fall back to Tier 3
+                     $useAbstract = false;
+                     continue;
+                  }
+
+                  // ? Check whether a foreign UID is squatting the abstract name
+                  $probe = $InspectAbstract($port, $euid);
+                  if ($probe['inode'] !== null && $probe['owned'] === false && $probe['blind'] === false) {
+                     $now = hrtime(true);
+                     if ($squatInode === $probe['inode'] && ($now - $squatAt) >= 20_000_000) {
+                        break;
+                     }
+                     if ($squatInode !== $probe['inode']) {
+                        $squatInode = $probe['inode'];
+                        $squatAt = $now;
+                     }
+                  }
+                  else {
+                     $squatInode = null;
+                     $squatAt = 0;
+                     if ($probe['inode'] !== null && $probe['owned'] === false && $probe['blind']) {
+                        $portDeadline = min($portDeadline, $portStart + 1_000_000_000);
+                     }
+                  }
+               }
+               else {
+                  $useAbstract = false;
+                  continue;
+               }
+            }
+            else {
+               $shelf = static::shelve()[0] ?? rtrim(sys_get_temp_dir(), '/');
+               $path = "{$shelf}/bootgly-tcp-bind-{$euid}-{$port}.lock";
+               if (is_link($path)) {
+                  break;
+               }
+               $previousMask = umask(0177);
+               try {
+                  $Handle = @fopen($path, 'c+b');
+               }
+               finally {
+                  umask($previousMask);
+               }
+               if (is_resource($Handle)) {
+                  $st = @lstat($path);
+                  $fst = @fstat($Handle);
+                  if (
+                     is_array($st)
+                     && is_array($fst)
+                     && ((int) $st['mode'] & 0170000) === 0100000
+                     && (int) $st['uid'] === $euid
+                     && $st['dev'] === $fst['dev']
+                     && $st['ino'] === $fst['ino']
+                  ) {
+                     if (@flock($Handle, LOCK_EX | LOCK_NB)) {
+                        $this->portLocks[$port] = $Handle;
+                        $acquired = true;
+                        break;
+                     }
+                     fclose($Handle);
+                  }
+                  else {
+                     fclose($Handle);
+                     break;
+                  }
+               }
+               else {
+                  break;
+               }
+            }
+
+            if (hrtime(true) >= $portDeadline) {
+               break;
+            }
+            usleep(5_000);
+         }
+
+         if ($acquired === false) {
+            $this->unlock();
+
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Release every cross-installation per-port reservation lock held by this
+    * process. Pass `$release: false` in forked children (e.g. `detach()`,
+    * `reclaim()`, `attend()`, `issue()`) so `flock()` handles are closed
+    * without `LOCK_UN`, keeping the master's Open File Description lock intact
+    * while releasing any inherited Tier 2 abstract UNIX bind-lock socket
+    * before `listen()` binds.
+    */
+   protected function unlock (bool $release = true): void
+   {
+      foreach ($this->portLocks as $Lock) {
+         if ($Lock instanceof Socket) {
+            @socket_close($Lock);
+         }
+         else if (is_resource($Lock)) {
+            if ($release) {
+               @flock($Lock, LOCK_UN);
+            }
+            @fclose($Lock);
+         }
+      }
+      $this->portLocks = [];
+   }
+
+   /**
+    * Validate every TLS endpoint before opening ports on startup or approving a
+    * reload preflight (TCP-123 / Item 42): checks file existence, readability
+    * (under the configured worker identity when starting as root), PEM
+    * validity, certificate/key match, `SNI_server_certs` entries, `cafile` /
+    * `capath` when `verify_peer` is omitted or enabled, and a loopback OpenSSL
+    * handshake probe. Managed (Auto-TLS) listeners validate `cafile`/`capath`
+    * always and probe the full TLS options (`ciphers`, `cafile`, `capath`,
+    * etc.) read-only without mutating the Auto-TLS store — using an active
+    * stored certificate when present, or a throwaway self-signed RSA keypair
+    * in a temporary directory outside the Auto-TLS store when unseeded.
+    *
+    * @return null|string Null when all TLS endpoints are valid; exact error message otherwise.
+    */
+   private function vet (): null|string
+   {
+      $targets = [];
+      $managedTargets = [];
+      foreach ($this->resolve() as $index => $spec) {
+         if (empty($spec['secure'])) {
+            continue;
+         }
+         $managed = array_key_exists($index, $this->managed);
+         $managedBits = $managed ? $this->managed[$index] : 0;
+         $entry = ['spec' => $spec, 'managed' => $managed, 'bits' => $managedBits];
+         $targets[$index] = $entry;
+         if ($managed) {
+            $managedTargets[$index] = $entry;
+         }
+      }
+      if ($targets === []) {
+         return null;
+      }
+
+      $Normalize = static function (mixed $value): null|string {
+         if ($value instanceof Stringable) {
+            return (string) $value;
+         }
+
+         return is_string($value) ? $value : null;
+      };
+
+      $Check = function (
+         #[SensitiveParameter] array $endpoints,
+         bool $skipManagedCert = false
+      ) use ($Normalize): null|string {
+         foreach ($endpoints as $entry) {
+            $spec = $entry['spec'];
+            $isManaged = $entry['managed'];
+            /** @var array<string,mixed> $secure */
+            $secure = $spec['secure'];
+            $address = self::format($spec['host'], $spec['port']);
+            $defaultPass = $secure['passphrase'] ?? null;
+            $probeSecure = $secure;
+            $primaryCertPEM = '';
+            $firstSniHost = '';
+            $firstSniCertPEM = '';
+
+            /** @var array<int,array{0:mixed,1:mixed,2:mixed,3:bool,4:string}> $pairs */
+            $pairs = [];
+            if ($isManaged) {
+               if ($skipManagedCert === false && array_key_exists('local_cert', $secure)) {
+                  $pairs[] = [$secure['local_cert'], $secure['local_pk'] ?? null, $defaultPass, false, ''];
+               }
+            }
+            else if (array_key_exists('local_cert', $secure)) {
+               $pairs[] = [$secure['local_cert'], $secure['local_pk'] ?? null, $defaultPass, false, ''];
+            }
+            else if (empty($secure['SNI_server_certs'])) {
+               return "TLS listener {$address} has no `local_cert` configured.";
+            }
+
+            if ($isManaged === false && array_key_exists('SNI_server_certs', $secure) && $secure['SNI_server_certs'] !== null) {
+               if (is_array($secure['SNI_server_certs']) === false) {
+                  return "TLS SNI_server_certs for {$address} must be an array.";
+               }
+               $normalizedSni = [];
+               foreach ($secure['SNI_server_certs'] as $sniHost => $sniEntry) {
+                  $sniHostName = (string) $sniHost;
+                  if ($sniEntry instanceof Stringable) {
+                     $sniEntry = (string) $sniEntry;
+                  }
+                  if (is_string($sniEntry)) {
+                     $pairs[] = [$sniEntry, null, null, true, $sniHostName];
+                     $normalizedSni[$sniHost] = $sniEntry;
+                  }
+                  else if (is_array($sniEntry)) {
+                     if (array_key_exists('local_pk', $sniEntry) === false || $sniEntry['local_pk'] === null) {
+                        return "TLS SNI entry '{$sniHost}' for {$address} must specify 'local_pk' when using array syntax.";
+                     }
+                     $sniCert = $Normalize($sniEntry['local_cert'] ?? null);
+                     $sniKey = $Normalize($sniEntry['local_pk']);
+                     $pairs[] = [$sniCert, $sniKey, null, true, $sniHostName];
+                     $normalizedSni[$sniHost] = [
+                        ...$sniEntry,
+                        'local_cert' => $sniCert ?? '',
+                        'local_pk' => $sniKey ?? ''
+                     ];
+                  }
+                  else {
+                     return "TLS SNI entry '{$sniHost}' for {$address} must be a certificate path or array.";
+                  }
+               }
+               $probeSecure['SNI_server_certs'] = $normalizedSni;
+            }
+
+            foreach ($pairs as $pairIndex => [$rawCertPath, $rawKeyPath, $passphrase, $isSni, $sniHostName]) {
+               $certPath = $Normalize($rawCertPath);
+               if ($certPath === null || $certPath === '') {
+                  return "TLS certificate path for {$address} must be a non-empty string.";
+               }
+               if (str_contains($certPath, '://')) {
+                  return "TLS certificate path '{$certPath}' for {$address} must be a local filesystem path, not a URI.";
+               }
+               clearstatcache(true, $certPath);
+               if (is_file($certPath) === false) {
+                  return "TLS certificate file '{$certPath}' for {$address} does not exist.";
+               }
+               $certPEM = @file_get_contents($certPath, false, null, 0, 1048577);
+               if (is_string($certPEM) === false) {
+                  return "TLS certificate file '{$certPath}' for {$address} is not readable.";
+               }
+               if (strlen($certPEM) > 1048576) {
+                  return "TLS certificate file '{$certPath}' for {$address} exceeds the 1 MiB limit.";
+               }
+
+               $keyLabel = $certPath;
+               if ($rawKeyPath !== null) {
+                  $keyPath = $Normalize($rawKeyPath);
+                  if ($keyPath === null || $keyPath === '') {
+                     return "TLS private key path for {$address} must be a non-empty string.";
+                  }
+                  if (str_contains($keyPath, '://')) {
+                     return "TLS private key path '{$keyPath}' for {$address} must be a local filesystem path, not a URI.";
+                  }
+                  clearstatcache(true, $keyPath);
+                  if (is_file($keyPath) === false) {
+                     return "TLS private key file '{$keyPath}' for {$address} does not exist.";
+                  }
+                  $keyPEM = @file_get_contents($keyPath, false, null, 0, 65537);
+                  if (is_string($keyPEM) === false) {
+                     return "TLS private key file '{$keyPath}' for {$address} is not readable.";
+                  }
+                  if (strlen($keyPEM) > 65536) {
+                     return "TLS private key file '{$keyPath}' for {$address} exceeds the 64 KiB limit.";
+                  }
+                  $keyLabel = $keyPath;
+                  if ($isSni === false && $pairIndex === 0) {
+                     $probeSecure['local_pk'] = $keyPath;
+                  }
+               }
+               else {
+                  $keyPEM = $certPEM;
+               }
+
+               if ($isSni === false && $pairIndex === 0) {
+                  $probeSecure['local_cert'] = $certPath;
+                  $primaryCertPEM = $certPEM;
+               }
+               else if ($isSni && $firstSniCertPEM === '' && $sniHostName !== '') {
+                  $firstSniHost = $sniHostName;
+                  $firstSniCertPEM = $certPEM;
+               }
+
+               $X509 = @openssl_x509_read($certPEM);
+               if ($X509 === false) {
+                  return "TLS certificate file '{$certPath}' for {$address} is not a valid PEM certificate.";
+               }
+               if ($isSni) {
+                  // ! PHP ignores `passphrase` for SNI_server_certs entries and
+                  //   OpenSSL prompts interactively on TTY for encrypted SNI keys.
+                  if (
+                     str_contains($keyPEM, 'BEGIN ENCRYPTED PRIVATE KEY')
+                     || str_contains($keyPEM, 'Proc-Type: 4,ENCRYPTED')
+                  ) {
+                     return "TLS SNI private key file '{$keyLabel}' for {$address} must not be encrypted.";
+                  }
+                  $keyArg = $keyPEM;
+               }
+               else {
+                  $passString = is_string($passphrase) || is_int($passphrase) || is_float($passphrase) || $passphrase instanceof Stringable
+                     ? (string) $passphrase
+                     : '';
+                  if ($passString !== '') {
+                     $probeSecure['passphrase'] = $passString;
+                     $keyArg = [$keyPEM, $passString];
+                  }
+                  else {
+                     $keyArg = $keyPEM;
+                  }
+               }
+               if (@openssl_pkey_get_private($keyArg) === false) {
+                  return $isSni
+                     ? "TLS SNI private key file '{$keyLabel}' for {$address} is not a valid unencrypted private key."
+                     : "TLS private key file '{$keyLabel}' for {$address} is not a valid private key (or passphrase is incorrect).";
+               }
+               if (@openssl_x509_check_private_key($X509, $keyArg) === false) {
+                  return "TLS certificate '{$certPath}' does not match private key '{$keyLabel}' for {$address}.";
+               }
+            }
+
+            // ? PHP's OpenSSL wrapper loads `cafile`/`capath` whenever
+            //   `verify_peer` is omitted or truthy (skip when `false`, `0`, etc.).
+            if (array_key_exists('verify_peer', $secure) === false || ! empty($secure['verify_peer'])) {
+               if (array_key_exists('cafile', $secure) && $secure['cafile'] !== null) {
+                  $cafile = $Normalize($secure['cafile']);
+                  if ($cafile === null || $cafile === '') {
+                     return "TLS CA file path for {$address} must be a non-empty string.";
+                  }
+                  if (str_contains($cafile, '://')) {
+                     return "TLS CA file path '{$cafile}' for {$address} must be a local filesystem path, not a URI.";
+                  }
+                  clearstatcache(true, $cafile);
+                  if (is_file($cafile) === false) {
+                     return "TLS CA file '{$cafile}' for {$address} does not exist.";
+                  }
+                  $caPEM = @file_get_contents($cafile, false, null, 0, 1048577);
+                  if (is_string($caPEM) === false) {
+                     return "TLS CA file '{$cafile}' for {$address} is not readable.";
+                  }
+                  if (@openssl_x509_read($caPEM) === false) {
+                     return "TLS CA file '{$cafile}' for {$address} is not a valid PEM certificate.";
+                  }
+                  $probeSecure['cafile'] = $cafile;
+               }
+               if (array_key_exists('capath', $secure) && $secure['capath'] !== null) {
+                  $capath = $Normalize($secure['capath']);
+                  if ($capath === null || $capath === '') {
+                     return "TLS CA directory path for {$address} must be a non-empty string.";
+                  }
+                  if (str_contains($capath, '://')) {
+                     return "TLS CA directory path '{$capath}' for {$address} must be a local filesystem path, not a URI.";
+                  }
+                  clearstatcache(true, $capath);
+                  if (is_dir($capath) === false) {
+                     return "TLS CA directory '{$capath}' for {$address} does not exist.";
+                  }
+                  if (is_readable($capath) === false) {
+                     return "TLS CA directory '{$capath}' for {$address} is not readable.";
+                  }
+                  $probeSecure['capath'] = $capath;
+               }
+            }
+
+            if ($primaryCertPEM !== '') {
+               if ($this->probe($probeSecure, $primaryCertPEM) === false) {
+                  $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
+                  return "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+               }
+            }
+            else if ($firstSniCertPEM !== '' && $firstSniHost !== '') {
+               $probeHost = str_starts_with($firstSniHost, '*.')
+                  ? 'probe.' . substr($firstSniHost, 2)
+                  : $firstSniHost;
+               if ($this->probe($probeSecure, $firstSniCertPEM, $probeHost) === false) {
+                  $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
+                  return "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+               }
+            }
+            else if ($isManaged && $skipManagedCert === false) {
+               // ? Unseeded Auto-TLS listener (first enable or new domain set):
+               //   generate a throwaway self-signed RSA keypair outside the
+               //   Auto-TLS store so OpenSSL `options` (e.g. `ciphers`) are
+               //   probed during preflight without mutating the Auto-TLS store.
+               //   Start fast at 2048 bits; if the probe fails and the
+               //   configured Auto-TLS key size is >= 3072 bits (e.g. 4096 bits
+               //   with `@SECLEVEL=3`), retry once at 3072 bits (OpenSSL's
+               //   `@SECLEVEL=3` minimum) without paying 4096-bit keygen cost.
+               $configuredBits = $entry['bits'];
+               $probeSizes = $configuredBits >= 3072 ? [2048, 3072] : [2048];
+               $probed = false;
+               $probeFailure = null;
+               foreach ($probeSizes as $probeBits) {
+                  $vetDir = null;
+                  $vetCnf = null;
+                  $vetFile = null;
+                  try {
+                     $owner = posix_getpid();
+                     $vetTicks = Preflight::tick($owner);
+                     $vetPrefix = $vetTicks !== null
+                        ? "bootgly-vet-{$owner}-{$vetTicks}"
+                        : "bootgly-vet-{$owner}";
+                     foreach (static::shelve() as $shelf) {
+                        $candidate = "{$shelf}/{$vetPrefix}-" . bin2hex(random_bytes(8));
+                        $previousMask = umask(0077);
+                        $created = @mkdir($candidate, 0700);
+                        umask($previousMask);
+                        if ($created) {
+                           $vetDir = $candidate;
+                           break;
+                        }
+                     }
+                     if ($vetDir === null) {
+                        return "TLS listener {$address} could not create a temporary directory to probe Auto-TLS options.";
+                     }
+
+                     $vetCnf = "{$vetDir}/openssl.cnf";
+                     $cnfBody = "[req]\ndistinguished_name = dn\n[dn]\n";
+                     $previousMask = umask(0177);
+                     try {
+                        $CnfHandle = @fopen($vetCnf, 'x+b');
+                     }
+                     finally {
+                        umask($previousMask);
+                     }
+                     if (is_resource($CnfHandle) === false) {
+                        return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                     }
+                     $cnfWritten = @fwrite($CnfHandle, $cnfBody);
+                     $cnfFlushed = @fflush($CnfHandle);
+                     fclose($CnfHandle);
+                     if ($cnfWritten !== strlen($cnfBody) || $cnfFlushed === false) {
+                        return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                     }
+
+                     $args = [
+                        'digest_alg' => 'sha256',
+                        'config' => $vetCnf
+                     ];
+                     $Key = @openssl_pkey_new([
+                        'private_key_bits' => $probeBits,
+                        'private_key_type' => OPENSSL_KEYTYPE_RSA
+                     ]);
+                     $Request = $Key !== false
+                        ? @openssl_csr_new(['commonName' => 'localhost'], $Key, $args)
+                        : false;
+                     $X509 = $Request instanceof OpenSSLCertificateSigningRequest
+                        ? @openssl_csr_sign($Request, null, $Key, 1, $args)
+                        : false;
+                     $vetCert = '';
+                     $vetKey = '';
+                     if (
+                        $Key === false
+                        || $X509 === false
+                        || @openssl_x509_export($X509, $vetCert) === false
+                        || @openssl_pkey_export($Key, $vetKey) === false
+                     ) {
+                        return "TLS listener {$address} could not generate a temporary certificate to probe Auto-TLS options.";
+                     }
+
+                     $vetFile = "{$vetDir}/probe.pem";
+                     $combined = "{$vetCert}{$vetKey}";
+                     $previousMask = umask(0177);
+                     try {
+                        $PemHandle = @fopen($vetFile, 'x+b');
+                     }
+                     finally {
+                        umask($previousMask);
+                     }
+                     if (is_resource($PemHandle) === false) {
+                        return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                     }
+                     $pemWritten = @fwrite($PemHandle, $combined);
+                     $pemFlushed = @fflush($PemHandle);
+                     fclose($PemHandle);
+                     if ($pemWritten !== strlen($combined) || $pemFlushed === false) {
+                        return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                     }
+                     @chmod($vetFile, 0600);
+
+                     $probeSecure['local_cert'] = $vetFile;
+                     $probeSecure['local_pk'] = $vetFile;
+                     if ($this->probe($probeSecure, $vetCert)) {
+                        $probed = true;
+                        break;
+                     }
+                     $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
+                     $probeFailure = "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+                  }
+                  finally {
+                     if ($vetFile !== null) {
+                        @unlink($vetFile);
+                     }
+                     if ($vetCnf !== null) {
+                        @unlink($vetCnf);
+                     }
+                     if ($vetDir !== null) {
+                        @rmdir($vetDir);
+                     }
+                  }
+               }
+               if ($probed === false) {
+                  return $probeFailure
+                     ?? "TLS listener {$address} failed OpenSSL handshake probe (check certificate, ciphers, SNI_server_certs, or client verification options).";
+               }
+            }
+         }
+
+         return null;
+      };
+
+      // ? When launching as root with a runtime `user`, workers will open the
+      //   TLS files AFTER demotion — verify readability under that exact UID/GID
+      //   in a short-lived forked child so root's DAC_OVERRIDE never hides an
+      //   unreadable `0600 root:root` key/CA file. Managed Auto-TLS bootstrap
+      //   certs forged by root are handed over during demote(), so the demoted
+      //   child validates their user-supplied `cafile`/`capath` while the parent
+      //   completes their OpenSSL options probe below.
+      if ($this->demoted === false && posix_getuid() === 0 && $this->user !== null) {
+         $userInfo = posix_getpwnam($this->user);
+         if ($userInfo === false) {
+            return "User \"{$this->user}\" not found. Cannot verify TLS files as runtime identity.";
+         }
+         $UID = $userInfo['uid'];
+         $GID = $userInfo['gid'];
+         if ($this->group !== null) {
+            $groupInfo = posix_getgrnam($this->group);
+            if ($groupInfo === false) {
+               return "Group \"{$this->group}\" not found. Cannot verify TLS files as runtime identity.";
+            }
+            $GID = $groupInfo['gid'];
+         }
+
+         $Pair = @stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+         if ($Pair === false) {
+            return "Could not create channel to verify TLS files as runtime user '{$this->user}'.";
+         }
+         $PID = @pcntl_fork();
+         if ($PID < 0) {
+            fclose($Pair[0]);
+            fclose($Pair[1]);
+
+            return "Could not fork process to verify TLS files as runtime user '{$this->user}'.";
+         }
+         if ($PID === 0) {
+            fclose($Pair[0]);
+            $result = 'OK';
+            if (
+               @posix_setgid($GID) === false
+               || @posix_initgroups($this->user, $GID) === false
+               || @posix_setuid($UID) === false
+            ) {
+               $result = "ERR:Could not drop privileges to verify TLS files as runtime user '{$this->user}'.";
+            }
+            else {
+               $error = $Check($targets, true);
+               if ($error !== null) {
+                  $result = "ERR:{$error} (as runtime user '{$this->user}')";
+               }
+            }
+            @fwrite($Pair[1], $result);
+            @fflush($Pair[1]);
+            fclose($Pair[1]);
+            // ! Skip PHP shutdown functions and destructors in this probe child
+            posix_kill(posix_getpid(), SIGKILL);
+         }
+
+         fclose($Pair[1]);
+         stream_set_timeout($Pair[0], 5);
+         $payload = (string) @stream_get_contents($Pair[0], 4096);
+         fclose($Pair[0]);
+         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+         do {
+            $reaped = pcntl_waitpid($PID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+
+         if ($payload !== 'OK') {
+            if (str_starts_with($payload, 'ERR:')) {
+               return substr($payload, 4);
+            }
+
+            return "TLS credential verification failed as runtime user '{$this->user}'.";
+         }
+
+         return $managedTargets !== [] ? $Check($managedTargets, false) : null;
+      }
+
+      // :
+      return $Check($targets);
+   }
+
+   /**
+    * Complete a reload preflight probe (TCP-120 / Items 41-43, 48, 50) when
+    * this process was spawned by a live master with `BOOTGLY_RELOAD_PREFLIGHT`.
+    * Runs `loading()`, TLS validation (`vet()`, including Auto-TLS options),
+    * and read-only state/storage writability validation (`Preflight::verify()`),
+    * then terminates via `SIGKILL` so no application shutdown handler runs.
+    */
+   private function endorse (): void
+   {
+      Preflight::endorse(function (): null|string {
+         $this->Process->stopping = true;
+
+         $served = getenv(self::PREFLIGHT_STATE);
+         putenv(self::PREFLIGHT_STATE);
+
+         $this->loading();
+
+         $tlsError = $this->vet();
+         if ($tlsError !== null) {
+            return $tlsError;
+         }
+
+         $State = clone $this->Process->State;
+         $State->qualify((string) ($this->port ?? 0));
+
+         // ? Another state folder cannot adopt the lock the running server hands
+         //   over: refuse here, with the server up, instead of ending the fresh
+         //   image. A folder that is gone (an old release removed) is the same.
+         if (is_string($served) && $served !== '') {
+            $folder = dirname($State->pidLockFile);
+            clearstatcache(true);
+            $servedStat = @stat($served);
+            $folderStat = @stat($folder);
+            if (
+               is_array($servedStat) === false
+               || is_array($folderStat) === false
+               || $servedStat['dev'] !== $folderStat['dev']
+               || $servedStat['ino'] !== $folderStat['ino']
+            ) {
+               return "the new version keeps its state in '{$folder}', and the running server in '{$served}'. Stop and start once with BOOTGLY_STORAGE_DIR set to a folder outside the releases: a reload keeps the environment of the running server.";
+            }
+         }
+
+         return Preflight::verify($State, commandChannel: true);
+      });
+   }
+
+   /**
+    * Node-level pre-drain staging hook for `reload()`, invoked after the fresh
+    * image passes preflight and signals are masked, immediately before `relay()`.
+    * Returning `false` aborts the reload cleanly without draining workers.
+    */
+   protected function stage (): bool
+   {
+      return true;
+   }
+
+   /**
+    * Preflight-probe the fresh PHP image on disk in an isolated child process
+    * up to `start()` entry before tearing down any worker or auxiliary process.
+    *
+    * @param bool $rechecking True when re-checking after worker drain (signals masked, no worker respawn pulse).
+    * @param array<int,int> $stops Stop signals to peek via `pcntl_sigtimedwait()` when `$rechecking` is true.
+    *
+    * @return null|array<string,array{mtime:int,size:int,ino:int,dev:int,hash:string}> Loaded-file snapshot on success, or `null` on failure/abort.
+    */
+   private function prove (bool $rechecking = false, array $stops = []): null|array
+   {
+      $binary = self::$binary !== '' ? self::$binary : PHP_BINARY;
+      $hasWait = $rechecking && $stops !== [] && function_exists('pcntl_sigtimedwait');
+      $this->proving = true;
+
+      try {
+         return Preflight::prove(
+            binary: $binary,
+            options: self::$options,
+            argv: self::$argv,
+            directory: self::$directory,
+            timeout: self::$preflightTimeout,
+            timeoutProperty: 'TCP_Server_CLI::$preflightTimeout',
+            shelves: static::shelve(),
+            stripEnv: [
+               self::RELOAD_HANDOFF_PATH,
+               self::RELOAD_HANDOFF_TOKEN,
+               self::RELOAD_HANDOFF_PID,
+               'BOOTGLY_AGENT_STDOUT_REDIRECTED'
+            ],
+            Cleanup: function (): void {
+               $this->unlock();
+               foreach ($this->Listeners as $Listener) {
+                  is_resource($Listener) && fclose($Listener);
+               }
+               $this->Listeners = [];
+               if (is_resource($this->Socket)) {
+                  fclose($this->Socket);
+               }
+               foreach ($this->Beacons as $End) {
+                  is_resource($End) && fclose($End);
+               }
+               $this->Beacons = [];
+               foreach ($this->export() as $Resource) {
+                  is_resource($Resource) && fclose($Resource);
+               }
+               // ! `drop()` closes the child's duplicated tap FDs WITHOUT unlinking
+               //   the live master's socket path on disk.
+               $this->LogTap?->drop();
+               $this->LogTap = null;
+               if ($this->LogPipe !== null) {
+                  $this->LogPipe->close();
+                  $this->LogPipe = null;
+               }
+               if (is_resource($this->daemonReady)) {
+                  fclose($this->daemonReady);
+                  $this->daemonReady = null;
+               }
+               $this->Process->State->detach();
+               $this->forget();
+               // ! Only the preflight child carries it, never this server
+               $served = dirname($this->Process->State->pidLockFile);
+               putenv(self::PREFLIGHT_STATE . "={$served}");
+            },
+            Stopping: function () use ($hasWait, $stops): bool {
+               if ($this->stopPending > 0 || $this->Process->stopping) {
+                  return true;
+               }
+               if ($hasWait) {
+                  $Info = [];
+                  $caught = @pcntl_sigtimedwait($stops, $Info, 0, 1);
+                  if (is_int($caught) && $caught > 0) {
+                     $this->stopPending = $caught === SIGTERM ? 1 : 2;
+                     return true;
+                  }
+               }
+               return false;
+            },
+            Pulse: $rechecking ? null : function (): void {
+               $this->heed();
+               $this->revive();
+               if ($this->LogTap !== null && $this->Mode !== Modes::Monitor) {
+                  $this->LogTap->pump();
+               }
+            },
+            Log: function (string $message): void {
+               $this->Logger->log(error: $message);
+            }
+         );
+      }
+      finally {
+         $this->proving = false;
+      }
    }
 
    /**
@@ -2886,12 +4513,25 @@ class TCP_Server_CLI implements Servers
     */
    protected function revive (): void
    {
+      // ? A stop always takes precedence over a queued reload or refork
+      if ($this->halt() || $this->Process->stopping) {
+         return;
+      }
+
+      // ? A reload replaces every worker, and this image with them: it is back
+      //   here only when it was aborted, or gave way to a stop
+      if ($this->reloadPending && $this->proving === false) {
+         $this->reloadPending = false;
+         $this->reload();
+      }
+
       // ? A stop owns the workers: nothing is reforked behind it
-      if ($this->Process->stopping) {
+      if ($this->halt() || $this->Process->stopping) {
          return;
       }
 
       $now = (int) hrtime(true);
+      $reforked = false;
 
       // @@ Refork every slot whose time has come
       foreach ($this->casualties as $deadIndex => $due) {
@@ -2927,11 +4567,13 @@ class TCP_Server_CLI implements Servers
             }
             $this->casualties[$deadIndex] = $now + 1_000_000_000;
 
-            return;
+            break;
          }
 
          // # Child process (new worker)
          if ($newPID === 0) {
+            $this->proving = false;
+            Preflight::detach();
             if ($this->Process->descend($deadIndex) === false) {
                exit(1);
             }
@@ -2988,9 +4630,14 @@ class TCP_Server_CLI implements Servers
          }
          $this->refusals = 0;
          $this->Process->Children->push($newPID, $deadIndex);
+         $reforked = true;
 
          $this->Logger->log(notice: "Worker #{$deadIndex} recovered (new PID: {$newPID})@.;");
+      }
 
+      // @ One save for the whole pass: a save waits for the disk, and one per
+      //   slot would keep every next slot empty behind it
+      if ($reforked) {
          $this->publish();
       }
    }
@@ -3023,6 +4670,7 @@ class TCP_Server_CLI implements Servers
       }
 
       // ? Saved again after a turn that could not
+      $this->published = true;
       if ($this->stale) {
          $this->stale = false;
          $this->Logger->log(notice: 'The process state is saved again.@.;');
@@ -3052,8 +4700,17 @@ class TCP_Server_CLI implements Servers
          $left = $this->expire() || $left;
          // @ The retirees that left, out of the persisted state — once per
          //   turn — and a save an earlier turn could not make (`publish()`).
-         //   `check()` keeps a stop race from resurrecting a tombstone.
-         if (($left || $this->stale) && $this->Process->State->check()) {
+         //   `check()` keeps a stop race from resurrecting a tombstone; before
+         //   the first save ever landed (a start on a full disk), holding the
+         //   instance lock lets `publish()` retry until space frees up.
+         if (
+            ($left && $this->Process->State->check())
+            || (
+               $this->stale
+               && $this->Process->stopping === false
+               && ($this->Process->State->check() || ($this->published === false && $this->Process->State->held))
+            )
+         ) {
             $this->publish();
          }
 
@@ -3077,6 +4734,64 @@ class TCP_Server_CLI implements Servers
    protected function audit (array $Workers): array
    {
       return array_diff($Workers, $this->Process->Children->PIDs, array_keys($this->recycled));
+   }
+   /**
+    * Whether every worker from the barrier snapshot has sent `!` on its beacon
+    * (proving it crossed `wire()` and entered its event loop) or recycled
+    * cleanly after serving. Call `heed()` first so beacon bytes are current.
+    *
+    * @param array<int,int> $Workers Slot index => PID when the barrier began.
+    */
+   protected function attest (array $Workers): bool
+   {
+      foreach ($Workers as $index => $PID) {
+         if (isSet($this->recycled[$PID])) {
+            continue;
+         }
+         if (str_contains($this->words[$index] ?? '', '!') === false) {
+            return false;
+         }
+      }
+
+      // :
+      return true;
+   }
+   /**
+    * Send a one-byte startup notice to every serving worker over its beacon
+    * pair (used by a node's startup barrier before workers enter their loop).
+    */
+   protected function notify (string $byte): void
+   {
+      foreach ($this->Beacons as $End) {
+         if (is_resource($End)) {
+            @fwrite($End, $byte);
+         }
+      }
+   }
+   /**
+    * Non-blocking read of any startup notice sent by the master on this
+    * worker's beacon (before the event loop starts). Preserves any `'G'`
+    * go-byte for `await()` if one ever arrived early. Uses non-blocking
+    * `@fread()` directly rather than `stream_select()` so high FDs
+    * (`>= FD_SETSIZE`, common under `Io\Poll`) never fail silently.
+    */
+   protected function peek (): string
+   {
+      if (is_resource($this->Beacon) === false) {
+         return '';
+      }
+
+      stream_set_blocking($this->Beacon, false);
+      $bytes = @fread($this->Beacon, 16);
+      if (is_string($bytes) === false || $bytes === '') {
+         return '';
+      }
+      if (str_contains($bytes, 'G')) {
+         self::$gated = false;
+      }
+
+      // :
+      return $bytes;
    }
    /**
     * Classify the workers reaped since the last turn — recorded by the
@@ -3515,6 +5230,7 @@ class TCP_Server_CLI implements Servers
       }
 
       if ($PID > 0) {
+         $this->unlock(release: false);
          $this->daemonized = true;
          // ! The launcher's exit is a handoff — the daemon owns the project now
          if (defined('BOOTGLY_PROJECT')) {
@@ -3581,7 +5297,17 @@ class TCP_Server_CLI implements Servers
             // @ Launch banner — the daemon terminal is detached, so the
             //   launcher renders it (the project hook owns the presentation)
             if ($this->onServerAdvertised !== null) {
-               ($this->onServerAdvertised)($this);
+               try {
+                  ($this->onServerAdvertised)($this);
+               }
+               catch (Throwable $Throwable) {
+                  Throwables::notify($Throwable, ['origin' => 'server.advertised']);
+                  $class = $Throwable::class;
+                  $safe = Reporter::defuse($Throwable->getMessage());
+                  $this->Logger->log(
+                     error: "@\\;Unhandled exception in ServerAdvertised listener ({$class}): {$safe}@\\;"
+                  );
+               }
             }
 
             exit(0);
@@ -3735,9 +5461,22 @@ class TCP_Server_CLI implements Servers
       //   waitpid here, which could steal a worker exit and lose its refork.
       while ($this->Status !== Status::Stopping) { // @phpstan-ignore notIdentical.alwaysTrue
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+
+         // @ A signal that landed during tick() — a reload, a stop — is
+         //   handled now, not one wait later
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
+         if ($this->reloadPending || $this->Status === Status::Stopping) {
+            continue;
+         }
 
          $this->rest(500_000); // 0.5s at most
       }
@@ -3756,9 +5495,22 @@ class TCP_Server_CLI implements Servers
       //   waitpid here, which could steal a worker exit and lose its refork.
       while ($this->Status !== Status::Stopping) { // @phpstan-ignore notIdentical.alwaysTrue
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+
+         // @ A signal that landed during tick() — a reload, a stop — is
+         //   handled now, not one wait later
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
+         if ($this->reloadPending || $this->Status === Status::Stopping) {
+            continue;
+         }
 
          $this->rest(500_000); // 0.5s at most
       }
@@ -3799,16 +5551,26 @@ class TCP_Server_CLI implements Servers
       //   drop their accept registration in `pause()`.
       $Supervise = function (): int|false {
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            return false;
+         }
          $PIDs = $this->Process->Children->PIDs;
          $this->tick();
 
          // @ A signal that landed during tick() — a SIGCHLD, a stop — is
          //   handled now, not one wait later
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            return false;
+         }
 
          // ?: Monitor, or stopping
          if ($this->Mode !== Modes::Interactive || $this->Status === Status::Stopping) {
             return false;
+         }
+         // ?: A SIGUSR2 taken by the turn's last dispatch: its reload is next
+         if ($this->reloadPending) {
+            return 0;
          }
 
          // : Wait 0.5 s at most, never past the next queued refork (0 polls
@@ -4032,9 +5794,16 @@ class TCP_Server_CLI implements Servers
       while ($this->Mode === Modes::Monitor && $this->Status !== Status::Stopping) {
          // @ Dispatch pending signals (reforks, reload, shutdown, resize)
          pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Master supervision tick (node overrides)
          $this->tick();
+         pcntl_signal_dispatch();
+         if ($this->halt()) {
+            break;
+         }
 
          // @ Drain worker + master logs from the pipe
          $this->flush($Viewer);
@@ -4050,6 +5819,9 @@ class TCP_Server_CLI implements Servers
 
          // @ Redraw + throttle (~30 fps)
          $Viewer->render();
+         if ($this->reloadPending) {
+            continue;
+         }
          usleep(30000);
       }
 
@@ -4575,27 +6347,58 @@ class TCP_Server_CLI implements Servers
     */
    private function seal (#[SensitiveParameter] array $secure, null|array $hashes): null|array
    {
+      $this->sealError = '';
+
       $certificate = $secure['local_cert'] ?? null;
-      if (is_string($certificate) === false) {
+      if (is_string($certificate) === false || $certificate === '') {
+         $this->sealError = "TLS credential has no valid 'local_cert' path";
+         return null;
+      }
+      clearstatcache(true, $certificate);
+      if (is_file($certificate) === false) {
+         $this->sealError = "TLS certificate file '{$certificate}' does not exist";
          return null;
       }
       $leaf = @file_get_contents($certificate, false, null, 0, 1048577);
-      if (is_string($leaf) === false || strlen($leaf) > 1048576) {
+      if (is_string($leaf) === false) {
+         $this->sealError = "TLS certificate file '{$certificate}' is not readable";
+         return null;
+      }
+      if (strlen($leaf) > 1048576) {
+         $this->sealError = "TLS certificate file '{$certificate}' exceeds the 1 MiB limit";
          return null;
       }
 
       $key = $secure['local_pk'] ?? null;
       if ($key !== null && is_string($key) === false) {
+         $this->sealError = "TLS credential has an invalid 'local_pk' path";
          return null;
       }
-      $private = is_string($key)
-         ? @file_get_contents($key, false, null, 0, 65537)
-         : $leaf;
-      if (
-         is_string($private) === false
-         || (is_string($key) && strlen($private) > 65536)
-      ) {
-         return null;
+      // ? A sealed combined PEM stores `local_pk === local_cert` so PHP's
+      //   merging `stream_context_set_options()` overwrites any prior split key.
+      //   When re-sealing that inherited artifact against a combined-PEM hash
+      //   (`key === null`), treat it as combined rather than a separate key file.
+      if ($key === $certificate && ($hashes === null || $hashes['key'] === null)) {
+         $key = null;
+      }
+      if (is_string($key)) {
+         clearstatcache(true, $key);
+         if (is_file($key) === false) {
+            $this->sealError = "TLS private key file '{$key}' does not exist";
+            return null;
+         }
+         $private = @file_get_contents($key, false, null, 0, 65537);
+         if (is_string($private) === false) {
+            $this->sealError = "TLS private key file '{$key}' is not readable";
+            return null;
+         }
+         if (strlen($private) > 65536) {
+            $this->sealError = "TLS private key file '{$key}' exceeds the 64 KiB limit";
+            return null;
+         }
+      }
+      else {
+         $private = $leaf;
       }
       if (
          $hashes !== null
@@ -4605,6 +6408,7 @@ class TCP_Server_CLI implements Servers
             || (is_string($key) === false && $hashes['key'] !== null)
          )
       ) {
+         $this->sealError = 'TLS credential content did not match the expected hash';
          return null;
       }
 
@@ -4612,93 +6416,256 @@ class TCP_Server_CLI implements Servers
       $pair = is_string($passphrase) && $passphrase !== ''
          ? [$private, $passphrase]
          : $private;
-      if (openssl_x509_check_private_key($leaf, $pair) === false) {
+      if (@openssl_x509_check_private_key($leaf, $pair) === false) {
+         $this->sealError = "TLS certificate '{$certificate}' does not match its private key";
          return null;
       }
 
-      $owner = posix_getpid();
-      try {
-         $this->sweep();
-         $directory = rtrim(sys_get_temp_dir(), '/')
-            . '/bootgly-tls-' . $owner . '-' . bin2hex(random_bytes(16));
-      }
-      catch (Throwable) {
-         return null;
-      }
-      if (mkdir($directory, 0700) === false) {
-         return null;
-      }
-
-      $files = ["{$directory}/certificate.pem"];
-      $Handles = [];
-      $CertificateHandle = $this->persist($files[0], $leaf);
-      if (is_resource($CertificateHandle) === false) {
-         $this->release(['directory' => $directory, 'files' => $files, 'handles' => [], 'owner' => $owner]);
-         return null;
-      }
-      $Handles[] = $CertificateHandle;
-      $sealed = $secure;
-      $sealed['local_cert'] = $files[0];
-
-      if (is_string($key)) {
-         $files[] = "{$directory}/private-key.pem";
-         $KeyHandle = $this->persist($files[1], $private);
-         if (is_resource($KeyHandle) === false) {
-            $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
-            return null;
+      // ? Validate client verification CA options before creating a temporary
+      //   copy so a deleted `cafile` or `capath` reports its exact path instead
+      //   of blaming temporary directories.
+      if (array_key_exists('verify_peer', $secure) === false || ! empty($secure['verify_peer'])) {
+         if (array_key_exists('cafile', $secure) && $secure['cafile'] !== null) {
+            $cafile = $secure['cafile'] instanceof Stringable
+               ? (string) $secure['cafile']
+               : (is_string($secure['cafile']) ? $secure['cafile'] : '');
+            if ($cafile === '') {
+               $this->sealError = 'TLS CA file path must be a non-empty string';
+               return null;
+            }
+            if (str_contains($cafile, '://')) {
+               $this->sealError = 'TLS CA file must be a local filesystem path';
+               return null;
+            }
+            clearstatcache(true, $cafile);
+            if (is_file($cafile) === false) {
+               $this->sealError = "TLS CA file '{$cafile}' does not exist";
+               return null;
+            }
+            $caPEM = @file_get_contents($cafile, false, null, 0, 1048577);
+            if (is_string($caPEM) === false) {
+               $this->sealError = "TLS CA file '{$cafile}' is not readable";
+               return null;
+            }
+            if (@openssl_x509_read($caPEM) === false) {
+               $this->sealError = "TLS CA file '{$cafile}' is not a valid PEM certificate";
+               return null;
+            }
          }
-         $Handles[] = $KeyHandle;
-         $sealed['local_pk'] = $files[1];
-      }
-      else {
-         // ! Always write `local_pk` explicitly for combined PEMs so swapping
-         //   from split `(local_cert, local_pk)` overwrites any stale `local_pk`
-         //   retained by PHP's merging `stream_context_set_options()`.
-         $sealed['local_pk'] = $files[0];
+         if (array_key_exists('capath', $secure) && $secure['capath'] !== null) {
+            $capath = $secure['capath'] instanceof Stringable
+               ? (string) $secure['capath']
+               : (is_string($secure['capath']) ? $secure['capath'] : '');
+            if ($capath === '') {
+               $this->sealError = 'TLS CA directory path must be a non-empty string';
+               return null;
+            }
+            if (str_contains($capath, '://')) {
+               $this->sealError = 'TLS CA directory must be a local filesystem path';
+               return null;
+            }
+            clearstatcache(true, $capath);
+            if (is_dir($capath) === false) {
+               $this->sealError = "TLS CA directory '{$capath}' does not exist";
+               return null;
+            }
+            if (is_readable($capath) === false) {
+               $this->sealError = "TLS CA directory '{$capath}' is not readable";
+               return null;
+            }
+         }
       }
 
-      if (chmod($directory, 0500) === false || $this->probe($sealed, $leaf) === false) {
-         $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
+      $credential = $this->place($leaf, is_string($key) ? $private : null);
+      if ($credential === null) {
+         return null;
+      }
+
+      $sealed = $secure;
+      $sealed['local_cert'] = $credential['files'][0];
+      // ! Always write `local_pk` explicitly for combined PEMs so swapping
+      //   from split `(local_cert, local_pk)` overwrites any stale `local_pk`
+      //   retained by PHP's merging `stream_context_set_options()`.
+      $sealed['local_pk'] = $credential['files'][1] ?? $credential['files'][0];
+
+      if ($this->probe($sealed, $leaf) === false) {
+         $this->release($credential);
+         $this->sealError = $this->probeError !== ''
+            ? "OpenSSL handshake probe failed: {$this->probeError}"
+            : 'OpenSSL handshake probe failed (check certificate, ciphers, or client verification options)';
          return null;
       }
 
       return [
          'secure' => $sealed,
          'leaf' => $leaf,
-         'credential' => [
+         'credential' => $credential
+      ];
+   }
+
+   /**
+    * Write one private TLS credential copy in the first temporary directory
+    * that accepts it whole and allows locking the directory to mode `0500`.
+    *
+    * @return null|array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}
+    */
+   private function place (#[SensitiveParameter] string $leaf, #[SensitiveParameter] null|string $private): null|array
+   {
+      $this->sealError = '';
+      $owner = posix_getpid();
+      $ticks = Preflight::tick($owner);
+      $prefix = $ticks !== null
+         ? "bootgly-tls-{$owner}-{$ticks}"
+         : "bootgly-tls-{$owner}";
+      try {
+         $this->sweep();
+         $token = bin2hex(random_bytes(16));
+      }
+      catch (Throwable) {
+         return null;
+      }
+
+      $contents = ['certificate.pem' => $leaf];
+      if ($private !== null) {
+         $contents['private-key.pem'] = $private;
+      }
+
+      $shelves = static::shelve();
+      foreach ($shelves as $base) {
+         $directory = "{$base}/{$prefix}-{$token}";
+         if (@mkdir($directory, 0700) === false) {
+            continue;
+         }
+
+         $files = [];
+         $Handles = [];
+         foreach ($contents as $name => $content) {
+            $file = "{$directory}/{$name}";
+            $files[] = $file;
+            $Handle = $this->persist($file, $content);
+            if (is_resource($Handle) === false) {
+               // ? Directory full or unwritable: clean up and try the next candidate
+               $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
+               continue 2;
+            }
+            $Handles[] = $Handle;
+         }
+
+         if (@chmod($directory, 0500) === false) {
+            $this->release(['directory' => $directory, 'files' => $files, 'handles' => $Handles, 'owner' => $owner]);
+            continue;
+         }
+
+         return [
             'directory' => $directory,
             'files' => $files,
             'handles' => $Handles,
             'owner' => $owner
-         ]
-      ];
+         ];
+      }
+
+      $tried = implode(', ', $shelves);
+      $this->sealError = "could not store private TLS credential copy in any temporary directory (tried: {$tried})";
+
+      return null;
    }
 
-   /** Remove private credential artifacts left by dead local processes. */
+   /**
+    * Temporary directories eligible for private credential copies and reload
+    * handoff relays: the configured temporary directory first, falling back to
+    * `/dev/shm` when the first is full, unwritable or unusable.
+    *
+    * @return array<int,string>
+    */
+   protected static function shelve (): array
+   {
+      $candidates = [];
+      foreach ([rtrim(sys_get_temp_dir(), '/'), '/dev/shm'] as $directory) {
+         if ($directory !== '' && in_array($directory, $candidates, true) === false) {
+            $candidates[] = $directory;
+         }
+      }
+
+      // :
+      return $candidates;
+   }
+
+   /** Release every private credential artifact retained by this process. */
+   private function vacate (): void
+   {
+      $released = [];
+      foreach ($this->credentials as $artifact) {
+         if (isSet($released[$artifact['directory']])) {
+            continue;
+         }
+         $released[$artifact['directory']] = true;
+         $this->release($artifact);
+      }
+      $this->credentials = [];
+      if (
+         $this->credential !== null
+         && isSet($released[$this->credential['directory']]) === false
+      ) {
+         $this->release($this->credential);
+      }
+      $this->credential = null;
+   }
+
+   /** Remove private credential artifacts left by dead or PID-reused local processes. */
    private function sweep (): void
    {
-      $base = rtrim(sys_get_temp_dir(), '/') . '/';
-      foreach (glob("{$base}bootgly-tls-*") ?: [] as $directory) {
+      $activeDirs = [];
+      if ($this->credential !== null) {
+         $activeDirs[$this->credential['directory']] = true;
+      }
+      foreach ($this->credentials as $artifact) {
+         $activeDirs[$artifact['directory']] = true;
+      }
+
+      $directories = [];
+      foreach (static::shelve() as $base) {
+         foreach (glob("{$base}/bootgly-tls-*") ?: [] as $directory) {
+            $directories[] = $directory;
+         }
+      }
+      $uid = posix_getuid();
+      foreach ($directories as $directory) {
+         if (isSet($activeDirs[$directory])) {
+            continue;
+         }
          $name = basename($directory);
          if (
-            preg_match('/^bootgly-tls-(\d+)-[a-f0-9]{32}$/', $name, $matches) !== 1
+            preg_match('/^bootgly-tls-(\d+)(?:-(\d+))?-[a-f0-9]{32}$/D', $name, $matches) !== 1
             || is_link($directory)
             || is_dir($directory) === false
          ) {
             continue;
          }
          $metadata = @lstat($directory);
-         if (is_array($metadata) === false || $metadata['uid'] !== posix_getuid()) {
+         if (is_array($metadata) === false || (int) $metadata['uid'] !== $uid) {
             continue;
          }
 
          $PID = (int) $matches[1];
-         $status = @file_get_contents("/proc/{$PID}/status", false, null, 0, 4097);
-         if (
-            (is_string($status) && preg_match('/^State:\s+Z/m', $status) !== 1)
-            || (is_string($status) === false && posix_kill($PID, 0))
-         ) {
-            continue;
+         if (isSet($matches[2])) {
+            $liveTicks = Preflight::tick($PID);
+            if ($liveTicks !== null) {
+               if ($liveTicks === (int) $matches[2]) {
+                  continue;
+               }
+            }
+            else {
+               $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+               if (Preflight::check($PID, $artifactTime)) {
+                  continue;
+               }
+            }
+         }
+         else {
+            $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
+            if (Preflight::check($PID, $artifactTime)) {
+               continue;
+            }
          }
 
          $entries = @scandir($directory);
@@ -4715,9 +6682,56 @@ class TCP_Server_CLI implements Servers
                $safe = false;
                break;
             }
-            $files[] = "{$directory}/{$entry}";
+            $file = "{$directory}/{$entry}";
+            $fileStat = @lstat($file);
+            if (
+               is_array($fileStat) === false
+               || ((int) $fileStat['mode'] & 0170000) !== 0100000
+               || (int) $fileStat['uid'] !== $uid
+            ) {
+               $safe = false;
+               break;
+            }
+            $files[] = $file;
          }
          if ($safe === false) {
+            continue;
+         }
+
+         // ? Cross-PID-namespace / shared-`/tmp` protection: live owners hold a
+         //   shared `flock(LOCK_SH)` on their open key copy descriptors. Probe
+         //   each regular file with `LOCK_EX | LOCK_NB` before mutating mode or
+         //   unlinking so another container's live keys are never swept.
+         $locked = false;
+         foreach ($files as $file) {
+            $Probe = @fopen($file, 'rb');
+            if ($Probe === false) {
+               $locked = true;
+               break;
+            }
+            $probeStat = @fstat($Probe);
+            clearstatcache(true, $file);
+            $afterStat = @lstat($file);
+            if (
+               is_array($probeStat) === false
+               || is_array($afterStat) === false
+               || ((int) $probeStat['mode'] & 0170000) !== 0100000
+               || $probeStat['dev'] !== $afterStat['dev']
+               || $probeStat['ino'] !== $afterStat['ino']
+            ) {
+               fclose($Probe);
+               $locked = true;
+               break;
+            }
+            if (@flock($Probe, LOCK_EX | LOCK_NB) === false) {
+               fclose($Probe);
+               $locked = true;
+               break;
+            }
+            @flock($Probe, LOCK_UN);
+            fclose($Probe);
+         }
+         if ($locked) {
             continue;
          }
 
@@ -4727,6 +6741,10 @@ class TCP_Server_CLI implements Servers
          }
          @rmdir($directory);
       }
+
+      // @ Reclaim abandoned preflight private directories left by dead or
+      //   PID-reused masters.
+      Preflight::sweep(static::shelve());
    }
 
    /**
@@ -4749,31 +6767,43 @@ class TCP_Server_CLI implements Servers
          return false;
       }
 
+      // ! Hold a non-blocking shared lock from creation through read handoff so
+      //   another process in a different PID namespace sharing `/tmp` never
+      //   observes an unlocked window on a live key copy.
+      @flock($Handle, LOCK_SH | LOCK_NB);
+
       $complete = false;
+      $Read = false;
       try {
          $length = strlen($contents);
          $offset = 0;
          while ($offset < $length) {
-            $written = fwrite($Handle, substr($contents, $offset));
+            $written = @fwrite($Handle, substr($contents, $offset));
             if ($written === false || $written === 0) {
                break;
             }
             $offset += $written;
          }
          $complete = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+            && @fflush($Handle)
+            && (!function_exists('fsync') || @fsync($Handle));
+         if ($complete) {
+            $Read = @fopen($file, 'rb');
+            if (is_resource($Read)) {
+               @flock($Read, LOCK_SH | LOCK_NB);
+            }
+         }
       }
       finally {
          fclose($Handle);
       }
 
-      if ($complete === false) {
+      if ($complete === false || is_resource($Read) === false) {
          @unlink($file);
          return false;
       }
 
-      return @fopen($file, 'rb');
+      return $Read;
    }
 
    /**
@@ -4810,17 +6840,40 @@ class TCP_Server_CLI implements Servers
     *
     * @param array<string,mixed> $secure
     */
-   private function probe (#[SensitiveParameter] array $secure, string $certificate): bool
+   private function probe (
+      #[SensitiveParameter] array $secure,
+      string $certificate,
+      null|string $serverName = null
+   ): bool
    {
+      $this->probeError = '';
+      while (openssl_error_string() !== false) {
+      }
+      $captured = '';
+      $Capture = static function (int $severity, string $message) use (&$captured): bool {
+         if ($captured === '' && $message !== '') {
+            $captured = $message;
+         }
+
+         return true;
+      };
+
+      // ? Only tolerate server-side peer verification failure when `verify_peer`
+      //   is actually enabled. `peer_fingerprint` alone with `verify_peer => false`
+      //   never asks clients for a certificate and would refuse every client.
+      $verifiesPeer = ! empty($secure['verify_peer']);
       $ServerContext = stream_context_create(['ssl' => $secure]);
-      $ClientContext = stream_context_create([
-         'ssl' => [
-            'verify_peer' => false,
-            'verify_peer_name' => false,
-            'allow_self_signed' => true,
-            'capture_peer_cert' => true
-         ]
-      ]);
+      $clientSSL = [
+         'verify_peer' => false,
+         'verify_peer_name' => false,
+         'allow_self_signed' => true,
+         'capture_peer_cert' => true,
+         'SNI_enabled' => $serverName !== null
+      ];
+      if ($serverName !== null) {
+         $clientSSL['peer_name'] = $serverName;
+      }
+      $ClientContext = stream_context_create(['ssl' => $clientSSL]);
       $Listener = @stream_socket_server(
          'tcp://127.0.0.1:0',
          $code,
@@ -4829,6 +6882,7 @@ class TCP_Server_CLI implements Servers
          $ServerContext
       );
       if ($Listener === false) {
+         $this->probeError = (string) $message;
          return false;
       }
 
@@ -4857,34 +6911,62 @@ class TCP_Server_CLI implements Servers
 
          $served = 0;
          $connected = 0;
+         $serverHalfClosed = false;
          $deadline = microtime(true) + 2.0;
          while (microtime(true) < $deadline) {
-            if ($served !== true) {
-               $served = @stream_socket_enable_crypto(
-                  $Server,
-                  true,
-                  STREAM_CRYPTO_METHOD_TLS_SERVER
-               );
+            if ($served === 0) {
+               set_error_handler($Capture);
+               try {
+                  $served = stream_socket_enable_crypto(
+                     $Server,
+                     true,
+                     STREAM_CRYPTO_METHOD_TLS_SERVER
+                  );
+               }
+               finally {
+                  restore_error_handler();
+               }
                if ($served === false) {
-                  return false;
+                  // ? Without client verification, any server handshake error is
+                  //   fatal. With client verification (`verify_peer` /
+                  //   `peer_fingerprint`), OpenSSL still enforces server-side
+                  //   `cafile`/`capath`/key/ciphers BEFORE sending ServerHello;
+                  //   the anonymous probe client is refused only AFTER the
+                  //   server presented its certificate. Half-close server writes
+                  //   (TCP FIN, never RST) so an early setup failure wakes the
+                  //   client with EOF immediately without discarding queued bytes.
+                  if ($verifiesPeer === false) {
+                     $this->probeError = self::explain($captured);
+                     return false;
+                  }
+                  if ($serverHalfClosed === false) {
+                     $serverHalfClosed = true;
+                     @stream_socket_shutdown($Server, STREAM_SHUT_WR);
+                  }
                }
             }
-            if ($connected !== true) {
+            if ($connected === 0) {
                $connected = @stream_socket_enable_crypto(
                   $Client,
                   true,
                   STREAM_CRYPTO_METHOD_TLS_CLIENT
                );
                if ($connected === false) {
+                  $this->probeError = self::explain($captured);
                   return false;
                }
             }
-            if ($served === true && $connected === true) {
+            if ($connected === true && ($served === true || ($verifiesPeer && $served === false))) {
                break;
             }
             usleep(1000);
          }
-         if ($served !== true || $connected !== true) {
+         if (
+            $connected !== true
+            || ($verifiesPeer === false && $served !== true)
+            || ($verifiesPeer && $served === 0)
+         ) {
+            $this->probeError = self::explain($captured);
             return false;
          }
 
@@ -4901,6 +6983,19 @@ class TCP_Server_CLI implements Servers
          is_resource($Server) && fclose($Server);
          is_resource($Client) && fclose($Client);
       }
+   }
+
+   /** Resolve the captured stream warning or most recent OpenSSL error string. */
+   private static function explain (string $captured): string
+   {
+      if ($captured !== '') {
+         return $captured;
+      }
+
+      $sslErr = openssl_error_string();
+
+      // :
+      return is_string($sslErr) ? $sslErr : '';
    }
 
    public function close (): bool
@@ -5067,8 +7162,31 @@ class TCP_Server_CLI implements Servers
 
       return true;
    }
+   /**
+    * Execute a deferred master stop recorded by `handle()` from plain loop
+    * context — outside `pcntl_signal_dispatch()`'s all-signal mask, after any
+    * queued SIGINT or second SIGTERM in `PCNTL_G` has already been drained.
+    */
+   private function halt (): bool
+   {
+      if ($this->stopPending === 0) {
+         return false;
+      }
+
+      $pending = $this->stopPending;
+      $this->stopPending = 0;
+      $this->graceful = $pending === 1;
+      $this->stop();
+
+      return true;
+   }
+
    public function stop (): void
    {
+      $graceful = $this->graceful;
+      $this->graceful = false;
+      $this->stopPending = 0;
+
       // # Hook — the server is stopping (master only, before teardown). Set by
       //   the node `on(Events::ServerStopped, ...)`.
       if ($this->onServerStopped !== null && $this->Process->level === 'master') {
@@ -5097,9 +7215,32 @@ class TCP_Server_CLI implements Servers
             $children = (string) count($this->Process->Children->PIDs);
             $retirees = count($this->Process->Children->retirees);
             $retiring = $retirees > 0 ? " and {$retirees} retiring" : '';
-            $this->Logger->log(critical: "Stopping {$children} worker(s){$retiring}...@\\;");
+            $budget = ($graceful && $this->Mode !== Modes::Test) ? max(0, self::$stopTimeout) : 0;
+            $draining = $budget > 0 && ($this->Process->Children->PIDs !== [] || $this->Process->Children->retirees !== []);
+            $this->Logger->log(
+               critical: $draining
+                  ? "Stopping {$children} worker(s){$retiring} (draining up to {$budget}s)...@\\;"
+                  : "Stopping {$children} worker(s){$retiring}...@\\;"
+            );
 
-            $this->Process->Children->terminate();
+            // @ Close the master's listening sockets BEFORE draining workers so
+            //   no new connection is accepted into an orphaned backlog queue
+            //   while workers finish their in-flight requests (each worker
+            //   closes its own listener upon receiving SIGTERM).
+            if ($draining) {
+               foreach ($this->Listeners as $Listener) {
+                  fclose($Listener);
+               }
+               $this->Listeners = [];
+               $this->pool = [];
+
+               $this->finish($budget);
+            }
+            else {
+               // @ Fast stop: SIGINT ends workers immediately without entering
+               //   their first-SIGTERM graceful drain.
+               $this->Process->Children->terminate(signal: SIGINT);
+            }
 
             // @ The supervision state of the stopped workers (a Test-mode
             //   master lives on)
@@ -5130,6 +7271,10 @@ class TCP_Server_CLI implements Servers
 
             // @ The node's own state of the stopped workers
             $this->conclude();
+
+            // @ Release master's private TLS copies and sweep dead-worker leftovers
+            $this->vacate();
+            $this->sweep();
 
             // ? Test servers share the process with the native suite runner.
             //   Stopping one must return control instead of terminating every
@@ -5164,6 +7309,113 @@ class TCP_Server_CLI implements Servers
             // : A recycle tells the master it retired on purpose
             exit(self::$recycling ? self::RECYCLE : 0);
       }
+   }
+
+   /**
+    * Gracefully drain every worker (serving and retiring) on SIGTERM for up to
+    * `$timeout` seconds by sending SIGTERM, reaping workers as they finish, and
+    * cutting the wait short immediately when a second SIGTERM, SIGINT, SIGHUP,
+    * or SIGQUIT arrives. Stragglers past the budget (or after an interruption)
+    * receive a fast SIGINT followed by SIGKILL 2 s later.
+    */
+   private function finish (int $timeout): void
+   {
+      $this->interrupted = false;
+
+      /** @var array<int,int> $PIDs PID => PID */
+      $PIDs = [];
+      foreach ($this->Process->Children->PIDs as $PID) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($this->Process->Children->retirees as $PID => $_) {
+         $PIDs[$PID] = $PID;
+      }
+      if ($PIDs === []) {
+         return;
+      }
+
+      // @ Reap any worker that already left (e.g. idle worker stopped by a
+      //   process-group SIGTERM) before sending SIGTERM to the survivors
+      foreach ($PIDs as $PID) {
+         $result = pcntl_waitpid($PID, $status, WNOHANG);
+         if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+            unset($PIDs[$PID]);
+            $this->Process->Children->remove($PID);
+         }
+      }
+      if ($PIDs === []) {
+         return;
+      }
+
+      // @ Ask every surviving worker to drain via SIGTERM (never SIGQUIT:
+      //   during PHP shutdown `zend_signal_deactivate()` unblocks SIGQUIT and
+      //   re-raises it under `SIG_DFL`, producing a core dump whenever an idle
+      //   worker already entered `exit()` from a process-group SIGTERM; SIGTERM
+      //   never dumps core and on a live worker enters the bounded drain
+      //   idempotently).
+      foreach ($PIDs as $PID) {
+         @posix_kill($PID, SIGTERM);
+      }
+
+      $deadline = (int) hrtime(true) + $timeout * 1_000_000_000;
+      $hasWait = function_exists('pcntl_sigtimedwait');
+      $Signals = [...self::RELOAD_STOPS, SIGCHLD];
+      $PreviousMask = [];
+      if ($hasWait) {
+         pcntl_sigprocmask(SIG_BLOCK, $Signals, $PreviousMask);
+         // ! Drain any stop signal that PHP's C handler moved into `PCNTL_G`
+         //   right before `SIG_BLOCK` (e.g. during `onServerStopped`)
+         pcntl_signal_dispatch();
+      }
+
+      try {
+         // @@ Reap workers as they leave; a second SIGTERM or SIGINT/SIGHUP/SIGQUIT escalates immediately
+         while (true) {
+            foreach ($PIDs as $PID) {
+               $result = pcntl_waitpid($PID, $status, WNOHANG);
+               if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+                  unset($PIDs[$PID]);
+                  $this->Process->Children->remove($PID);
+               }
+            }
+            if ($PIDs === []) {
+               return;
+            }
+            if ($this->interrupted) { // @phpstan-ignore if.alwaysFalse (handle() sets $interrupted during pcntl_signal_dispatch())
+               $this->Logger->log(warning: 'Graceful stop interrupted; stopping remaining worker(s) immediately...@\;');
+               break;
+            }
+
+            $remaining = $deadline - (int) hrtime(true);
+            if ($remaining <= 0) {
+               break;
+            }
+
+            $slice = min(50_000_000, $remaining);
+            if ($hasWait) {
+               $Info = [];
+               $caught = @pcntl_sigtimedwait($Signals, $Info, 0, $slice);
+               if (in_array($caught, self::RELOAD_STOPS, true)) {
+                  $this->Logger->log(warning: 'Graceful stop interrupted; stopping remaining worker(s) immediately...@\;');
+                  break;
+               }
+            }
+            else {
+               usleep(max(1, intdiv($slice, 1_000)));
+               pcntl_signal_dispatch();
+            }
+         }
+      }
+      finally {
+         if ($hasWait) {
+            pcntl_sigprocmask(SIG_SETMASK, $PreviousMask);
+         }
+      }
+
+      // @ Remaining workers (budget expired or interrupted): fast SIGINT
+      //   (always stops immediately), then SIGKILL 2 s later so worst-case
+      //   teardown stays under docker stop's 10 s.
+      $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
    }
 
    /**
@@ -5316,16 +7568,53 @@ class TCP_Server_CLI implements Servers
       if ($this->Process->level !== 'child') {
          return;
       }
-      // ? Already draining — a reload that finds a recycle running waits for
-      //   this worker as well: its next tick hands back what a reload does
+      $limit = $this->drainBudget > 0 ? $this->drainBudget : self::$drainTimeout;
+      $this->drainBudget = 0;
+      $deadline = (int) hrtime(true) + $limit * 1_000_000_000;
+
+      // ? Already draining — a reload or group SIGTERM that finds a drain
+      //   running switches it to eager idle-shedding, tightens its deadline if
+      //   the new budget is shorter, and upgrades a 1 s recycle timer to
+      //   `DRAIN_INTERVAL` (250 ms) with an immediate deferred pass.
       if ($this->Status === Status::Stopping) {
+         $upgraded = $this->reloading === false;
          $this->reloading = true;
+         if ($this->drainDeadline === 0 || $deadline < $this->drainDeadline) {
+            $this->drainDeadline = $deadline;
+         }
+         if (isSet(self::$Event)) {
+            if ((count(Connections::$Connections) === 0 && $this->linger() === false) || hrtime(true) >= $this->drainDeadline) {
+               $this->DrainPass = null;
+               self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
+
+               return;
+            }
+            if ($upgraded && $this->DrainPass !== null) {
+               $Loop = self::$Event;
+               if ($this->drainTimer > 0) {
+                  $Loop->cancel($this->drainTimer);
+                  $this->drainTimer = 0;
+               }
+               $Loop->defer((int) hrtime(true), $this->DrainPass);
+               if ($Loop instanceof Repeating) {
+                  $this->drainTimer = $Loop->repeat(self::DRAIN_INTERVAL, $this->DrainPass);
+               }
+            }
+         }
+
+         return;
+      }
+
+      // ? Not yet in the event loop (signal arrived before work() set `$Event`)
+      if (isSet(self::$Event) === false) {
+         $this->stop();
 
          return;
       }
 
       $this->Status = Status::Stopping;
       $this->reloading = self::$recycling === false;
+      $this->drainDeadline = $deadline;
       self::$draining = true;
 
       // @ A recycle (`count()` raised it) says why, once, and tells the master
@@ -5378,16 +7667,16 @@ class TCP_Server_CLI implements Servers
       }
 
       // ? Already idle — break the loop at once (the common lightly-loaded case).
-      if (count(Connections::$Connections) === 0) {
+      if (count(Connections::$Connections) === 0 && $this->linger() === false) {
          self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          return;
       }
 
       // @@ Otherwise poll (on the worker's timer owner): break the loop once the
-      //    in-flight connections have drained or the budget expires. Breaking
-      //    the loop returns from work() → stop() → the forked child exits.
-      $deadline = (int) hrtime(true) + self::$drainTimeout * 1_000_000_000;
-      $Pass = function () use ($deadline): void {
+      //    in-flight connections and lingering cleanups have drained or the
+      //    budget expires. Breaking the loop returns from work() → stop() → the
+      //    forked child exits.
+      $Pass = function (): void {
          try {
             // @ A resident session established since leaves too
             $this->dismiss();
@@ -5399,23 +7688,27 @@ class TCP_Server_CLI implements Servers
             Throwables::notify($Throwable, ['origin' => 'worker.drain', 'phase' => 'tick']);
          }
 
-         if (count(Connections::$Connections) === 0 || hrtime(true) >= $deadline) {
+         if ((count(Connections::$Connections) === 0 && $this->linger() === false) || hrtime(true) >= $this->drainDeadline) {
+            $this->DrainPass = null;
             self::$Event->loop = false; // @phpstan-ignore-line (property on the loop implementations)
          }
       };
 
       // ? A reload: on the loop's next turn, then every `DRAIN_INTERVAL`
+      $this->DrainPass = $Pass;
       $Loop = self::$Event;
       if ($this->reloading) {
          $Loop->defer((int) hrtime(true), $Pass);
          if ($Loop instanceof Repeating) {
-            $Loop->repeat(self::DRAIN_INTERVAL, $Pass);
+            $this->drainTimer = $Loop->repeat(self::DRAIN_INTERVAL, $Pass);
 
             return;
          }
       }
 
+      $this->lastTimer = 0;
       $this->repeat(1, $Pass);
+      $this->drainTimer = $this->lastTimer;
    }
    /**
     * Tell every resident protocol unit on this worker's connections (a
@@ -5457,7 +7750,7 @@ class TCP_Server_CLI implements Servers
    {
       $Loop = self::$Event;
       if ($Loop instanceof Repeating) {
-         $Loop->repeat((float) $interval, $Task);
+         $this->lastTimer = $Loop->repeat((float) $interval, $Task);
 
          return;
       }
@@ -5476,6 +7769,16 @@ class TCP_Server_CLI implements Servers
    protected function shed (): void
    {
       // ...
+   }
+   /**
+    * Check whether this worker still has detached work ending after its
+    * connections closed (e.g. evicted deferrals finishing their `finally`
+    * blocks during the grace window). A drain waits while this returns true,
+    * still bounded by `drainDeadline`.
+    */
+   protected function linger (): bool
+   {
+      return false;
    }
    /**
     * Close, on a reload, the connections that never said a word: nothing was
@@ -5704,31 +8007,67 @@ class TCP_Server_CLI implements Servers
          return false;
       }
       $master = posix_getpid();
-      $prefix = substr($token, 0, 16);
-      $directory = sys_get_temp_dir() . "/bootgly-reload-{$master}-{$prefix}";
-      if (mkdir($directory, 0700) === false) {
-         return false;
+      $prefix = substr($token, 0, 8);
+      $shelves = static::shelve();
+      $directory = '';
+      $path = '';
+      $Relay = false;
+      $tooLong = [];
+      foreach ($shelves as $base) {
+         $candidateDir = "{$base}/bootgly-reload-{$master}-{$prefix}";
+         $candidatePath = "{$candidateDir}/s";
+         if (strlen($candidatePath) > self::RELOAD_HANDOFF_MAX_PATH) {
+            $tooLong[] = $base;
+            continue;
+         }
+         if (@mkdir($candidateDir, 0700) === false) {
+            continue;
+         }
+         if (@chmod($candidateDir, 0700) === false) {
+            @rmdir($candidateDir);
+            continue;
+         }
+         $code = 0;
+         $message = '';
+         $Bound = @stream_socket_server(
+            "unix://{$candidatePath}",
+            $code,
+            $message,
+            STREAM_SERVER_BIND | STREAM_SERVER_LISTEN
+         );
+         if ($Bound === false || @chmod($candidatePath, 0600) === false) {
+            is_resource($Bound) && fclose($Bound);
+            @unlink($candidatePath);
+            @rmdir($candidateDir);
+            continue;
+         }
+
+         $directory = $candidateDir;
+         $path = $candidatePath;
+         $Relay = $Bound;
+         break;
       }
-      if (chmod($directory, 0700) === false) {
-         @rmdir($directory);
-         return false;
-      }
-      $path = "{$directory}/handoff.sock";
-      $code = 0;
-      $message = '';
-      $Relay = @stream_socket_server(
-         "unix://{$path}",
-         $code,
-         $message,
-         STREAM_SERVER_BIND | STREAM_SERVER_LISTEN
-      );
-      if ($Relay === false || chmod($path, 0600) === false) {
-         is_resource($Relay) && fclose($Relay);
-         @unlink($path);
-         @rmdir($directory);
+
+      if ($Relay === false) {
+         if ($tooLong !== [] && count($tooLong) === count($shelves)) {
+            $maxPath = self::RELOAD_HANDOFF_MAX_PATH;
+            $tried = implode(', ', $tooLong);
+            $this->Logger->log(
+               error: "@\\;The listener handoff socket path in '{$tried}' exceeds the {$maxPath}-byte UNIX socket limit; set a shorter TMPDIR.@\\;"
+            );
+         }
 
          return false;
       }
+
+      $artifacts = [];
+      foreach ($this->credentials as $Entry) {
+         $artifacts[] = $Entry['directory'];
+      }
+      if ($this->credential !== null) {
+         $artifacts[] = $this->credential['directory'];
+      }
+      $artifacts = array_values(array_unique($artifacts));
 
       // ! `@`: a refused fork must abort the reload (the service stays
       //   intact), not become an ErrorException that ends the master
@@ -5742,6 +8081,8 @@ class TCP_Server_CLI implements Servers
       }
       if ($PID > 0) {
          fclose($Relay);
+         $this->relayPID = $PID;
+         $this->relayPath = $path;
          putenv(self::RELOAD_HANDOFF_PATH . '=' . $path);
          putenv(self::RELOAD_HANDOFF_TOKEN . '=' . $token);
          putenv(self::RELOAD_HANDOFF_PID . '=' . $PID);
@@ -5881,11 +8222,15 @@ class TCP_Server_CLI implements Servers
             $envelope['contract'] = $contract;
             // ! Beside the contract, where an image up to 1.5.7 ignores them
             $envelope['demoted'] = $this->demoted;
+            $envelope['mask'] = self::$mask;
             $primary = $this->recall();
             $encoded = json_encode($primary);
             // ? Only what arrives as it left: an option holding an object does not
             if (is_string($encoded) && json_decode($encoded, true) === $primary) {
                $envelope['primary'] = $primary;
+            }
+            if ($artifacts !== []) {
+               $envelope['artifacts'] = $artifacts;
             }
          }
          $payload = json_encode($envelope);
@@ -5994,7 +8339,7 @@ class TCP_Server_CLI implements Servers
          return null;
       }
       if (
-         is_string($path) === false || $path === ''
+         is_string($path) === false || $path === '' || strlen($path) > self::RELOAD_HANDOFF_MAX_PATH
          || is_string($token) === false || preg_match('/^[a-f0-9]{64}$/D', $token) !== 1
          || is_string($relayPID) === false
          || preg_match('/^[1-9][0-9]*$/D', $relayPID) !== 1
@@ -6031,6 +8376,51 @@ class TCP_Server_CLI implements Servers
       $Relayed = [];
       /** @var null|array<string,mixed> $primary */
       $primary = null;
+      /** @var array<int,string> $artifacts */
+      $artifacts = [];
+      $SweepArtifacts = static function () use (&$artifacts): void {
+         foreach ($artifacts as $directory) {
+            if (
+               $directory === ''
+               || str_ends_with($directory, '/')
+               || is_link($directory)
+               || is_dir($directory) === false
+            ) {
+               continue;
+            }
+            $entries = @scandir($directory);
+            if ($entries === false) {
+               continue;
+            }
+            $files = [];
+            $safe = true;
+            foreach ($entries as $entry) {
+               if ($entry === '.' || $entry === '..') {
+                  continue;
+               }
+               if ($entry !== 'certificate.pem' && $entry !== 'private-key.pem') {
+                  $safe = false;
+                  break;
+               }
+               $file = "{$directory}/{$entry}";
+               if (is_link($file)) {
+                  $safe = false;
+                  break;
+               }
+               $files[] = $file;
+            }
+            if ($safe === false) {
+               continue;
+            }
+            @chmod($directory, 0700);
+            foreach ($files as $file) {
+               @chmod($file, 0600);
+               @unlink($file);
+            }
+            @rmdir($directory);
+         }
+         $artifacts = [];
+      };
       $maxBatches = intdiv(
          self::RELOAD_HANDOFF_MAX_RESOURCES + self::RELOAD_HANDOFF_BATCH_SIZE - 1,
          self::RELOAD_HANDOFF_BATCH_SIZE
@@ -6047,7 +8437,8 @@ class TCP_Server_CLI implements Servers
        * @param array<int|string,mixed> $Collected
        * @param array<int|string,mixed> $Extra
        */
-      $Abort = static function ($Channel, array $Collected, array $Extra = []): false {
+      $Abort = static function ($Channel, array $Collected, array $Extra = []) use ($SweepArtifacts): false {
+         $SweepArtifacts();
          if (is_resource($Channel)) {
             fclose($Channel);
          }
@@ -6175,6 +8566,24 @@ class TCP_Server_CLI implements Servers
             // ? An image up to 1.5.7 does not tell: a `user` on a process that is not root
             $demoted = is_array($decoded) ? ($decoded['demoted'] ?? isset($contract['user'])) : false;
             $this->demoted = $demoted === true && posix_getuid() !== 0;
+            // ? Launcher's original signal mask handed over from reload()
+            if (is_array($decoded) && isSet($decoded['mask']) && is_array($decoded['mask'])) {
+               $rtMin = defined('SIGRTMIN') ? (int) constant('SIGRTMIN') : 0;
+               $rtMax = defined('SIGRTMAX') ? (int) constant('SIGRTMAX') : 0;
+               $Restored = [];
+               foreach ($decoded['mask'] as $signal) {
+                  if (
+                     is_int($signal)
+                     && (
+                        ($signal >= 1 && $signal <= 31 && $signal !== SIGKILL && $signal !== SIGSTOP)
+                        || ($rtMin > 0 && $rtMax >= $rtMin && $signal >= $rtMin && $signal <= $rtMax)
+                     )
+                  ) {
+                     $Restored[$signal] = $signal;
+                  }
+               }
+               self::$mask = array_values($Restored);
+            }
             $served = is_array($decoded) ? ($decoded['primary'] ?? null) : null;
             if (
                is_array($served)
@@ -6183,6 +8592,48 @@ class TCP_Server_CLI implements Servers
             ) {
                /** @var array<string,mixed> $served */
                $primary = $served;
+            }
+            if (is_array($decoded) && isSet($decoded['artifacts']) && is_array($decoded['artifacts'])) {
+               $euid = posix_geteuid();
+               $selfPid = posix_getpid();
+               $selfTicks = Preflight::tick($selfPid);
+               $shelves = static::shelve();
+               $pattern = '/^bootgly-tls-' . $selfPid . '(?:-(\d+))?-[a-f0-9]{32}$/D';
+               /** @var array<string,string> $verified */
+               $verified = [];
+               foreach ($decoded['artifacts'] as $candidate) {
+                  if (
+                     is_string($candidate) === false
+                     || $candidate === ''
+                     || $candidate[0] !== '/'
+                     || str_ends_with($candidate, '/')
+                     || str_contains($candidate, "\0")
+                  ) {
+                     continue;
+                  }
+                  $name = basename($candidate);
+                  $parent = dirname($candidate);
+                  if (
+                     preg_match($pattern, $name, $artifactMatches) !== 1
+                     || (isSet($artifactMatches[1]) && $artifactMatches[1] !== '' && $selfTicks !== null && (int) $artifactMatches[1] !== $selfTicks)
+                     || $parent === '/'
+                     || $candidate !== "{$parent}/{$name}"
+                     || (realpath($parent) !== $parent && in_array($parent, $shelves, true) === false)
+                  ) {
+                     continue;
+                  }
+                  $st = @lstat($candidate);
+                  if (
+                     is_array($st) === false
+                     || ((int) $st['mode'] & 0170000) !== 0040000
+                     || (int) $st['uid'] !== $euid
+                     || ((int) $st['mode'] & 0077) !== 0
+                  ) {
+                     continue;
+                  }
+                  $verified[$candidate] = $candidate;
+               }
+               $artifacts = array_values($verified);
             }
             foreach (is_array($contract['listeners'] ?? null) ? $contract['listeners'] : [] as $index => $listener) {
                $host = is_array($listener) ? ($listener['host'] ?? null) : null;
@@ -6430,6 +8881,7 @@ class TCP_Server_CLI implements Servers
          $claimedIndex = $this->retain($former, $index === false ? null : $index, $primary, $refusal, $served);
          if ($claimedIndex === null) {
             // ! `retain()` said why. The instance ends as a stop would end it
+            $SweepArtifacts();
             if ($Former->adopt($StateLock)) {
                $this->dissolve($Former);
                $Former->clean();
@@ -6439,6 +8891,61 @@ class TCP_Server_CLI implements Servers
       }
       if ($Claimed !== null) {
          $this->Claimed = [$claimedIndex => $Claimed];
+      }
+
+      // ? When `retain()` kept a former TLS listener whose options still point
+      //   at the previous master's private artifact directory, re-seal it into
+      //   an artifact owned by this fresh image BEFORE deleting the old dirs.
+      if ($artifacts !== []) {
+         foreach ($this->resolve() as $listenerIndex => $spec) {
+            if (is_array($spec['secure']) === false) {
+               continue;
+            }
+            $certRef = is_string($spec['secure']['local_cert'] ?? null) ? $spec['secure']['local_cert'] : '';
+            $keyRef = is_string($spec['secure']['local_pk'] ?? null) ? $spec['secure']['local_pk'] : '';
+            $matchedDir = null;
+            foreach ($artifacts as $artifactDir) {
+               $prefixDir = "{$artifactDir}/";
+               if (str_starts_with($certRef, $prefixDir) || str_starts_with($keyRef, $prefixDir)) {
+                  $matchedDir = $artifactDir;
+                  break;
+               }
+            }
+            if ($matchedDir === null) {
+               continue;
+            }
+            $sealed = $this->seal($spec['secure'], null);
+            if ($sealed !== null) {
+               if (isset($this->listeners[$listenerIndex])) {
+                  $this->listeners[$listenerIndex]['secure'] = $sealed['secure'];
+               }
+               if ($listenerIndex === 0) {
+                  $this->secure = $sealed['secure'];
+                  $this->credential = $sealed['credential'];
+               }
+               $this->credentials[$listenerIndex] = $sealed['credential'];
+            }
+            else {
+               // ? Only keep the old artifact directory when the files still
+               //   exist on disk (e.g. all temp shelves became unwritable
+               //   mid-reload). If the files vanished, refuse honestly instead
+               //   of claiming the listener still answers over TLS.
+               clearstatcache(true, $certRef);
+               $keyMissing = $keyRef !== '' && is_file($keyRef) === false;
+               if ($certRef === '' || is_file($certRef) === false || $keyMissing) {
+                  $this->Logger->log(
+                     critical: '@\;Server ended by the reload: retained TLS listener lost its credential files before re-sealing.@\;'
+                  );
+                  $SweepArtifacts();
+                  if ($Former->adopt($StateLock)) {
+                     $this->dissolve($Former);
+                     $Former->clean();
+                  }
+                  exit(1);
+               }
+               $artifacts = array_values(array_diff($artifacts, [$matchedDir]));
+            }
+         }
       }
 
       // @ Take each relayed listener whose address is still served, whatever its
@@ -6503,10 +9010,73 @@ class TCP_Server_CLI implements Servers
          return $Abort($Client, $Resources, [$StateLock, ...$AllListeners]);
       }
 
+      $SweepArtifacts();
+
       $this->Listeners = $FlatListeners;
       $this->pool = $Pool;
 
       return true;
+   }
+
+   /**
+    * Block every catchable process signal across a reload transaction.
+    *
+    * @return array<int> Previous process signal mask.
+    */
+   private static function mask (): array
+   {
+      $Signals = array_values(array_diff(range(1, 31), [SIGKILL, SIGSTOP]));
+      if (defined('SIGRTMIN') && defined('SIGRTMAX')) {
+         /** @var int $RTMin */
+         $RTMin = constant('SIGRTMIN');
+         /** @var int $RTMax */
+         $RTMax = constant('SIGRTMAX');
+         $Signals = array_merge($Signals, range($RTMin, $RTMax));
+      }
+      $PreviousSignals = [];
+      pcntl_sigprocmask(SIG_BLOCK, $Signals, $PreviousSignals);
+
+      return $PreviousSignals;
+   }
+
+   /**
+    * Restore a signal mask captured by `mask()`.
+    *
+    * @param array<int> $Signals Previous process signal mask.
+    */
+   private static function unmask (array $Signals): void
+   {
+      pcntl_sigprocmask(SIG_SETMASK, $Signals);
+   }
+
+   /**
+    * Tear down an established reload relay when a pending stop cancels the
+    * reload before `pcntl_exec()`.
+    */
+   private function cancel (): void
+   {
+      foreach ([
+         self::RELOAD_HANDOFF_PATH,
+         self::RELOAD_HANDOFF_TOKEN,
+         self::RELOAD_HANDOFF_PID
+      ] as $name) {
+         putenv($name);
+      }
+
+      if ($this->relayPID >= 2) {
+         @posix_kill($this->relayPID, SIGKILL);
+         $hasErrno = function_exists('pcntl_get_last_error') && defined('PCNTL_EINTR');
+         do {
+            $reaped = pcntl_waitpid($this->relayPID, $status);
+         } while ($reaped === -1 && $hasErrno && pcntl_get_last_error() === PCNTL_EINTR);
+         $this->relayPID = 0;
+      }
+
+      if ($this->relayPath !== '') {
+         @unlink($this->relayPath);
+         @rmdir(dirname($this->relayPath));
+         $this->relayPath = '';
+      }
    }
 
    /**
@@ -6524,6 +9094,14 @@ class TCP_Server_CLI implements Servers
     * cannot do for already-defined classes/closures. The fresh image is given
     * the options PHP was started with (`-d`, `-c`, `-n`) and reads `php.ini`
     * again.
+    *
+    * A stop is not lost around the reload: one queued with SIGUSR2 or arriving
+    * during the worker drain ends this master via `stop()` instead of
+    * re-executing; one arriving after that look stays blocked across `execve`
+    * (including on PID 1) until the fresh image installs its handlers, where
+    * `start()` honours it before forking workers. A second SIGUSR2 in that
+    * window stays pending too and triggers another reload once the fresh image
+    * is ready. Call it from plain loop context only (`revive()`).
     */
    protected function reload (): void
    {
@@ -6534,23 +9112,412 @@ class TCP_Server_CLI implements Servers
 
       // ? Validate the captured launch command BEFORE tearing down workers, so a
       //   bad capture can never leave the service running without any worker.
+      //   When a root launch used a symlink path whose parent directory is no
+      //   longer traversable after demotion (EACCES = 13), fall back to the
+      //   resolved target captured at startup with a warning. A missing or
+      //   dangling symlink (ENOENT) refuses cleanly without mutating $argv[0].
       $entry = self::$argv[0] ?? '';
+      if ($entry !== '') {
+         clearstatcache(true, $entry);
+      }
       if ($entry === '' || is_file($entry) === false) {
-         $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
+         $fallback = self::$scriptOrigin['real'] ?? '';
+         if ($fallback !== '') {
+            clearstatcache(true, $fallback);
+         }
+         if (
+            $entry !== ''
+            && function_exists('posix_access')
+            && function_exists('posix_get_last_error')
+            && defined('POSIX_F_OK')
+            && posix_access($entry, POSIX_F_OK) === false
+            && posix_get_last_error() === 13
+            && $fallback !== ''
+            && $fallback !== $entry
+            && is_file($fallback)
+         ) {
+            $this->Logger->log(
+               warning: "@\\;Reload: invoked entry script '{$entry}' is not accessible after demotion; falling back to resolved launch path '{$fallback}'.@\\;"
+            );
+            $entry = $fallback;
+            self::$argv[0] = $fallback;
+         }
+         else {
+            $this->Logger->log(error: "Reload aborted: entry script '{$entry}' not found.@\\;");
+            return;
+         }
+      }
+
+      // ? Check pending stop BEFORE starting any reload preflight.
+      pcntl_signal_dispatch();
+      if ($this->stopPending > 0 || $this->Process->stopping) {
+         $this->halt();
+
          return;
       }
 
       $this->Logger->log(notice: '@\;Reloading (graceful re-exec)...@.;');
 
+      // ! Prove every active sealed TLS credential can still be sealed into a
+      //   temporary directory BEFORE spawning preflight, establishing the relay
+      //   or draining a single worker — full or unwritable temporary directories
+      //   otherwise tear down serving workers only for the fresh image to fail.
+      if ($this->credential !== null || $this->credentials !== []) {
+         /** @var array<string,array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}> $recoveredByDir */
+         $recoveredByDir = [];
+         /** @var array<string,array{directory:string,files:array<int,string>,handles:array<int,resource>,owner:int}> $staleArtifacts */
+         $staleArtifacts = [];
+         try {
+            foreach ($this->resolve() as $index => $endpoint) {
+               if (
+                  is_array($endpoint['secure']) === false
+                  || (isSet($this->credentials[$index]) === false && ($index !== 0 || $this->credential === null))
+               ) {
+                  continue;
+               }
+               $artifact = $this->credentials[$index] ?? ($index === 0 ? $this->credential : null);
+               $missing = false;
+               if ($artifact !== null) {
+                  foreach ($artifact['files'] as $file) {
+                     clearstatcache(true, $file);
+                     if (is_file($file) === false) {
+                        $missing = true;
+                        break;
+                     }
+                  }
+               }
+               if ($artifact !== null && $missing) {
+                  // ? The private copy vanished (e.g. /tmp age cleanup). Recover
+                  //   its bytes from the open descriptors once per shared
+                  //   directory and install the live copy on every listener
+                  //   sharing it, releasing old handles only after the loop.
+                  $oldDir = $artifact['directory'];
+                  if (isSet($recoveredByDir[$oldDir])) {
+                     $recovered = $recoveredByDir[$oldDir];
+                  }
+                  else {
+                     $contents = [];
+                     foreach ($artifact['handles'] as $Handle) {
+                        if (is_resource($Handle) === false) {
+                           $contents = [];
+                           break;
+                        }
+                        $bytes = @stream_get_contents($Handle, -1, 0);
+                        if (is_string($bytes) === false || $bytes === '') {
+                           $contents = [];
+                           break;
+                        }
+                        $contents[] = $bytes;
+                     }
+                     $recovered = count($contents) === count($artifact['files'])
+                        ? $this->place($contents[0], $contents[1] ?? null)
+                        : null;
+                     if ($recovered === null) {
+                        $reason = $this->sealError !== ''
+                           ? $this->sealError
+                           : 'tried: ' . implode(', ', static::shelve()) . '; temporary directories may be full or unwritable';
+                        $this->Logger->log(
+                           error: "@\\;Reload aborted: could not seal the active TLS credential ({$reason}).@\\;"
+                        );
+
+                        return;
+                     }
+                     $recoveredByDir[$oldDir] = $recovered;
+                     $staleArtifacts[$oldDir] = $artifact;
+                  }
+                  $recoveredSecure = $endpoint['secure'];
+                  $recoveredSecure['local_cert'] = $recovered['files'][0];
+                  $recoveredSecure['local_pk'] = $recovered['files'][1] ?? $recovered['files'][0];
+                  if (isSet($this->listeners[$index])) {
+                     $this->listeners[$index]['secure'] = $recoveredSecure;
+                  }
+                  if ($index === 0) {
+                     $this->secure = $recoveredSecure;
+                     if (isSet(self::$context)) {
+                        self::$context['ssl'] = $recoveredSecure;
+                     }
+                     $this->credential = $recovered;
+                  }
+                  $this->credentials[$index] = $recovered;
+                  continue;
+               }
+               $check = $this->seal($endpoint['secure'], null);
+               if ($check === null) {
+                  $reason = $this->sealError !== ''
+                     ? $this->sealError
+                     : 'tried: ' . implode(', ', static::shelve()) . '; temporary directories may be full or unwritable';
+                  $this->Logger->log(
+                     error: "@\\;Reload aborted: could not seal the active TLS credential ({$reason}).@\\;"
+                  );
+
+                  return;
+               }
+               $this->release($check['credential']);
+            }
+         }
+         finally {
+            if ($staleArtifacts !== []) {
+               // ! If recovery aborted midway after replacing a shared artifact,
+               //   upgrade any remaining listener still pointing to that old
+               //   directory before releasing the stale handles.
+               foreach ($this->credentials as $idx => $cred) {
+                  $dir = $cred['directory'];
+                  if (isSet($recoveredByDir[$dir])) {
+                     $rec = $recoveredByDir[$dir];
+                     $this->credentials[$idx] = $rec;
+                     if (isSet($this->listeners[$idx]) && is_array($this->listeners[$idx]['secure'])) {
+                        $this->listeners[$idx]['secure']['local_cert'] = $rec['files'][0];
+                        $this->listeners[$idx]['secure']['local_pk'] = $rec['files'][1] ?? $rec['files'][0];
+                     }
+                     if ($idx === 0) {
+                        $this->credential = $rec;
+                        if (is_array($this->secure)) {
+                           $this->secure['local_cert'] = $rec['files'][0];
+                           $this->secure['local_pk'] = $rec['files'][1] ?? $rec['files'][0];
+                        }
+                        if (isSet(self::$context) && is_array(self::$context['ssl'] ?? null)) {
+                           self::$context['ssl']['local_cert'] = $rec['files'][0];
+                           self::$context['ssl']['local_pk'] = $rec['files'][1] ?? $rec['files'][0];
+                        }
+                     }
+                  }
+               }
+               foreach ($staleArtifacts as $stale) {
+                  $this->release($stale);
+               }
+            }
+         }
+      }
+
+      // ! Preflight-probe the fresh image on disk (Item 24 / TCP-120 & Item 25
+      //   / TCP-123) BEFORE masking signals, stopping auxiliary processes or
+      //   draining workers so a syntax error, bad config or missing TLS file
+      //   leaves the running server completely untouched.
+      clearstatcache(true);
+      $entryBefore = realpath($entry);
+      $capturedFiles = $this->prove();
+      if ($capturedFiles === null) {
+         if ($this->stopPending > 0 || $this->Process->stopping) {
+            $this->halt();
+         }
+
+         return;
+      }
+
+      // ? Detect symlink-flip drift during the preflight window itself (even
+      //   when releases hardlink an unchanged entry script via `cp -al`): if
+      //   `$entry` now resolves outside the proved manifest, re-prove once
+      //   before draining workers.
+      $provedEntry = $capturedFiles !== []
+         ? array_key_first($capturedFiles)
+         : (is_string($entryBefore) ? $entryBefore : null);
+      clearstatcache(true);
+      $currentEntry = realpath($entry);
+      $entryDrifted = is_string($provedEntry) && $provedEntry !== ''
+         && (
+            $currentEntry === false
+            || ($currentEntry !== $provedEntry && isSet($capturedFiles[$currentEntry]) === false)
+         );
+      if ($entryDrifted) {
+         clearstatcache(true);
+         $entryBefore = realpath($entry);
+         $capturedFiles = $this->prove();
+         if ($capturedFiles === null) {
+            if ($this->stopPending > 0 || $this->Process->stopping) {
+               $this->halt();
+            }
+
+            return;
+         }
+         $provedEntry = $capturedFiles !== []
+            ? array_key_first($capturedFiles)
+            : (is_string($entryBefore) ? $entryBefore : null);
+      }
+
+      // ! Hold every signal until the exec: from here a stop stays pending in
+      //   the kernel, where it is looked for below. One pcntl caught earlier
+      //   waits in its queue, which the exec discards: dispatched now.
+      $Signals = self::mask();
+      pcntl_signal_dispatch();
+      if ($this->stopPending > 0 || $this->Process->stopping) {
+         self::unmask($Signals);
+         $this->halt();
+
+         return;
+      }
+
+      // ! Node-specific pre-drain staging (e.g. Auto-TLS helper auth + certifier
+      //   retirement). Only runs once the fresh image has passed preflight.
+      if ($this->stage() === false) {
+         self::unmask($Signals);
+
+         return;
+      }
+
       // ! Establish the authenticated descriptor relay BEFORE draining a
       //   single worker. Failure leaves the current service fully intact.
       if ($this->relay() === false) {
-         $this->Logger->log(error: '@\;Reload aborted: could not establish the listener handoff relay.@\;');
+         $tried = implode(', ', static::shelve());
+         $this->Logger->log(
+            error: "@\\;Reload aborted: could not establish the listener handoff relay. Tried: {$tried}.@\\;"
+         );
+         self::unmask($Signals);
+
          return;
       }
 
       // ! Mark reloading so recover() does not refork the workers we drain.
       $this->Process->reloading = true;
+
+      // @ Drain every worker gracefully via SIGUSR2 (never SIGQUIT, which
+      //   core-dumps exiting workers during `zend_signal_deactivate()`), while
+      //   polling pending stop signals so SIGINT ends the reload immediately
+      //   and SIGTERM bounds remaining drain to `$stopTimeout`.
+      $Stops = array_values(array_diff(self::RELOAD_STOPS, self::$mask));
+      /** @var array<int,int> $PIDs PID => PID */
+      $PIDs = [];
+      foreach ($this->Process->Children->PIDs as $PID) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($this->Process->Children->retirees as $PID => $_) {
+         $PIDs[$PID] = $PID;
+      }
+      foreach ($PIDs as $PID) {
+         $result = pcntl_waitpid($PID, $status, WNOHANG);
+         if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+            unset($PIDs[$PID]);
+            $this->Process->Children->remove($PID);
+         }
+      }
+      foreach ($PIDs as $PID) {
+         @posix_kill($PID, SIGUSR2);
+      }
+
+      $deadline = (int) hrtime(true) + (self::$drainTimeout + 5) * 1_000_000_000;
+      $hasWait = function_exists('pcntl_sigtimedwait');
+      $Wait = array_values(array_unique([...$Stops, SIGCHLD]));
+      $stopped = false;
+      while ($PIDs !== []) {
+         foreach ($PIDs as $PID) {
+            $result = pcntl_waitpid($PID, $status, WNOHANG);
+            if ($result > 0 || ($result === -1 && posix_kill($PID, 0) === false)) {
+               unset($PIDs[$PID]);
+               $this->Process->Children->remove($PID);
+            }
+         }
+         if ($PIDs === []) {
+            break;
+         }
+
+         $remaining = $deadline - (int) hrtime(true);
+         if ($remaining <= 0) {
+            break;
+         }
+
+         $slice = min(50_000_000, $remaining);
+         if ($hasWait) {
+            $Info = [];
+            $caught = @pcntl_sigtimedwait($Wait, $Info, 0, $slice);
+            if ($caught === SIGTERM && $stopped === false && $this->Mode !== Modes::Test && self::$stopTimeout > 0) {
+               $stopped = true;
+               $this->cancel();
+               foreach ($this->Listeners as $Listener) {
+                  fclose($Listener);
+               }
+               $this->Listeners = [];
+               $this->pool = [];
+               foreach ($PIDs as $PID) {
+                  @posix_kill($PID, SIGTERM);
+               }
+               $deadline = min($deadline, (int) hrtime(true) + self::$stopTimeout * 1_000_000_000);
+               $this->Logger->log(warning: 'Reload interrupted by SIGTERM; draining remaining worker(s) within stop timeout...@\;');
+            }
+            else if (is_int($caught) && $caught > 0 && in_array($caught, $Stops, true)) {
+               $stopped = true;
+               $this->cancel();
+               break;
+            }
+         }
+         else {
+            usleep(max(1, intdiv($slice, 1_000)));
+         }
+      }
+
+      if ($stopped) {
+         if ($PIDs !== []) {
+            $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
+         }
+         $this->stop();
+         self::unmask($Signals);
+
+         return;
+      }
+
+      if ($PIDs !== []) {
+         $this->Process->Children->terminate(timeout: 2, signal: SIGINT);
+      }
+
+      // ? A stop that arrived right as the last worker left is still pending:
+      //   cancel the relay and stop cleanly while this master still holds the
+      //   instance lock and listeners.
+      $Info = [];
+      $pending = $Stops !== [] && $hasWait
+         ? @pcntl_sigtimedwait($Stops, $Info, 0, 1)
+         : false;
+      if (is_int($pending) && $pending > 0) {
+         $this->cancel();
+         $this->stop();
+         self::unmask($Signals);
+
+         return;
+      }
+
+      // ? Item 48 / R1-02: if any loaded file changed on disk OR the invoked
+      //   entry symlink flipped to a different release while workers were
+      //   draining (including hardlinked entry scripts), re-run preflight
+      //   before `pcntl_exec()`. If the changed files fail preflight, cancel
+      //   the relay and respawn the live workers from the current in-memory
+      //   image so the server stays up.
+      clearstatcache(true);
+      $currentEntry = realpath($entry);
+      $entryDrifted = is_string($provedEntry) && $provedEntry !== ''
+         && (
+            $currentEntry === false
+            || ($currentEntry !== $provedEntry && isSet($capturedFiles[$currentEntry]) === false)
+         );
+      if (($capturedFiles !== [] && Preflight::compare($capturedFiles)) || $entryDrifted) {
+         $rechecked = $this->prove(rechecking: true, stops: $Stops);
+         if ($rechecked === null) {
+            $this->cancel();
+            if ($this->stopPending > 0 || $this->Process->stopping) {
+               $this->stop();
+               self::unmask($Signals);
+
+               return;
+            }
+
+            $this->Process->reloading = false;
+            foreach ($this->Beacons as $End) {
+               if (is_resource($End)) {
+                  fclose($End);
+               }
+            }
+            $this->Beacons = [];
+            $this->words = [];
+            $this->deaths = [];
+            $this->deadlines = [];
+            $this->casualties = [];
+            $this->streaks = [];
+            self::unmask($Signals);
+
+            for ($slot = 0; $slot < $this->workers; $slot++) {
+               $this->casualties[$slot] = 0;
+            }
+            $this->revive();
+
+            return;
+         }
+      }
 
       // ? Point of no return for the console: every path from here ends in
       //   `pcntl_exec` or `exit(1)`. Disarm the prompt now — placed AFTER the
@@ -6567,10 +9534,6 @@ class TCP_Server_CLI implements Servers
          CLI->Terminal->Output->Cursor->show();
          CLI->Terminal->Output->write("\e[?1049l");
       }
-
-      // @ Drain every worker gracefully (SIGQUIT → worker drain()), then reap.
-      //   Stragglers past the budget are force-killed by terminate()'s SIGKILL.
-      $this->Process->Children->terminate(timeout: self::$drainTimeout + 5, signal: SIGQUIT);
 
       // The relay is now the sole bridge across exec. Close the old master's
       // copies so no inaccessible descriptor leaks into the fresh PHP image.
@@ -6608,6 +9571,22 @@ class TCP_Server_CLI implements Servers
       //   Commands::erase() and State::save() supersede old state in place.
       $this->Process->State->detach();
 
+      // ! Keep master private TLS directories on disk across `pcntl_exec()` so
+      //   a fallback `retain()`/`restore()` in the fresh image can still read
+      //   and re-seal them (`receive()` deletes every handed-off directory in
+      //   every outcome). Close only the open handles now so no FD leaks across
+      //   execve, and sweep dead-worker copies left by timed-out drains.
+      foreach ($this->credentials as &$Entry) {
+         foreach ($Entry['handles'] as $Handle) {
+            if (is_resource($Handle)) {
+               fclose($Handle);
+            }
+         }
+         $Entry['handles'] = [];
+      }
+      unset($Entry);
+      $this->sweep();
+
       // Node resources not relayed to the fresh image may themselves survive
       // pcntl_exec. Release only this old master's descriptor copies after the
       // relay and drained children have made the handoff irreversible.
@@ -6618,10 +9597,22 @@ class TCP_Server_CLI implements Servers
       if (self::$directory !== '') {
          @chdir(self::$directory);
       }
-      // ! reload() runs inside the SIGUSR2 dispatch, whose full block mask
-      //   SURVIVES execve — without a reset the fresh master would be born
-      //   deaf to every lifecycle signal (SIGTERM/SIGCHLD/SIGUSR2).
-      pcntl_sigprocmask(SIG_SETMASK, []);
+      // @ A SIGUSR2 that arrived before execve is already satisfied by the
+      //   fresh image about to load from disk; one arriving after stays
+      //   pending in the kernel until the fresh master installs its handlers.
+      if (function_exists('pcntl_sigtimedwait')) {
+         $Info = [];
+         @pcntl_sigtimedwait([SIGUSR2], $Info, 0, 1);
+      }
+      // ! Keep SIGUSR2 and the stop signals blocked across execve, on top of
+      //   the launcher's own mask: until the fresh master installs its handlers
+      //   in start(), SIGUSR2 would otherwise kill the process by SIG_DFL and a
+      //   stop sent to a PID 1 master would be discarded by the kernel. Only
+      //   these signals stay held so anything booted before start() does not
+      //   inherit an all-blocked mask; the launcher's mask travels in the relay
+      //   envelope and is restored once handlers are installed.
+      $hold = array_values(array_unique([...self::$mask, ...self::RELOAD_HOLD]));
+      pcntl_sigprocmask(SIG_SETMASK, $hold);
       // ! The exec is a handoff — the fresh image re-runs boot() and
       //   re-announces `Project.Boot`; no Shutdown belongs here (and the
       //   failure exit below must not announce one either)
@@ -6630,7 +9621,9 @@ class TCP_Server_CLI implements Servers
          $Project->detached = true;
       }
       // ! With the options of the launch in front: only `php.ini` is read again
-      pcntl_exec(self::$binary, [...self::$options, ...self::$argv], getenv());
+      $environment = getenv();
+      unset($environment[self::PREFLIGHT_STATE]);
+      Preflight::replace(self::$binary, self::$options, self::$argv, $environment, $entry, self::$scriptOrigin);
 
       // ? exec only returns on failure — workers are already gone. The relay
       //   owns the transferred lock at this point, so this detached process is
@@ -6641,28 +9634,20 @@ class TCP_Server_CLI implements Servers
 
    public function __destruct ()
    {
+      // ! Never send `LOCK_UN` from a destructor: a forked helper child (such
+      //   as `HTTP_Server_CLI::booting()`'s upload-sweep child) inherits the
+      //   master's `flock()` Open File Description and would drop the master's
+      //   reservation lock on exit before `listen()` binds. Closing the FD via
+      //   `fclose()` releases the kernel lock automatically when the last
+      //   holder exits.
+      $this->unlock(release: false);
       foreach ($this->Listeners as $Listener) {
          is_resource($Listener) && fclose($Listener);
       }
       $this->Listeners = [];
       $this->pool = [];
 
-      $released = [];
-      foreach ($this->credentials as $artifact) {
-         if (isSet($released[$artifact['directory']])) {
-            continue;
-         }
-         $released[$artifact['directory']] = true;
-         $this->release($artifact);
-      }
-      $this->credentials = [];
-      if (
-         $this->credential !== null
-         && isSet($released[$this->credential['directory']]) === false
-      ) {
-         $this->release($this->credential);
-      }
-      $this->credential = null;
+      $this->vacate();
 
       // @ Reset Opcache?
       /*

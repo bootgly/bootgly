@@ -18,13 +18,14 @@ use function is_array;
 use function is_bool;
 use function is_float;
 use function is_int;
-use function is_scalar;
 use function is_string;
 use function ord;
 use function pack;
 use function str_contains;
 use function str_repeat;
 use function strlen;
+use function strspn;
+use function strtr;
 use function substr;
 use DateTimeInterface;
 use InvalidArgumentException;
@@ -56,6 +57,13 @@ class Encoder
    public const string COM_STMT_PREPARE = "\x16";
    public const string COM_STMT_EXECUTE = "\x17";
    public const string COM_STMT_CLOSE = "\x19";
+
+   // # Types of bound values (`Decoder::TYPE_*`), each with the flag byte of a signed one
+   private const string DOUBLE = "\x05\x00";
+   private const string LONGLONG = "\x08\x00";
+   private const string NULL = "\x06\x00";
+   private const string TINY = "\x01\x00";
+   private const string VAR_STRING = "\xFD\x00";
 
    /** Client-side maximum packet size announced during the handshake. */
    private const int PACKET_MAX = 16777216;
@@ -226,75 +234,127 @@ class Encoder
    }
 
    /**
-    * Encode a COM_STMT_EXECUTE command packet (binary protocol).
+    * Bind the parameters of one COM_STMT_EXECUTE: NULL bitmap, the flag that
+    * says types follow, one type of two bytes per value, and the values.
+    *
+    * @param array<int|string,mixed> $parameters
+    * @param string $types Receives the types alone, an integer for a boolean:
+    *    MySQL resolves both to the same type.
     */
-   private function execute (mixed $payload): string
+   public function bind (#[SensitiveParameter] array $parameters, string &$types = ''): string
    {
+      $types = '';
+      $count = count($parameters);
+
+      // ?:
+      if ($count === 0) {
+         return '';
+      }
+
+      $bitmap = str_repeat("\0", intdiv($count + 7, 8));
+      $values = '';
+      $index = 0;
+      $tiny = false;
+
+      // @@
+      foreach ($parameters as $parameter) {
+         if (is_int($parameter)) {
+            $types .= self::LONGLONG;
+            $values .= pack('P', $parameter);
+         }
+         elseif (is_string($parameter)) {
+            $types .= self::VAR_STRING;
+            $values .= $this->pack(strlen($parameter)) . $parameter;
+         }
+         elseif ($parameter === null) {
+            // @ Set its NULL bit (a byte OR one bit is a byte: `& 0xFF` is a no-op)
+            $bitmap[intdiv($index, 8)] = chr((ord($bitmap[intdiv($index, 8)]) | (1 << ($index % 8))) & 0xFF);
+            $types .= self::NULL;
+         }
+         elseif (is_bool($parameter)) {
+            $tiny = true;
+            $types .= self::TINY;
+            $values .= $parameter ? "\x01" : "\x00";
+         }
+         elseif (is_float($parameter)) {
+            $types .= self::DOUBLE;
+            $values .= pack('e', $parameter);
+         }
+         elseif ($parameter instanceof DateTimeInterface) {
+            $formatted = $parameter->format('Y-m-d H:i:s.u');
+            $types .= self::VAR_STRING;
+            $values .= $this->pack(strlen($formatted)) . $formatted;
+         }
+         else {
+            throw new InvalidArgumentException("MySQL cannot bind the parameter at position {$index}.");
+         }
+
+         $index++;
+      }
+
+      $bound = "{$bitmap}\x01{$types}{$values}";
+
+      if ($tiny) {
+         $types = strtr($types, self::TINY, self::LONGLONG);
+      }
+
+      // :
+      return $bound;
+   }
+
+   /**
+    * Merge the types two calls bound to one statement, or answer `null` when
+    * they differ: a placeholder of two types, or another number of them. A
+    * null takes the type of the other call.
+    */
+   public function merge (string $known, string $types): null|string
+   {
+      // ?
+      if (strlen($known) !== strlen($types)) {
+         return null;
+      }
+
+      // ! One bit per type: `|` keeps a letter with itself or with `@`, and any
+      //   other pair leaves the alphabet.
+      $merged = strtr($known, "\x00\x05\x06\x08\xFD", '@D@AH')
+         | strtr($types, "\x00\x05\x06\x08\xFD", '@D@AH');
+
+      // ?
+      if (strspn($merged, '@ADH') !== strlen($merged)) {
+         return null;
+      }
+
+      // :
+      return strtr($merged, [
+         '@@' => self::NULL,
+         'A@' => self::LONGLONG,
+         'D@' => self::DOUBLE,
+         'H@' => self::VAR_STRING,
+      ]);
+   }
+
+   /**
+    * Encode a COM_STMT_EXECUTE command packet (binary protocol).
+    *
+    * The parameters are the values, or what `bind()` made of them.
+    */
+   private function execute (#[SensitiveParameter] mixed $payload): string
+   {
+      $parameters = is_array($payload) ? $payload['parameters'] ?? null : null;
+
       if (
          is_array($payload) === false
          || is_int($payload['statement'] ?? null) === false
-         || is_array($payload['parameters'] ?? null) === false
+         || (is_array($parameters) === false && is_string($parameters) === false)
       ) {
          throw new InvalidArgumentException('MySQL execute payload must contain the statement id and parameters.');
       }
 
-      // ! Header — statement id, CURSOR_TYPE_NO_CURSOR, iteration count 1
-      $body = self::COM_STMT_EXECUTE
-         . pack('V', $payload['statement'])
-         . "\x00"
-         . pack('V', 1);
+      $statement = pack('V', $payload['statement']);
+      $bound = is_string($parameters) ? $parameters : $this->bind($parameters);
 
-      $parameters = $payload['parameters'];
-      $count = count($parameters);
-
-      if ($count > 0) {
-         $bitmap = str_repeat("\0", intdiv($count + 7, 8));
-         $types = '';
-         $values = '';
-         $index = 0;
-
-         // @@
-         foreach ($parameters as $parameter) {
-            if ($parameter === null) {
-               // @ Set its NULL bit (a byte OR one bit is a byte: `& 0xFF` is a no-op)
-               $bitmap[intdiv($index, 8)] = chr((ord($bitmap[intdiv($index, 8)]) | (1 << ($index % 8))) & 0xFF);
-               $types .= chr(Decoder::TYPE_NULL) . "\0";
-            }
-            elseif (is_bool($parameter)) {
-               $types .= chr(Decoder::TYPE_TINY) . "\0";
-               $values .= chr($parameter ? 1 : 0);
-            }
-            elseif (is_int($parameter)) {
-               $types .= chr(Decoder::TYPE_LONGLONG) . "\0";
-               $values .= pack('P', $parameter);
-            }
-            elseif (is_float($parameter)) {
-               $types .= chr(Decoder::TYPE_DOUBLE) . "\0";
-               $values .= pack('e', $parameter);
-            }
-            elseif ($parameter instanceof DateTimeInterface) {
-               $formatted = $parameter->format('Y-m-d H:i:s.u');
-               $types .= chr(Decoder::TYPE_VAR_STRING) . "\0";
-               $values .= $this->pack(strlen($formatted)) . $formatted;
-            }
-            elseif (is_scalar($parameter)) {
-               $string = (string) $parameter;
-               $types .= chr(Decoder::TYPE_VAR_STRING) . "\0";
-               $values .= $this->pack(strlen($string)) . $string;
-            }
-            else {
-               throw new InvalidArgumentException("MySQL cannot bind the parameter at position {$index}.");
-            }
-
-            $index++;
-         }
-
-         // ! NULL bitmap + new-params-bound flag + type pairs + values
-         $body .= $bitmap . "\x01" . $types . $values;
-      }
-
-      // :
-      return $this->frame($body, 0);
+      // : Statement id, CURSOR_TYPE_NO_CURSOR and iteration count 1 before the values
+      return $this->frame(self::COM_STMT_EXECUTE . "{$statement}\x00\x01\x00\x00\x00{$bound}", 0);
    }
 
    /**

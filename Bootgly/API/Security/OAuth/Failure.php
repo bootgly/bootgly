@@ -51,6 +51,12 @@ final class Failure extends RuntimeException
     * OAuth `error_description` returned by the server (sanitized), or `null`.
     */
    public private(set) null|string $description;
+   /**
+    * Whether this failure represents a security or policy refusal (e.g. SSRF,
+    * disallowed destination or port) that must abort discovery immediately
+    * without falling through to remaining candidates.
+    */
+   public private(set) bool $refusal;
 
 
    /**
@@ -62,6 +68,7 @@ final class Failure extends RuntimeException
     * @param null|string $error OAuth error code, if reported by the server.
     * @param null|string $description OAuth error description, if reported by the server.
     * @param null|Throwable $Previous Underlying cause, if any.
+    * @param bool $refusal Whether this failure is a policy refusal that aborts discovery immediately.
     */
    public function __construct (
       Kinds $kind,
@@ -69,7 +76,8 @@ final class Failure extends RuntimeException
       int $status = 0,
       null|string $error = null,
       null|string $description = null,
-      null|Throwable $Previous = null
+      null|Throwable $Previous = null,
+      bool $refusal = false
    )
    {
       $safeMessage = self::sanitize($message, 1024);
@@ -83,6 +91,7 @@ final class Failure extends RuntimeException
       $this->status = $status;
       $this->error = $safeError;
       $this->description = $safeDescription;
+      $this->refusal = $refusal;
    }
 
    /**

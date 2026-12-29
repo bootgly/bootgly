@@ -12,6 +12,7 @@
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 
 
@@ -62,12 +63,7 @@ $Server->start();
 PHP;
 
       // @ Reserve a free loopback port.
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
 
       $Environment = (array) getenv();
       $Environment['PAUSED_AUTOBOOT'] = BOOTGLY_ROOT_DIR . 'autoboot.php';
@@ -368,12 +364,7 @@ PHP;
 
       // @ A paused server stays paused across Monitor and back: entering
       //   either console never marks it running behind its paused workers
-      $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-      $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-      $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-      if (is_resource($Reservation)) {
-         fclose($Reservation);
-      }
+      $port = Ports::reserve('tcp');
       $Environment['PAUSED_PORT'] = (string) $port;
       $Process = proc_open(
          [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $Script],

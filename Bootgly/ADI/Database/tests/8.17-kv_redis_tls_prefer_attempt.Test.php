@@ -29,6 +29,7 @@ use function count;
 use function error_reporting;
 use function explode;
 use function fclose;
+use function fgets;
 use function file_put_contents;
 use function fread;
 use function fsockopen;
@@ -377,6 +378,8 @@ $drive = static function (string $mode, string $shape, float $timeout = 3.0, arr
 
    if ($PID === 0 && $closed === false) {
       fclose($Channel[0]);
+      // @ The peer runs: the client may dial
+      @fwrite($Channel[1], "ready\n");
       $connections = [];
       /** @var array<int,resource> $Held */
       $Held = [];
@@ -384,14 +387,15 @@ $drive = static function (string $mode, string $shape, float $timeout = 3.0, arr
       // @@ One contact more than the TLS contacts scripted — `prefer`
       //    reconnects once in plaintext after a refused handshake — or until
       //    the parent says the client is done, so an abort never waits on an
-      //    accept and a refused config shows zero.
+      //    accept and a refused config shows zero. A contact already made comes
+      //    first: the client may have given up before this process looked.
       $contacts = count($shapes) + 1;
       for ($n = 0; $n < $contacts; $n++) {
          $read = [$Listener, $Channel[1]];
          $write = [];
          $except = [];
          $selected = @stream_select($read, $write, $except, 5);
-         if ($selected === false || $selected === 0 || in_array($Channel[1], $read, true)) {
+         if ($selected === false || $selected === 0 || in_array($Listener, $read, true) === false) {
             break;
          }
 
@@ -504,6 +508,15 @@ $drive = static function (string $mode, string $shape, float $timeout = 3.0, arr
    if ($PID > 0) {
       fclose($Channel[1]);
       fclose($Listener);
+      // ! The budgets of the client are its own: none is spent on a peer that
+      //   the machine has not run yet
+      stream_set_timeout($Channel[0], 30);
+      if (fgets($Channel[0]) !== "ready\n") {
+         fclose($Channel[0]);
+         pcntl_waitpid($PID, $status);
+
+         return $failure('the peer of the fixture never ran');
+      }
    }
 
    $secure = ['mode' => $mode]; // ! nothing else: the shipped defaults

@@ -11,7 +11,6 @@
 namespace Bootgly\WPI\Nodes\DNS_Client_CLI\Tests\Search;
 
 
-use const STREAM_SERVER_BIND;
 use function array_column;
 use function array_map;
 use function array_unique;
@@ -21,7 +20,6 @@ use function fclose;
 use function json_encode;
 use function microtime;
 use function stream_socket_get_name;
-use function stream_socket_server;
 use function strrpos;
 use function substr;
 use Fiber;
@@ -32,6 +30,7 @@ use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\DNS_Client_CLI;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\Query;
 use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Harness;
+use Bootgly\WPI\Nodes\DNS_Client_CLI\tests\fixtures\Nameserver;
 
 
 return new Test(
@@ -141,7 +140,7 @@ return new Test(
          );
 
          // @ No nameserver listens: give up at once
-         $Probe = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+         $Probe = Nameserver::bind();
          $local = (string) stream_socket_get_name($Probe, false);
          fclose($Probe);
          $Closed = new DNS_Client_CLI()->configure($Harness->configure([

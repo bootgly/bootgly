@@ -117,6 +117,8 @@ use Time\Duration;
  *   per-wait `buffered_readers` scan stays off (`$scanning === false`). Level
  *   semantics are preserved via harvest-time forced `modifyEvents()` rearming,
  *   exempted for owners that prove draining through `Connections\Drain`.
+ * - **TCP urgent data** (`MSG_OOB`) is not supported on edge-triggered Epoll: what
+ *   a peer sends behind an urgent byte may wait for its next bytes (`Connections\Drain`).
  * - **TLS** (`.docs/PHP/BUGS.md` `PHP-2`): awaited Fiber reads surface
  *   `SSL_pending()` via `Probe::surface()` and resume via the tick queue when
  *   `unread_bytes > 0`; persistent core `add()` owners (`Connections\Drain`)
@@ -2623,9 +2625,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
          }
       }
 
+      $Active = $Fiber;
+      unset($Fiber);
       try {
          $result = $this->Fibers->schedule(
-            $Fiber,
+            $Active,
             $value,
             $flag,
             $this->reads,
@@ -2689,9 +2693,11 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
     */
    public function interrupt (Fiber $Fiber, Throwable $Throwable): bool
    {
+      $Active = $Fiber;
+      unset($Fiber);
       try {
          return $this->Fibers->interrupt(
-            $Fiber,
+            $Active,
             $Throwable,
             $this->reads,
             $this->writes,

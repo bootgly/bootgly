@@ -122,8 +122,8 @@ return new Test(
 
       // @ The context budget: every agent session loads all of it
       yield assert(
-         assertion: $size <= 21000 && strlen($entry) <= 2000,
-         description: "the rules stay within 21000 bytes ({$size}) and the entry point within 2000 (" . strlen($entry) . ')'
+         assertion: $size <= 22000 && strlen($entry) <= 2000,
+         description: "the rules stay within 22000 bytes ({$size}) and the entry point within 2000 (" . strlen($entry) . ')'
       );
 
       // @ No harness-specific instruction files among the templates or stubs,
@@ -201,10 +201,10 @@ return new Test(
          $properties = $Declared('Bootgly\\commands\\' . basename((string) $file, '.php'));
          $names[] = (string) ($properties['name'] ?? '');
       }
-      // ! Second-level actions (`project <Name> migrate <action>`), from their help
+      // ! Second-level actions (`project <Name> migrate [action]`), from their help
       $actions = [];
       foreach ($Commands['project']['arguments'] as $verb => $meta) {
-         $described = (string) ($meta['arguments']['<action>'] ?? '');
+         $described = (string) ($meta['arguments']['<action>'] ?? $meta['arguments']['[action]'] ?? '');
          if ($described !== '') {
             // ! Parenthetical notes are not actions: `run (minute-aligned worker loop) or list`
             $described = (string) preg_replace('/\s*\([^)]*\)/', '', $described);

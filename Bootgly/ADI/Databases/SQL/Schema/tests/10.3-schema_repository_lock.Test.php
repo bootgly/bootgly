@@ -91,7 +91,7 @@ return new Test(
          description: 'Repository compiles SQLite migration repository queries with SQLite quoting and markers'
       );
 
-      $dir = BOOTGLY_STORAGE_DIR . 'tests/schema-lock-' . uniqid() . '/';
+      $dir = BOOTGLY_STORAGE_DIR . 'tests/schema-lock-' . uniqid('', true) . '/';
       if (is_dir($dir) === false) {
          mkdir($dir, 0775, true);
       }

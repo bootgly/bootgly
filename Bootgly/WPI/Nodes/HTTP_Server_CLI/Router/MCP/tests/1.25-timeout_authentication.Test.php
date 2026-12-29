@@ -27,6 +27,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Deferred\Sealer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -68,8 +69,8 @@ $Server = new RPC\MCP(
       ];
    }
 );
-$Handoff = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.25-handoff:']), timeout: 3);
-$Inline = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.25-inline:']));
+$Handoff = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.25-handoff:']), timeout: 3);
+$Inline = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.25-inline:']));
 $Bearer = new Bearer(
    Resolver: static function (string $token, Request $Request) use ($Seen): mixed {
       // @ The lookup suspends, as a database query does, and the guard emits a cookie

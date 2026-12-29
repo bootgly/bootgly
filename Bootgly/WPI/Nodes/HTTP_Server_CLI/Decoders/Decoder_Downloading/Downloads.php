@@ -307,10 +307,11 @@ final class Downloads
          // ! The initial master is the sole valid creator under the acquired
          //   service-state lock. Exclusive creation avoids following a name
          //   that appeared after lstat(); recovered/reloaded processes open
-         //   only the already-validated stable inode.
+         //   only the already-validated stable inode. `e` sets O_CLOEXEC so
+         //   graceful `pcntl_exec` reloads never leak prior lock descriptors.
          $counter = $creating
-            ? @fopen($path, 'x+b')
-            : @fopen($path, $mode);
+            ? @fopen($path, 'x+be')
+            : @fopen($path, "{$mode}e");
       }
       catch (Throwable) {
          $counter = false;

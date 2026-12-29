@@ -54,6 +54,7 @@ use function stream_socket_shutdown;
 use function strlen;
 use function substr;
 use function time;
+use function usleep;
 use Closure;
 use Error;
 use RuntimeException;
@@ -63,6 +64,8 @@ use Throwable;
 use WeakMap;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
+use Bootgly\ABI\Events\Selector;
+use Bootgly\ABI\Events\Selector\Probe;
 use Bootgly\ACI\Events\Scheduler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\API\Workables\Server as SAPI;
@@ -204,6 +207,23 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             && (self::$expiringClasses[$previous::class] ?? true)
          ) {
             unset(self::$Expiring[spl_object_id($this)]);
+         }
+         // ? A torn/data-less TLS record (e.g. TLS 1.3 KeyUpdate) observed
+         //   while a stateful decoder (`Decoder_Holding`, body decoder, or a
+         //   reclaimable decoder) was active belongs to that finished exchange,
+         //   not to the next head: unconditionally clear any latched `$Torn`
+         //   entry and `$expired` when `$Decoder` returns to `null` (`TCP-115`).
+         if (
+            $Decoder === null
+            && $previous !== null
+            && self::$Torn !== null
+            && isSet(self::$Torn[$this])
+         ) {
+            $this->expired = false;
+            unset(self::$Torn[$this]);
+            if (count(self::$Torn) === 0) {
+               self::$Torn = null;
+            }
          }
       }
    }
@@ -1077,7 +1097,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          : ((self::$Peers !== null ? (self::$Peers[$this] ?? null) : null) ?? ($this instanceof Connection ? $this : $this->Connection));
 
       try {
-         $EOF = @feof($Socket);
+         // ! `feof()` can move a TLS record out of the event loop's sight
+         $EOF = $Connection->encrypted ? Probe::end($Socket) : @feof($Socket);
       }
       catch (Throwable) {
          $EOF = false;
@@ -1235,7 +1256,31 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                if ($received > 0) {
                   if ($this->expired) {
                      $this->expired = false;
-                     unset(self::$Torn[$this]);
+                     // ? On an active reclaimable decoder (`Decoder_HTTP2`),
+                     //   keep the first `$Torn` timestamp latched regardless of
+                     //   `flags & 1` transitions (e.g. `SETTINGS` window toggles)
+                     //   until a real stream dispatches (`Decoder_HTTP2::unmark()`)
+                     //   or the connection releases, so alternating split TLS
+                     //   records carrying zero-stream HTTP/2 frames cannot
+                     //   repeatedly refresh the 2 s eviction grace.
+                     if ($this->ReclaimableDecoder === null || $this->Decoder !== $this->ReclaimableDecoder) {
+                        if (self::$Torn !== null && isSet(self::$Torn[$this])) {
+                           unset(self::$Torn[$this]);
+                           if (count(self::$Torn) === 0) {
+                              self::$Torn = null;
+                           }
+                        }
+                        if (
+                           $this->Decoder === null
+                           && (Server::$Decoder !== null || Server::$Decoders !== [])
+                           && (
+                              $this->Transfer === null
+                              || ($this->Transfer->carryStarted === 0 && $this->Transfer->carryDeadline === 0)
+                           )
+                        ) {
+                           self::drop($Connection, false);
+                        }
+                     }
                   }
                   // ? One read, one record: the others may be here already, and
                   //   a multiplexed protocol takes them now. Any other takes one
@@ -1255,7 +1300,10 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                ) {
                   $this->expired = true;
                   self::$Torn ??= new WeakMap;
-                  self::$Torn[$this] = time();
+                  self::$Torn[$this] ??= time();
+                  if ($this->Decoder === null && (Server::$Decoder !== null || Server::$Decoders !== [])) {
+                     self::enroll($Connection, false);
+                  }
                }
             }
             else {
@@ -1340,7 +1388,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   closes in 0 ms via `spare()` without a duplicate syscall, while an
          //   unread half-closer (`>= 4 KiB`) lingers without `EVENT_READ` instead
          //   of leaving `LAST_ACK` orphans (H-HSC-32).
-         if (@feof($Socket)) {
+         if ($Connection->encrypted ? Probe::end($Socket) : @feof($Socket)) {
             if ($this->idle === false) {
                $this->flags |= 514;
                $this->unwatch($Socket);
@@ -1721,7 +1769,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             else {
                $this->expired = true;
                self::$Torn ??= new WeakMap;
-               self::$Torn[$this] = time();
+               self::$Torn[$this] ??= time();
             }
             break;
          }
@@ -3933,6 +3981,37 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       return false;
    }
    /**
+    * Refuse a file response whose queued record or on-disk representation
+    * failed validation: drop everything queued behind it and close gracefully
+    * (entering bounded H-HSC-32 linger when unacked kernel `SO_SNDBUF` bytes
+    * remain from a preceding completed response) so an already-finished
+    * pipelined response is not truncated by a TCP `RST` (`TEST-124`).
+    *
+    * @param resource $Socket
+    */
+   private function refuse (&$Socket): false
+   {
+      $Connection = (self::$rebound === false && $this instanceof Connection)
+         ? $this
+         : ((self::$Peers !== null ? (self::$Peers[$this] ?? null) : null) ?? ($this instanceof Connection ? $this : $this->Connection));
+      $wasLarge = ($this->flags & 4) !== 0
+         || $this->writtenTotal >= self::LARGE_WRITE_THRESHOLD;
+      $this->gathered = '';
+      $this->flags &= ~(1024 | (0x1FFFF << 11));
+      $this->release();
+      $this->flags = ($this->flags & ~(8 | 32 | 64 | 512)) | 16;
+      $this->reset($Socket);
+      if ($wasLarge) {
+         $this->flags |= 4;
+         $this->linger();
+      }
+      else {
+         $Connection->close();
+      }
+
+      return false;
+   }
+   /**
     * Release every persistent transport owner held by this Package.
     */
    protected function release (): void
@@ -4041,6 +4120,15 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       $wasPending = $Transfer !== null && $Transfer->pendingSince !== 0;
       $wasDraining = $this->drainingAt === PHP_INT_MAX;
       $hadCarryDeadline = $Transfer !== null && ($Transfer->carryStarted !== 0 || $Transfer->carryDeadline !== 0);
+      $wasTorn = self::$Torn !== null
+         && ($this->expired || $this->Decoder !== null)
+         && isSet(self::$Torn[$this]);
+      if ($wasTorn && self::$Torn !== null) {
+         unset(self::$Torn[$this]);
+         if (count(self::$Torn) === 0) {
+            self::$Torn = null;
+         }
+      }
       $Accountant = $Transfer?->Accountant;
 
       $this->pendingBuffer = '';
@@ -4074,7 +4162,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       }
       $this->flags &= ~(1 | 4 | 8 | 32 | 64 | 512);
       $this->carry = '';
-      if ($hadCarryDeadline && $Connection !== null) {
+      if (($hadCarryDeadline || ($wasTorn && $this->Decoder === null)) && $Connection !== null) {
          self::drop($Connection, false);
       }
       if (self::$PendingWatch !== null && isSet(self::$PendingWatch[$this])) {
@@ -4241,8 +4329,6 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
       $close = array_key_exists('close', $queued) ? (bool) $queued['close'] : false;
 
-      $read = 0; // int Socket read in bytes
-
       // @ Check free space in dir of file
       try {
          if (disk_free_space(dirname($file)) < $length) {
@@ -4253,24 +4339,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          return false;
       }
 
-      // @ Set over / rate
-      $over = 0;
-      $rate = 1 * 1024 * 1024; // 1 MB (1048576) = Max rate to read/send data file by loop
-
-      if ($length > 0 && $length < $rate) {
-         $rate = $length;
-      }
-      else if ($length > $rate) {
-         $over = $length % $rate;
-      }
-
       // @ Download File
-      if ($over > 0) {
-         $read += $this->download($Socket, $Handler, $over, $over);
-         $length -= $over;
-      }
-
-      $read += $this->download($Socket, $Handler, $rate, $length);
+      $rate = 1 * 1024 * 1024; // 1 MB (1048576) = Max rate to read data file by loop
+      $read = $this->download($Socket, $Handler, $rate, $length);
    
       // @ Try to close the file Handler
       try {
@@ -4320,7 +4391,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $key = array_key_first($this->Transfer->uploading);
          $queued = &$this->Transfer->uploading[$key];
          if (! is_array($queued)) { // @phpstan-ignore-line (public queue may be corrupted at runtime)
-            $this->abort($Socket);
+            $this->refuse($Socket);
             return $written;
          }
          if (
@@ -4328,21 +4399,21 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             || ! is_string($queued['file'])
             || $queued['file'] === ''
          ) {
-            $this->abort($Socket);
+            $this->refuse($Socket);
             return $written;
          }
          $file = $queued['file'];
 
          $partsValue = $queued['parts'] ?? null;
          if (! is_array($partsValue)) {
-            $this->abort($Socket);
+            $this->refuse($Socket);
             return $written;
          }
          $queued['parts'] = $partsValue;
 
          $padsValue = $queued['pads'] ?? [];
          if (! is_array($padsValue)) {
-            $this->abort($Socket);
+            $this->refuse($Socket);
             return $written;
          }
          $queued['pads'] = $padsValue;
@@ -4354,7 +4425,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   is refused too.
          $identity = self::identify($queued['identity'] ?? null);
          if ($identity === null) {
-            $this->abort($Socket);
+            $this->refuse($Socket);
             return $written;
          }
 
@@ -4364,14 +4435,14 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          while ($parts !== []) {
             $partKey = array_key_first($parts);
             if (! is_array($parts[$partKey])) {
-               $this->abort($Socket);
+               $this->refuse($Socket);
                return $written;
             }
 
             $part = &$parts[$partKey];
             $pad = $pads[$partKey] ?? [];
             if (! is_array($pad)) {
-               $this->abort($Socket);
+               $this->refuse($Socket);
                return $written;
             }
 
@@ -4415,7 +4486,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                || $offsetValue > $identity['size']
                || $lengthValue > $identity['size'] - $offsetValue
             ) {
-               $this->abort($Socket);
+               $this->refuse($Socket);
                return $written;
             }
 
@@ -4443,7 +4514,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   || $link['dev'] !== $identity['dev']
                   || $link['ino'] !== $identity['ino']
                ) {
-                  $this->abort($Socket);
+                  $this->refuse($Socket);
                   return $written;
                }
 
@@ -4455,7 +4526,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                }
 
                if ($Handler === false) {
-                  $this->abort($Socket);
+                  $this->refuse($Socket);
                   return $written;
                }
 
@@ -4468,7 +4539,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   }
 
                   if ($stat === false) {
-                     $this->abort($Socket);
+                     $this->refuse($Socket);
                      return $written;
                   }
 
@@ -4491,7 +4562,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   //   already on the wire or in `pendingBuffer`, and HTTP/1
                   //   has no RST_STREAM. Closing is the only unambiguous
                   //   truncation signal (RFC 9112 §6.3). Note the cost is
-                  //   wider than HTTP/2's: abort() also discards every
+                  //   wider than HTTP/2's: refuse() also discards every
                   //   already-encoded response still in `pendingResponses`.
                   if (
                      ($stat['mode'] & 0170000) !== 0100000
@@ -4504,7 +4575,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                         . PHP_EOL
                      );
 
-                     $this->abort($Socket);
+                     $this->refuse($Socket);
                      return $written;
                   }
 
@@ -4516,7 +4587,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
                   }
 
                   if ($seeked !== 0) {
-                     $this->abort($Socket);
+                     $this->refuse($Socket);
                      return $written;
                   }
 
@@ -4564,7 +4635,7 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
             // @ Multipart append follows the exact same ownership transfer.
             $pad = $pads[$partKey] ?? [];
             if (! is_array($pad)) {
-               $this->abort($Socket);
+               $this->refuse($Socket);
                return $written;
             }
             $appendValue = $pad['append'] ?? null;
@@ -4628,23 +4699,31 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
    /**
     * Download data from the client
     *
+    * It returns with fewer bytes than asked when the peer ends, when the file
+    * takes no more, or when nothing arrives for `$connectionIdleTimeout`
+    * seconds (`0`: no limit). It waits for the bytes: the event loop stops
+    * meanwhile. What the peer sent behind the file goes to the next
+    * `reading()`: a caller that reads the socket itself takes it before it
+    * yields to the loop.
+    *
     * @param resource $Socket 
     * @param resource $Handler 
-    * @param int $rate 
+    * @param int $rate The most one read takes.
     * @param int $length 
     *
-    * @return int 
+    * @return int The bytes stored.
     */
    public function download (&$Socket, &$Handler, int $rate, int $length): int
    {
-      $read = 0;
       $stored = 0;
+      $idle = Server::$connectionIdleTimeout;
+      $silent = microtime(true);
 
       while ($stored < $length) {
          // ! Socket
-         // @ Read buffer from Client
+         // @ Read buffer from Client: never past the length, what follows it is not of the file
          try {
-            $buffer = @fread($Socket, $rate); // @phpstan-ignore-line
+            $buffer = @fread($Socket, min($rate, $length - $stored)); // @phpstan-ignore-line
          }
          catch (Throwable) {
             break;
@@ -4652,41 +4731,75 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
 
          if ($buffer === false) break;
 
-         $read += strlen($buffer);
-
-         // @ Write part of data (if exists) using Handler
-         while ($read) {
-            // ! File
+         // ? Nothing to read: the peer ended, or its next bytes are on the way.
+         //   Only an empty read asks for the end: over TLS, after any other one
+         //   OpenSSL may still hold the rest of a record
+         if ($buffer === '') {
             try {
-               $written = @fwrite($Handler, $buffer, $read); // @phpstan-ignore-line
+               if (@Probe::end($Socket)) break;
+
+               $reads = [$Socket];
+               $writes = [];
+               $interrupted = false;
+               // ! A signal ends the wait early: the time since the last bytes is what counts
+               $ready = @Selector::poll($reads, $writes, 1, interrupted: $interrupted);
+               // ? No wait on this descriptor (PHP 8.5, from `FD_SETSIZE` on)
+               if ($ready === false && $interrupted === false) {
+                  usleep(1_000);
+               }
             }
             catch (Throwable) {
                break;
             }
 
-            if ($written === false) break;
-            if ($written === 0) continue;
+            if ($idle > 0 && microtime(true) - $silent >= $idle) break;
 
-            $stored += $written;
+            continue;
+         }
 
-            if ($written < $read) {
-               $buffer = substr($buffer, $written);
-               $read -= $written;
-               continue;
+         $silent = microtime(true);
+
+         // @@ Write what was read using Handler
+         $size = strlen($buffer);
+         while ($size > 0) {
+            // ! File
+            try {
+               $written = @fwrite($Handler, $buffer, $size);
+            }
+            catch (Throwable) {
+               break 2;
             }
 
-            break;
-         }
+            // ? A file that takes nothing will not take it later (a full disk)
+            if ($written === false || $written === 0) break 2;
 
-         // @ Check Socket EOF (End-Of-File)
-         try {
-            $end = @feof($Socket);
+            $stored += $written;
+            $size -= $written;
+            if ($size > 0) {
+               $buffer = substr($buffer, $written);
+            }
          }
-         catch (Throwable) {
-            break;
-         }
+      }
 
-         if ($end) break;
+      // ? Over TLS the file may end inside a record: OpenSSL holds the rest,
+      //   and no `Io\Poll` wait reports it
+      if ($stored > 0 && isSet(Server::$Event) && is_resource($Socket)) {
+         Probe::surface($Socket);
+
+         if (stream_get_meta_data($Socket)['unread_bytes'] > 0) {
+            $Rest = $Socket;
+            Server::$Event->defer((int) hrtime(true), function () use ($Rest): void {
+               // ? Not when they were taken meanwhile, by another read or by the caller
+               if (is_resource($Rest) && stream_get_meta_data($Rest)['unread_bytes'] > 0) {
+                  $this->reading($Rest);
+               }
+
+               // ? Whoever took them may have met the end behind them, and no event tells it again
+               if (is_resource($Rest) && stream_get_meta_data($Rest)['eof']) {
+                  $this->reading($Rest);
+               }
+            });
+         }
       }
 
       return $stored;

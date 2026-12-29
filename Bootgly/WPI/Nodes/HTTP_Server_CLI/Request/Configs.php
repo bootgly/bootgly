@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
+use InvalidArgumentException;
+
 use Bootgly\ABI\Argument;
 use Bootgly\ABI\Configs as Configuring;
 
@@ -45,10 +47,25 @@ class Configs implements Configuring
    public private(set) null|int $maxMultipartFiles;
    /** Maximum bytes every spooled download may keep on disk. */
    public private(set) null|int $downloadsMaxBytesOnDisk;
+   /** Maximum decoded body bytes of one opt-in streamed HTTP/2 request. */
+   public private(set) null|int $maxStreamBodySize;
+   /** Maximum seconds a streamed HTTP/2 request may go without >= 16 KiB real DATA progress while its receive window is open. */
+   public private(set) null|int $maxStreamIdleTime;
+   /** Maximum total wall-clock seconds an opt-in streamed HTTP/2 request body may stay open. */
+   public private(set) null|int $maxStreamWallTime;
+   /**
+    * Maximum total wall-clock seconds to receive a complete request body across
+    * HTTP/1.1 (Content-Length, multipart/form-data, chunked) and HTTP/2
+    * buffered/multipart paths (`null` keeps each decoder's built-in default:
+    * 60 s Content-Length/multipart, 30 s chunked, 300 s HTTP/2).
+    */
+   public private(set) null|int $maxBodyTime;
 
 
    /**
     * @param Argument $Named Guard slot — never pass it; it only rejects positional calls.
+    *
+    * @throws InvalidArgumentException When any body or streamed-request limit is out of range.
     */
    public function __construct (
       Argument $Named = Argument::Undefined,
@@ -59,9 +76,34 @@ class Configs implements Configuring
       null|int $maxMultipartHeaderSize = null,
       null|int $maxMultipartFields = null,
       null|int $maxMultipartFiles = null,
-      null|int $downloadsMaxBytesOnDisk = null
+      null|int $downloadsMaxBytesOnDisk = null,
+      null|int $maxStreamBodySize = null,
+      null|int $maxStreamIdleTime = null,
+      null|int $maxStreamWallTime = null,
+      null|int $maxBodyTime = null
    )
    {
+      if ($maxStreamBodySize !== null && $maxStreamBodySize < 0) {
+         throw new InvalidArgumentException(
+            '`maxStreamBodySize` must be non-negative.'
+         );
+      }
+      if ($maxStreamIdleTime !== null && $maxStreamIdleTime < 1) {
+         throw new InvalidArgumentException(
+            '`maxStreamIdleTime` must be at least 1 second.'
+         );
+      }
+      if ($maxStreamWallTime !== null && $maxStreamWallTime < 1) {
+         throw new InvalidArgumentException(
+            '`maxStreamWallTime` must be at least 1 second.'
+         );
+      }
+      if ($maxBodyTime !== null && $maxBodyTime < 1) {
+         throw new InvalidArgumentException(
+            '`maxBodyTime` must be at least 1 second.'
+         );
+      }
+
       // * Config
       $this->maxFileSize = $maxFileSize;
       $this->maxBodySize = $maxBodySize;
@@ -73,5 +115,9 @@ class Configs implements Configuring
       $this->maxMultipartFiles = $maxMultipartFiles;
 
       $this->downloadsMaxBytesOnDisk = $downloadsMaxBytesOnDisk;
+      $this->maxStreamBodySize = $maxStreamBodySize;
+      $this->maxStreamIdleTime = $maxStreamIdleTime;
+      $this->maxStreamWallTime = $maxStreamWallTime;
+      $this->maxBodyTime = $maxBodyTime;
    }
 }

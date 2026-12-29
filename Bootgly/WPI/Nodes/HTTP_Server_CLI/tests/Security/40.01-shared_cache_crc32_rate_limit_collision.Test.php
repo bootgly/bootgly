@@ -55,7 +55,7 @@ $RateLimit = new RateLimit(
 return new Test(
    description: 'Shared-cache CRC32 collisions must not reset RateLimit counters',
    Separator: new Separator(line: true),
-   skip: extension_loaded('sysvshm') === false || extension_loaded('sysvsem') === false,
+   skip: extension_loaded('shmop') === false || extension_loaded('sysvsem') === false,
 
    requests: [
       static function () use ($controlKey): string {

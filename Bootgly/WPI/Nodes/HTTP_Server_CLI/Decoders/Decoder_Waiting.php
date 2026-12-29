@@ -77,14 +77,16 @@ class Decoder_Waiting extends Decoders implements Disconnecting
    /**
     * Has the absolute Content-Length body decode deadline been reached? (H-HSC-19)
     *
-    * Anchored to `$decoded` (`BODY_DEADLINE` = 60 s, set once in `init()`), so
-    * slow drips cannot push the deadline back. Polled once a second by
-    * `Connection::inspect()` so silent peers release worker `Bodies` memory and
-    * receive `408 Request Timeout` even when `connectionIdleTimeout === 0`.
+    * Anchored to `$decoded` (`Request::$maxBodyTime ?? BODY_DEADLINE`, default
+    * 60 s, set once in `init()`), so slow drips cannot push the deadline back.
+    * Polled once a second by `Connection::inspect()` so silent peers release
+    * worker `Bodies` memory and receive `408 Request Timeout` even when
+    * `connectionIdleTimeout === 0`.
     */
    public function expire (null|Packages $Package = null): bool
    {
-      if ($this->decoded === 0 || (time() - $this->decoded) < self::BODY_DEADLINE) {
+      $deadline = max(1, Request::$maxBodyTime ?? self::BODY_DEADLINE);
+      if ($this->decoded === 0 || (time() - $this->decoded) < $deadline) {
          return false;
       }
 

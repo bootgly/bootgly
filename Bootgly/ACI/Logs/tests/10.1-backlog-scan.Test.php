@@ -2,13 +2,13 @@
 
 use Bootgly\ACI\Logs\Backlog;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: 'Backlog::scan() lists log files with rotations ordered oldest-first before their active file',
    test: function () {
-      $dir = sys_get_temp_dir() . '/bootgly-backlog-scan-' . uniqid();
-      mkdir($dir, 0o775, true);
+      $dir = Temporaries::reserve('backlog-scan');
 
       // ! Two channels, one rotated
       file_put_contents("$dir/App.log", '');

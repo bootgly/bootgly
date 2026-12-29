@@ -112,6 +112,9 @@ class Test extends Base
     * @param array<Closure> $requests Multi-request closures.
     * @param null|int $responseLength Expected response length.
     * @param array<null|int> $responseLengths Per-request response lengths.
+    * @param bool $keepAlive Serve every response of this case over one connection.
+    * @param null|int $retry How many times this case runs again, alone, when it fails — never when the harness
+    *        stopped there and left the cases after it not reached.
     */
    public function __construct (
       // * Data (required)
@@ -130,6 +133,8 @@ class Test extends Base
       null|int $responseLength = null,
       array $responseLengths = [],
       bool $keepAlive = false,
+      // * Config (optional - inherited)
+      null|int $retry = null,
    )
    {
       foreach ($responses as $responseFactory) {
@@ -156,6 +161,7 @@ class Test extends Base
          skip: $skip,
          ignore: $ignore,
          retest: $retest,
+         retry: $retry,
       );
 
       // * Data

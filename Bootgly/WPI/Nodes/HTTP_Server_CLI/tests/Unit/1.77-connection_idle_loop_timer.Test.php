@@ -61,6 +61,14 @@ return new Test(
             usleep((int) max(1, min(20_000, $left / 1_000)));
          }
       };
+      // ! Whole seconds a connection was armed for. The second it was armed in is one of those from
+      //   `$since` to now, two of them when a boundary falls between: `$interval` when its due second
+      //   fits one, else the distance from `$since`
+      $ahead = static function (Connection $Connection, int $interval, int $since): int {
+         $due = $Connection->due;
+
+         return $due >= $since + $interval && $due <= time() + $interval ? $interval : $due - $since;
+      };
       $Sockets = [];
       $Connecteds = [];
       // ! A real established loopback pair: the Connection needs a peer name
@@ -87,6 +95,7 @@ return new Test(
       $OldEvent = isset(TCP_Server_CLI::$Event) ? TCP_Server_CLI::$Event : null;
       $oldContext = isset(TCP_Server_CLI::$context) ? TCP_Server_CLI::$context : null;
       $oldIdle = TCP_Server_CLI::$connectionIdleTimeout;
+      $OldHandler = pcntl_signal_get_handler(SIGALRM);
       $NS = 1_000_000_000;
 
       yield assert(
@@ -120,46 +129,79 @@ return new Test(
             //       task, so no alarm is armed
             TCP_Server_CLI::$connectionIdleTimeout = 1;
             $idle = $intervals($Reactor);
-            $registered = (int) hrtime(true);
+            $opened = time();
             $Idle = $open();
             $Busy = $open();
-            $ahead = [$Idle->due - time(), $Busy->due - time()];
+            $dues = [$ahead($Idle, 1, $opened), $ahead($Busy, 1, $opened)];
 
             yield assert(
                assertion: $idle === [] && $intervals($Reactor) === [$NS]
-                  && $ahead[0] >= 0 && $ahead[0] <= 1 && $ahead[1] >= 0 && $ahead[1] <= 1
+                  && $dues === [1, 1]
                   && $supervised($Idle) && $supervised($Busy)
                   && $Idle->timers === [] && $Busy->timers === []
                   && Registry::snapshot() === [],
                description: "[{$name}] on a loop with recurring timers the first connection arms one one-second sweep for the worker, every connection after it only joins — a due second each, no loop timer and no static Timer task of its own — observed: "
-                  . json_encode(['idle' => $idle, 'loop' => $intervals($Reactor), 'ahead' => $ahead, 'timers' => [$Idle->timers, $Busy->timers], 'static' => Registry::snapshot()])
+                  . json_encode(['idle' => $idle, 'loop' => $intervals($Reactor), 'dues' => $dues, 'timers' => [$Idle->timers, $Busy->timers], 'static' => Registry::snapshot()])
             );
 
             // @@ B) Idle expiration on the sweep: not before the interval, then
             //       the silent connection goes and the one that wrote is renewed once
-            $wait($registered + (int) (0.5 * $NS));
-            $tick->invoke($Reactor);
-            $early = [$Idle->status, $Busy->status];
+            // ! The ticks are placed by what they must find, the deadline of the sweep's timer and the
+            //   due second of the connections: a clock read before those opened would time the opening
+            $sweeps = static fn (): int => (int) array_column($repeatersOf($Reactor), 'deadline')[0];
+            $reach = static function (int $second) use ($sweeps, $wait): void {
+               $wait($sweeps());
+               while (time() < $second) {
+                  usleep(1_000);
+               }
+            };
+            // ! The early tick counts only when the clock, read after it, is still short of the sweep's
+            //   deadline: past it that sweep is right to reap, and this process was only not scheduled in
+            //   time. The leg is then made again, on two fresh connections that join the running sweep
+            $tries = 0;
+            do {
+               if ($tries > 0) {
+                  $Idle->close();
+                  $Busy->close();
+                  $Idle = $open();
+                  $Busy = $open();
+               }
+               $tries++;
+               $deadline = $sweeps();
+               $wait($deadline - (int) (0.5 * $NS));
+               $tick->invoke($Reactor);
+               $early = [$Idle->status, $Busy->status];
+               $timely = (int) hrtime(true) < $deadline;
+            }
+            while ($timely === false && $tries < 20);
+
+            yield assert(
+               assertion: $timely,
+               description: "[{$name}] a tick placed half a second before the sweep's deadline ends before it — observed: late in all {$tries} tries: this process was not scheduled in time, or the tick itself waited, so the leg cannot tell an early reap from a due one"
+            );
+
             $Busy->writes++;
-            $wait($registered + (int) (1.1 * $NS));
+            $reach(max($Idle->due, $Busy->due));
+            $renewed = time();
             $tick->invoke($Reactor);
-            $first = [$Idle->status, $Busy->status, $Idle->due, $supervised($Idle), $supervised($Busy)];
-            $wait($registered + (int) (2.2 * $NS));
+            $first = [$Idle->status, $Busy->status, $Idle->due, $supervised($Idle), $supervised($Busy), $ahead($Busy, 1, $renewed)];
+            $reach($Busy->due);
             $tick->invoke($Reactor);
             $second = [$Busy->status, $Busy->due, $supervised($Busy), $intervals($Reactor)];
 
             yield assert(
                assertion: $early === [Connections::STATUS_ESTABLISHED, Connections::STATUS_ESTABLISHED]
-                  && $first === [Connections::STATUS_CLOSED, Connections::STATUS_ESTABLISHED, 0, false, true]
+                  && $first === [Connections::STATUS_CLOSED, Connections::STATUS_ESTABLISHED, 0, false, true, 1]
                   && $second === [Connections::STATUS_CLOSED, 0, false, [$NS]],
                description: "[{$name}] the silent connection is closed by the sweep that follows its interval — released from inside the walk — a write renews the other for exactly one more interval, and the sweep stays armed with nothing left to supervise — observed: "
-                  . json_encode(['early' => $early, 'first' => $first, 'second' => $second])
+                  . json_encode(['tries' => $tries, 'early' => $early, 'first' => $first, 'second' => $second])
             );
 
             // @@ C) close() takes the connection off the sweep and releases it
             TCP_Server_CLI::$connectionIdleTimeout = 3600;
+            $opened = time();
             $Closed = $open();
-            $before = [$Closed->due - time(), $supervised($Closed)];
+            $before = [$ahead($Closed, 3600, $opened), $supervised($Closed)];
             $Closed->close();
             $after = [$Closed->due, $supervised($Closed)];
             $Closed->close();
@@ -216,6 +258,7 @@ return new Test(
             $escaped = false;
             try {
                $wait($registered + (int) (2.1 * $NS));
+               $swept = time();
                $tick->invoke($Reactor);
             }
             catch (Throwable) {
@@ -229,7 +272,7 @@ return new Test(
             TCP_Server_CLI::$connectionIdleTimeout = 3600;
             $Joined = $open();
             $joined = [$supervised($Joined), array_keys($repeatersOf($Reactor)) === $sweep];
-            $rearmed = $Watched->due - time();
+            $rearmed = $ahead($Watched, 1, $swept);
             $stopped = [$Watched->watch(0), $Watched->due, $supervised($Watched)];
             $Watched->inspect(time() + 3600);
             $Beside->close();
@@ -239,7 +282,7 @@ return new Test(
                assertion: $installed === [true, true, true, true] && $premature === [0, 0]
                   && $escaped === false && $ran === [1, 1]
                   && $Reported === [['check', ['origin', 'id'], 'loop.repeat']]
-                  && $rearmed >= 0 && $rearmed <= 1
+                  && $rearmed === 1
                   && $Watched->status === Connections::STATUS_ESTABLISHED
                   && $stopped === [true, 0, false] && $runs === [1, 1]
                   && $late === [true, 0, false] && $joined === [true, true],
@@ -311,12 +354,18 @@ return new Test(
             TCP_Server_CLI::$Event = $Driven;
             Connections::sweep();
             TCP_Server_CLI::$connectionIdleTimeout = 1;
-            $registered = (int) hrtime(true);
-            $Ridden = $open();
-            $ridden = [$intervals($Driven), $supervised($Ridden), $supervised($Moved)];
-            Connections::sweep();
-            $ridden[] = $Ridden->status;
-            $wait($registered + (int) (1.1 * $NS));
+            // ! Bracketed by one wall second: the first sweep below runs before the connection is due
+            do {
+               $second = time();
+               $Ridden = $open();
+               $ridden = [$intervals($Driven), $supervised($Ridden), $supervised($Moved), $Ridden->due - $second];
+               Connections::sweep();
+               $ridden[] = $Ridden->status;
+            }
+            while (time() !== $second);
+            while (time() < $Ridden->due) {
+               usleep(1_000);
+            }
             Connections::sweep();
             $ridden[] = $Ridden->status;
             $ridden[] = $intervals($Driven);
@@ -325,12 +374,15 @@ return new Test(
 
             yield assert(
                assertion: $moved === [[$NS], true, false, 1]
-                  && $ridden === [[], true, false, Connections::STATUS_ESTABLISHED, Connections::STATUS_CLOSED, []],
+                  && $ridden === [[], true, false, 1, Connections::STATUS_ESTABLISHED, Connections::STATUS_CLOSED, []],
                description: "[{$name}] a different loop gets a sweep timer of its own over its own connections only; on a loop whose owner already calls sweep() a connection joins with no timer armed, and that call reaps it after its interval — observed: "
                   . json_encode(['moved' => $moved, 'ridden' => $ridden])
             );
 
             // @@ G) A loop without the capability keeps the static Timer, alone
+            // ! That Timer arms the alarm of this process, due in a second: unhandled, it would kill a
+            //   process that was not scheduled in time to reach the close() that disarms it
+            pcntl_signal(SIGALRM, static function (): void {});
             TCP_Server_CLI::$Event = $Legacy;
             TCP_Server_CLI::$connectionIdleTimeout = 3600;
             $Static = $open();
@@ -377,6 +429,7 @@ return new Test(
             }
             Throwables::$reporters = $Reporters;
             Timer::del();
+            pcntl_signal(SIGALRM, $OldHandler);
             TCP_Server_CLI::$connectionIdleTimeout = $oldIdle;
             if ($oldContext !== null) {
                TCP_Server_CLI::$context = $oldContext;

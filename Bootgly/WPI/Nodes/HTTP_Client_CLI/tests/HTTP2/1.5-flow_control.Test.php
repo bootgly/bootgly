@@ -84,6 +84,62 @@ return new Test(
          ->to->be([1, HTTP2::FRAME_DATA, 15, true, ''])
          ->assert();
 
+      // @ SEND cost: windows wide open, a body is framed in one pass whose CPU grows with the body — not
+      //   with its square, as it does when the rest is cut for every frame. The yardstick is a plain pass
+      //   over the same bytes: neither the machine's speed nor its scheduler has a say
+      $spend = static function (Closure $Work): float {
+         $before = getrusage();
+         $Work();
+         $after = getrusage();
+         $spent = 0.0;
+         foreach (['ru_utime', 'ru_stime'] as $kind) {
+            $spent += ($after["{$kind}.tv_sec"] - $before["{$kind}.tv_sec"]) * 1_000
+               + ($after["{$kind}.tv_usec"] - $before["{$kind}.tv_usec"]) / 1_000;
+         }
+
+         return $spent;
+      };
+      $body = str_repeat('b', 8_388_608);
+      $yardstick = $spend(static function () use ($body): void {
+         $framed = '';
+         for ($offset = 0; $offset < 8_388_608; $offset += 16_384) {
+            $framed .= Frame::pack(HTTP2::FRAME_DATA, 0, 1, substr($body, $offset, 16_384));
+         }
+      });
+      $Wide = new Session;
+      $Server = new Settings;
+      $Server->window = 2_147_483_647;
+      $Wide->feed(
+         Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, $Server->pack())
+         . Frame::pack(HTTP2::FRAME_WINDOW_UPDATE, 0, 0, pack('N', 2_147_483_647 - 65_535))
+      );
+      $Wide->outbox = '';
+      $id = 0;
+      $spent = $spend(static function () use ($Wide, $body, &$id): void {
+         $id = $Wide->open('POST', 'https', 'example.com', '/u', [], $body);
+      });
+      $frames = $parse($Wide->outbox);
+      $last = $frames[count($frames) - 1];
+      yield new Assertion(
+         description: 'An 8 MiB body → 512 DATA of 16384 octets, END_STREAM on the last, backlog empty',
+      )
+         ->expect([
+            count($frames),
+            implode('', array_column(array_slice($frames, 1), 'payload')) === $body,
+            count(array_filter($frames, static fn (array $frame): bool => ($frame['flags'] & HTTP2::FLAG_END_STREAM) !== 0)),
+            ($last['flags'] & HTTP2::FLAG_END_STREAM) !== 0,
+            $Wide->Streams[$id]->backlog ?? null
+         ])
+         ->to->be([513, true, 1, true, ''])
+         ->assert();
+      yield new Assertion(
+         description: "Framing it costs less than ten plain passes over it ({$spent} ms of CPU, one pass {$yardstick} ms)",
+      )
+         ->expect($spent < 10 * max($yardstick, 1.0))
+         ->to->be(true)
+         ->assert();
+      unset($body, $frames, $last, $Wide);
+
       // @ RECEIVE flow: 2 × 16384 DATA octets cross the 32768 replenish
       //   threshold → WINDOW_UPDATE for the connection AND the stream
       $Receiver = new Session;

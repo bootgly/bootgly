@@ -1,4 +1,13 @@
 <?php
+/*
+ * --------------------------------------------------------------------------
+ * Bootgly PHP Framework
+ * Developed by Rodrigo Vieira (@rodrigoslayertech)
+ * Copyright (c) 2023-present Bootgly and contributors
+ * Licensed under MIT
+ * --------------------------------------------------------------------------
+ */
+
 
 use Bootgly\ACI\Process\State;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -36,11 +45,12 @@ return new Test(
          $workerMaster = false;
          $wrongParent = false;
          if ($PID > 0) {
-            usleep(50000);
             $worker = $Holder->authenticate($PID, getmypid());
             $workerMaster = $Holder->authenticate($PID);
             $wrongParent = $Holder->authenticate($PID, getmypid() + 1);
-            posix_kill($PID, SIGTERM);
+            // ! Never SIGTERM: a child that inherited a handler for it, and
+            //   takes it before its sleep, sleeps on for the whole 5 s
+            posix_kill($PID, SIGKILL);
             pcntl_waitpid($PID, $status);
             $PID = -1;
          }
@@ -53,15 +63,18 @@ return new Test(
             $Holder->detach();
             exit(0);
          }
+         $mark = '';
          $sessionRejected = false;
          if ($SessionPID > 0) {
-            $deadline = microtime(true) + 2.0;
-            while (is_file($marker) === false && microtime(true) < $deadline) {
+            // @ Wait for what the marker says, not for the file: the child
+            //   creates it empty, and may be descheduled before it writes
+            $deadline = microtime(true) + 10.0;
+            while (($mark = (string) @file_get_contents($marker)) === '' && microtime(true) < $deadline) {
                usleep(1000);
             }
-            $sessionRejected = @file_get_contents($marker) === 'ready'
+            $sessionRejected = $mark === 'ready'
                && $Holder->authenticate($SessionPID) === false;
-            posix_kill($SessionPID, SIGTERM);
+            posix_kill($SessionPID, SIGKILL);
             pcntl_waitpid($SessionPID, $sessionStatus);
             $SessionPID = -1;
          }
@@ -92,7 +105,7 @@ return new Test(
          );
          yield assert(
             assertion: $sessionRejected,
-            description: 'an inherited holder cannot impersonate the master by becoming a session leader'
+            description: "an inherited holder cannot impersonate the master by becoming a session leader (its marker: '{$mark}')"
          );
          yield assert(
             assertion: $unsafeMode === false,
@@ -112,7 +125,7 @@ return new Test(
             }
             $reaped = pcntl_waitpid($childPID, $status, WNOHANG);
             if ($reaped === 0) {
-               posix_kill($childPID, SIGTERM);
+               posix_kill($childPID, SIGKILL);
                pcntl_waitpid($childPID, $status);
             }
          }

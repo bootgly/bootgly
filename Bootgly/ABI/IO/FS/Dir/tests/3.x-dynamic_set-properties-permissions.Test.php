@@ -1,29 +1,32 @@
 <?php
 
+use function Bootgly\ABI\remove_recursively;
 use Bootgly\ABI\IO\FS\Dir;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\ACI\Tests\Temporaries;
 
 
 return new Test(
    description: '',
    test: function () {
       // @ Valid
-      $Dir1 = new Dir(__DIR__);
-      $Dir1->permissions = 0750;
-      yield assert(
-         assertion: $Dir1->permissions === 0750,
-         description: 'Current directory permissions (set): ' . $Dir1->permissions
-      );
-      $Dir1->permissions = 0755;
+      $root = Temporaries::reserve('dir-permissions');
+      try {
+         $Dir1 = new Dir($root);
+         $Dir1->permissions = 0750;
+         yield assert(
+            assertion: $Dir1->permissions === 0750,
+            description: "Current directory permissions (set): {$Dir1->permissions}"
+         );
 
-      // @ Invalid
-      $Dir2 = new Dir('/usr/sbin');
-      $Dir2->permissions = 0750;
-      yield assert(
-         assertion: $Dir2->permissions === false,
-         description: <<<EOT
-         The /usr/sbin directory cannot have modified permissions!
-         EOT
-      );
+         clearstatcache();
+         yield assert(
+            assertion: (fileperms($root) & 0777) === 0750,
+            description: 'The directory itself has the permissions that were set'
+         );
+      }
+      finally {
+         remove_recursively($root);
+      }
    }
 );

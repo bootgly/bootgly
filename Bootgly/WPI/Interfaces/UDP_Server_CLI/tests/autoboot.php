@@ -54,7 +54,7 @@ return new Suite(
       '1.16-stats_reset_shape',
       // # 1.0.x (UDP-19, UDP-21): only revive() forks a worker; every loop reaps only through a PID 1 reap()
       '1.17-master_loop_pins',
-      // # 1.0.x (UDP-19): a reloaded master and its workers keep the launcher's mask
+      // # 1.0.x (UDP-19): a reloaded master and its workers keep the launcher's mask, and no stop is lost around the reload
       '1.18-reload_signal_state',
       // # 1.0.x (UDP-19): a master running as PID 1 reaps the orphans it inherits
       '1.19-pid1_orphan_reap',
@@ -85,5 +85,7 @@ return new Suite(
       '1.32-collectors-reboot',
       // # 1.5.0: UDP master outlives refused state saves in revive/pause/resume and retries across all 4 master loops
       '1.33-revive-state-refusal',
+      // # 1.6.0-beta.3 (Items 44, 41, 43, 47, 49b, 50): UDP reload preflight, shutdown isolation, error FD, preflightTimeout + worker respawn & script FD hygiene
+      '1.34-reload-preflight-and-hygiene',
    ]
 );

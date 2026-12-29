@@ -17,6 +17,7 @@ use function usleep;
 use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionProperty;
 
 use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
@@ -41,7 +42,8 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -52,6 +54,8 @@ return new Suite(
       // @ Boot a TLS server on the typed AutoTLS config: first boot forges
       //   the self-signed bootstrap and binds immediately; the HTTP-01 gate
       //   (port 8078, unprivileged) forks the persistent helper.
+      // ! The specs need that helper: how soon the scheduler starts it must not decide them
+      new ReflectionProperty(HTTP_Server_CLI::class, 'helperAckTimeout')->setValue(null, 30.0);
       $HTTP_Server_CLI = new HTTP_Server_CLI(Mode: Modes::Test);
       try {
          // ! Start with a clean challenge charter table so any stale charter
@@ -135,6 +139,7 @@ return new Suite(
       '1.6-startup',
       '1.7-certifier',
       '1.8-pause',
-      '1.9-console'
+      '1.9-console',
+      '1.10-supervise_resilience'
    ]
 );

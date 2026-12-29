@@ -72,8 +72,8 @@ return new Test(
       };
       $body = '{"secret":"s1"}';
 
-      // @@ One leg per encoder
-      foreach (['production' => Encoder_::class, 'testing' => Encoder_Testing::class] as $leg => $class) {
+      // @@ One leg per encoder (production last to restore the suite's Encoder_)
+      foreach (['testing' => Encoder_Testing::class, 'production' => Encoder_::class] as $leg => $class) {
          // @ Arm the Received gate on this leg's encoder
          $Arming = $Connect();
          $HPACK = new HPACK(4096);

@@ -109,4 +109,20 @@ abstract class Database
          throw $Failure;
       }
    }
+
+   /**
+    * Block the worker until one of the unfinished operations may go on, for one
+    * second at most: the caller then looks at all of them again.
+    *
+    * Used by synchronous waits outside a deferred Fiber (`Pool::block()`):
+    * sleeps on the active sockets instead of spinning, waits for slots returning
+    * by time (`Pool::$vacancy`), and refuses parked operations that have no
+    * active sibling in this group to free their pool or pinned connection.
+    *
+    * @param array<int,Operation> $Operations
+    */
+   public function block (array $Operations): void
+   {
+      $this->Pool->block($Operations);
+   }
 }

@@ -21,6 +21,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Tests\Suite;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 
 
 /**
@@ -40,7 +41,8 @@ return new Suite(
 
       // @ A project context is required for the process state lock.
       if ( ! defined('BOOTGLY_PROJECT') ) {
-         $projectFile = BOOTGLY_ROOT_DIR . 'projects/Demo/HTTP_Server_CLI/HTTP_Server_CLI.Project.php';
+         // ! A copy: the suites of one process share it, and some cases write in it
+         $projectFile = BOOTGLY_ROOT_DIR . 'Bootgly/WPI/Nodes/HTTP_Server_CLI/tests/fixtures/demo_project.php';
          $TestProject = require $projectFile;
          define('BOOTGLY_PROJECT', $TestProject);
       }
@@ -68,7 +70,7 @@ return new Suite(
       $HTTP_Server_CLI->Process->State->clean();
 
       // @ The session stores of the routes: their segment removed
-      $Store = new Cache(['driver' => 'shared', 'segment' => 0x4d43505a, 'size' => 1_048_576]);
+      $Store = new Cache(['driver' => 'shared', 'segment' => Segments::derive(Segments::CLIENT), 'size' => 1_048_576]);
       // ! Attach (a cheap read) — destroy() removes an attached segment only
       $Store->check('teardown');
       $Driver = $Store->Driver;
@@ -88,5 +90,8 @@ return new Suite(
       '1.5-mcp-http-client-sse',
       '1.6-mcp-http-client-deferral',
       '1.7-mcp-http-client-oauth',
+      '1.8-mcp-http-client-pins',
+      '1.9-mcp-http-client-streaming',
+      '1.10-mcp-http-client-resolution',
    ]
 );

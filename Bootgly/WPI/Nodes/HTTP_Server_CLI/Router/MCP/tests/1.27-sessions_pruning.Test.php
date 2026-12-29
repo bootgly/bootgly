@@ -19,6 +19,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\MCP;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Client;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\MCP\Segments;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test;
 
 
@@ -39,8 +40,8 @@ $Server = new RPC\MCP(
    Lister: static fn (mixed $context): array => [],
    Caller: static fn (string $name, array $arguments, mixed $context): array => ['content' => [], 'isError' => false]
 );
-$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.27:']), TTL: 2, streams: 0, sessions: 2);
-$Long = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.27:']), TTL: 60, streams: 0, sessions: 2);
+$Transport = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.27:']), TTL: 2, streams: 0, sessions: 2);
+$Long = new MCP($Server, Cache: new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.27:']), TTL: 60, streams: 0, sessions: 2);
 $Probe = new class {
    /** @var array<string,mixed> */
    public array $answers = [];
@@ -63,7 +64,7 @@ return new Test(
          return Client::call($hostPort, $testIndex, $list, ['X-User' => $user, 'X-Route' => $route, 'Mcp-Session-Id' => $session])['code'];
       };
       $Index = static function (string $user): mixed {
-         $Store = new Cache(['driver' => 'shared', 'segment' => 0x4d435053, 'prefix' => 'mcp-spec-1.27:']);
+         $Store = new Cache(['driver' => 'shared', 'segment' => Segments::derive(), 'prefix' => 'mcp-spec-1.27:']);
 
          return $Store->fetch('principal:' . hash('sha256', "value:{$user}") . ':2');
       };

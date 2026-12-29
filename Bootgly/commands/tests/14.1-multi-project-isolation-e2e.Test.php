@@ -23,6 +23,7 @@ use function chmod;
 use function clearstatcache;
 use function count;
 use function decoct;
+use function end;
 use function escapeshellarg;
 use function exec;
 use function explode;
@@ -441,7 +442,7 @@ if ($hasOpenssl) {
    $cacheKeyHash = hash('sha256', (string) @file_get_contents("{$sessionsDir}/.cache.key"));
 }
 
-$hasSysv = extension_loaded('sysvshm') === true && extension_loaded('sysvsem') === true;
+$hasSysv = extension_loaded('shmop') === true && extension_loaded('sysvsem') === true;
 $mcpPrefix = '';
 $mcpSegment = 0;
 $mcpStampsSegment = 0;
@@ -1166,7 +1167,7 @@ $onFailed = static function (Emission $E) use (&$failed): void { $failed[] = $E-
 $Emitter->listen(Events::Processed, $onProcessed);
 $Emitter->listen(Events::Failed, $onFailed);
 
-// 4b. Read-only failed/ bury() failure emits Failed(false) and throws (non-root)
+// 4b. Read-only failed/ bury() returning false emits Failed(false) with cause and lets the worker continue (non-root)
 $nonRoot = function_exists('posix_geteuid') === false || posix_geteuid() !== 0;
 $buryOk = true;
 if ($nonRoot) {
@@ -1188,15 +1189,17 @@ if ($nonRoot) {
    finally {
       chmod($failedDir, 0755);
    }
-   $buryOk = $buryErr instanceof RuntimeException
-      && str_contains($buryErr->getMessage(), 'Failed to bury job')
-      && $buryErr->getPrevious() instanceof Throwable
+   $buryCause = $failed[0][1] ?? null;
+   $buryOk = $buryErr === null
+      && $buryCause instanceof RuntimeException
+      && str_contains($buryCause->getMessage(), 'Failed to bury job')
+      && $buryCause->getPrevious() instanceof Throwable
       && count($processed) === 0
       && count($failed) === 1
       && ($failed[0][2] ?? null) === false;
 }
 
-// 4c. Missing reserved file complete() failure emits Failed(false) and throws (zero Processed)
+// 4c. Missing reserved file complete() returning false (lost lease) emits Failed(false) and lets the worker continue (zero Processed)
 $processed = [];
 $failed = [];
 $CompleteQ = $Queues->fetch('e2e-complete');
@@ -1211,8 +1214,10 @@ try {
 catch (RuntimeException $Exception) {
    $completeErr = $Exception;
 }
-$completeOk = $completeErr instanceof RuntimeException
-   && str_contains($completeErr->getMessage(), 'Failed to acknowledge completed job')
+$completeCause = $failed[0][1] ?? null;
+$completeOk = $completeErr === null
+   && $completeCause instanceof RuntimeException
+   && str_contains($completeCause->getMessage(), 'Failed to acknowledge completed job')
    && count($processed) === 0
    && count($failed) === 1
    && ($failed[0][2] ?? null) === false;
@@ -1235,7 +1240,7 @@ PHP;
                && ($c4['nextGood'] ?? false) === true
                && ($c4['buryOk'] ?? false) === true
                && ($c4['completeOk'] ?? false) === true,
-            description: "Criterion 4: corrupt .job quarantine, read-only failed/ bury() failure, and missing reserved file complete() failure all emit Failed / throw with zero silent drops (out={$c4Out}, err={$c4Err})"
+            description: "Criterion 4: corrupt .job quarantine throws, while bury() and complete() returning false emit Failed and let the worker continue with zero silent drops (out={$c4Out}, err={$c4Err})"
          );
 
          // # Criterion 5 — 1,000 same-second FIFO jobs in Alpha
@@ -1673,12 +1678,13 @@ PHP;
 
          // # Criterion 9 — RateLimit default `shared` store isolates Alpha & Beta with identical scope,
          //   pins EUID in Shared::derive(), and fails fast via probe() and missing extensions
-         if (extension_loaded('sysvshm') === true && extension_loaded('sysvsem') === true) {
+         if (extension_loaded('shmop') === true && extension_loaded('sysvsem') === true) {
             $mockFile = BOOTGLY_ROOT_BASE . '/Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/Middlewares/tests/0.mock.php';
             $c9Code = <<<'PHP'
 use Bootgly\ABI\Context;
 use Bootgly\ABI\Resources\Cache;
 use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit\Algorithms;
@@ -1709,7 +1715,7 @@ try {
    $keyA = $DriverA instanceof Shared ? $DeriveKey($DriverA) : 0;
    $rawExpectedA = crc32(
       "bootgly.shared\0" . Context::identify() . "\0" . posix_geteuid() . "\0"
-      . (new ReflectionClass(Shared::class))->getFileName()
+      . (new ReflectionClass(Shared::class))->getFileName() . "\0" . Segment::FORMAT
    ) & 0x7fffffff;
    $expectedKeyA = $rawExpectedA > 0 ? $rawExpectedA : 1;
 
@@ -1738,7 +1744,7 @@ try {
       while ($badKey === $keyA || $badKey === $keyB) {
          $badKey = random_int(0x20000000, 0x6fffffff);
       }
-      $BadSHM = shm_attach($badKey, 262_144, 0666);
+      $BadSHM = shmop_open($badKey, 'c', 0666, 262_144);
       $BadSEM = sem_get($badKey, 1, 0600, true);
       try {
          $BadLimit = new RateLimit(
@@ -1761,7 +1767,7 @@ try {
       }
       finally {
          if ($BadSHM !== false) {
-            shm_remove($BadSHM);
+            shmop_delete($BadSHM);
          }
          if ($BadSEM !== false) {
             sem_remove($BadSEM);
@@ -1795,28 +1801,36 @@ PHP;
             [$c9Exit, $c9Out, $c9Err] = $runChild($storage, $c9Code, [$mockFile]);
             $c9 = json_decode($c9Out, true);
 
-            $missingExtOk = true;
+            // ! No answer is a failure: a fatal error prints none
+            $missingExtOk = function_exists('shell_exec') === false;
             $missingExtOut = 'skipped';
             if (function_exists('shell_exec')) {
                $noExtScript = 'spl_autoload_register(static function (string $c) use ($argv): void {'
                   . ' $f = rtrim($argv[1], "/") . "/" . str_replace("\\\\", "/", $c) . ".php";'
                   . ' if (is_file($f)) { require $f; }'
                   . '});'
-                  . '$loaded = extension_loaded("sysvshm") || extension_loaded("sysvsem");'
+                  . '$loaded = extension_loaded("shmop");'
                   . '$err = "";'
                   . 'try { new Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit(limit: 5, window: 60, scope: "auth-login"); }'
                   . 'catch (RuntimeException $E) { $err = $E->getMessage(); }'
-                  . 'echo json_encode(["loaded" => $loaded, "error" => $err]);';
+                  . 'echo "\n", json_encode(["loaded" => $loaded, "error" => $err]);';
+               // ! What a host that comes from 1.5 has: the SysV ones, and no ext-shmop
                $missingExtOut = trim((string) shell_exec(
-                  'PHP_INI_SCAN_DIR= ' . escapeshellarg(PHP_BINARY) . ' -n -r ' . escapeshellarg($noExtScript)
+                  'PHP_INI_SCAN_DIR= ' . escapeshellarg(PHP_BINARY)
+                  . ' -n -d extension=sysvsem -d extension=sysvshm -d display_startup_errors=0 -r ' . escapeshellarg($noExtScript)
                   . ' ' . escapeshellarg(BOOTGLY_ROOT_BASE)
                   . ' 2>&1'
                ));
-               $noExt = json_decode($missingExtOut, true);
-               if (is_array($noExt) && ($noExt['loaded'] ?? true) === false) {
-                  $missingExtOk = str_contains((string) ($noExt['error'] ?? ''), 'ext-sysvshm')
-                     && str_contains((string) ($noExt['error'] ?? ''), 'ext-sysvsem');
-               }
+               $lines = explode("\n", $missingExtOut);
+               $noExt = json_decode((string) end($lines), true);
+               // ? Built into this PHP, ext-shmop cannot be taken away
+               $missingExtOk = is_array($noExt) && (
+                  $noExt['loaded'] === true
+                  || (
+                     str_contains((string) $noExt['error'], 'ext-shmop')
+                     && str_contains((string) $noExt['error'], 'ext-sysvsem')
+                  )
+               );
             }
 
             yield assert(

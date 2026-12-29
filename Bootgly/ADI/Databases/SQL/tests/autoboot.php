@@ -24,5 +24,12 @@ return new Suite(
       '2.6-transact-postgresql_live',
       '2.7-transact-mysql_live',
       '2.8-transaction-abort_in_flight',
+      '2.9-transaction-abandoned',
+      '3.1-locks-database-live',
+      '3.2-queues-database-live',
+      '3.3-sql-pin',
+      '3.4-postgresql_encoder_arrays',
+      // # 1.6.0: MySQL/MariaDB partial-zero dates/datetimes stay raw strings across text and binary protocols
+      '3.5-mysql_partial_zero_dates',
    ]
 );

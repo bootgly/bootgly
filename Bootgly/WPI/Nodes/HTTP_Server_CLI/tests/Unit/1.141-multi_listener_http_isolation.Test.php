@@ -87,6 +87,7 @@ use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Logs\Handler;
 use Bootgly\ACI\Logs\Logger;
 use Bootgly\ACI\Process;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
 use Bootgly\API\Environments;
@@ -802,9 +803,8 @@ return new Test(
          $mixedV6Ok = true;
          $ProbeV6 = @stream_socket_server('tcp://[::1]:0');
          if (is_resource($ProbeV6)) {
-            $v6Name = (string) stream_socket_get_name($ProbeV6, false);
-            $v6GatePort = (int) substr($v6Name, (int) strrpos($v6Name, ':') + 1);
             fclose($ProbeV6);
+            $v6GatePort = Ports::reserve();
 
             $AutoV6 = new AutoTLS(domains: ['ml-v6.test'], email: 'v6@ml.test', path: $tempDirBind, port: $v6GatePort);
             $AutoV6->forge();
@@ -832,9 +832,8 @@ return new Test(
             // Mixed IPv6 + 0.0.0.0 shared AutoTLS promotes gate host to dual-stack `::`
             $ProbeAny6 = @stream_socket_server('tcp://[::]:0');
             if (is_resource($ProbeAny6)) {
-               $any6Name = (string) stream_socket_get_name($ProbeAny6, false);
-               $any6Port = (int) substr($any6Name, (int) strrpos($any6Name, ':') + 1);
                fclose($ProbeAny6);
+               $any6Port = Ports::reserve();
 
                $AutoMixed = new AutoTLS(domains: ['ml-mix.test'], email: 'mix@ml.test', path: $tempDirBind, port: $any6Port);
                $AutoMixed->forge();

@@ -73,9 +73,6 @@ use function str_repeat;
 use function str_starts_with;
 use function stream_get_contents;
 use function stream_set_blocking;
-use function stream_socket_get_name;
-use function stream_socket_server;
-use function strrpos;
 use function substr;
 use function symlink;
 use function sys_get_temp_dir;
@@ -93,6 +90,7 @@ use Bootgly\ACI\Logs\Data\Display;
 use Bootgly\ACI\Logs\Data\Record;
 use Bootgly\ACI\Logs\Handler;
 use Bootgly\ACI\Logs\Logger;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Suites;
 use Bootgly\ACI\Tests\Temporaries;
@@ -716,12 +714,7 @@ return new Test(
 
             // @ W1) The demoted master can signal every worker right after start()
             $reset();
-            $Reservation = stream_socket_server('tcp://127.0.0.1:0');
-            $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-            $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-            if (is_resource($Reservation)) {
-               fclose($Reservation);
-            }
+            $port = Ports::reserve('tcp');
             $pid = pcntl_fork();
             if ($pid === 0) {
                $step = static function (string $line) use ($trace): void {
@@ -810,8 +803,7 @@ return new Test(
          $inner = "$base/inner.sh";
          file_put_contents($inner, "#!/bin/bash\ncd '$base'\n"
             . "env AI_AGENT=1 BOOTGLY_ROOT_LEG=1 BOOTGLY_ROOT_LEG_STORAGE='$storage' " . PHP_BINARY
-            // ! Assertions on up front: the runner would otherwise re-exec itself
-            //   with its own `-d` flags only, dropping the prepend
+            // ! Assertions on up front: the runner would otherwise re-exec itself, and that drops sys_temp_dir
             . " -d zend.assertions=1 -d bootgly.assertions=1 -d opcache.jit=0 -d sys_temp_dir='$base/system' -d auto_prepend_file='$prepend' '" . BOOTGLY_ROOT_DIR . "bootgly' test $suite $case\n"
             . "s=\$?\nrm -rf '$storage'\nexit \$s\n");
          chmod($inner, 0o700);

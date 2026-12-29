@@ -11,19 +11,25 @@
 namespace Bootgly\WPI\Nodes;
 
 
+use const FILTER_FLAG_IPV6;
+use const FILTER_VALIDATE_IP;
 use const PHP_INT_MAX;
+use function filter_var;
 use function hrtime;
 use function implode;
 use function intdiv;
 use function max;
 use function min;
 use function preg_match;
+use function str_ends_with;
+use function str_starts_with;
 use function strpos;
 use function substr;
 use BackedEnum;
 use Closure;
 use InvalidArgumentException;
 use SensitiveParameter;
+use Throwable;
 
 use Bootgly\ABI\Configs as Configuring;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -186,7 +192,11 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
 
       // @ Auto-set peer_name for hostname verification if secure transport is enabled.
       if ($secure !== null && ! isSet($secure['peer_name'])) {
-         $secure['peer_name'] = $host;
+         $secure['peer_name'] = str_starts_with($host, '[')
+            && str_ends_with($host, ']')
+            && filter_var(substr($host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? substr($host, 1, -1)
+            : $host;
       }
 
       $this->point($Config, $secure);
@@ -357,7 +367,22 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
       Timer::init(function () { Timer::tick(); });
 
       // @ Dial without running the loop; count the live connection for run().
-      $Socket = $this->dial();
+      try {
+         $Socket = $this->dial();
+      }
+      catch (Throwable $Throwable) {
+         if (self::$Leader === $this && self::$open === 0) {
+            self::$Leader = null;
+            self::$multi = false;
+         }
+         else if ($this->adopted) {
+            $this->adopted = false;
+            $this->Event = new Select($this->Connections); // @phpstan-ignore-line
+         }
+
+         throw $Throwable;
+      }
+
       if ($Socket !== false) {
          self::$open++;
       }
@@ -365,6 +390,7 @@ class WS_Client_CLI extends TCP_Client_CLI implements WS, Client
          // ? A failed leader with no live followers must not stay pinned:
          //   a later, unrelated open() group would adopt a dead reactor
          self::$Leader = null;
+         self::$multi = false;
       }
       else if ($this->adopted) {
          // ? A failed follower releases the adopted reactor immediately

@@ -72,6 +72,7 @@ use RuntimeException;
 use Throwable;
 use UnexpectedValueException;
 
+use Bootgly\ACI\Events\Abandonment;
 use Bootgly\API\RPC\JSON;
 use Bootgly\API\RPC\JSON\Fault;
 
@@ -245,6 +246,8 @@ final class Skills extends Extension
    private array $reports = [];
    /** How many files this instance has hashed. */
    private int $hashes = 0;
+   /** Whether PHP resolves relative paths itself: a thread-safe (ZTS) build. */
+   private static bool $threaded = (bool) PHP_ZTS;
 
 
    /**
@@ -273,7 +276,7 @@ final class Skills extends Extension
       // ? A thread-safe build keeps a working directory per thread and
       //   resolves every relative path itself, from its string: a walk could
       //   never read a directory from inside it
-      if ((bool) PHP_ZTS) {
+      if (self::$threaded) {
          throw new RuntimeException('MCP Skills: this PHP build is thread-safe (ZTS), which resolves relative paths itself — skills are walked anchored to their directories only on a non-thread-safe (NTS) build.');
       }
       // ? Answers scoped per caller are never shared across them
@@ -865,6 +868,9 @@ final class Skills extends Extension
       // @
       try {
          ($this->Reporter)(new RuntimeException("MCP Skills: {$reason}"), $request, $context);
+      }
+      catch (Abandonment $Abandonment) {
+         throw $Abandonment;
       }
       catch (Throwable) {
          // ! Dropped: the answer still goes out

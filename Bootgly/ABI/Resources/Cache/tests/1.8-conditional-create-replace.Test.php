@@ -128,7 +128,7 @@ return new Test(
          $results['Memory'] = $Exercise($MemoryCache, $MemoryCache, $MemoryClock);
 
          if (
-            extension_loaded('sysvshm')
+            extension_loaded('shmop')
             && extension_loaded('sysvsem')
          ) {
             $SharedClock = new Clock(1_000_000);

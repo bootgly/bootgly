@@ -12,7 +12,7 @@ return new Suite(
       Display::show(Display::NONE);
 
       HTTP_Client_CLI::pretest($Suite);
-      HTTP_Client_CLI::test(9999);
+      HTTP_Client_CLI::test(0);
 
       return true;
    },

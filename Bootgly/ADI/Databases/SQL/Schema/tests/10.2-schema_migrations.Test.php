@@ -27,7 +27,7 @@ use Bootgly\ADI\Databases\SQL\Schema\Migrations;
 return new Test(
    description: 'Database: SQL schema migrations discover create and load migration objects',
    test: function () {
-      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-migrations-' . uniqid() . '/';
+      $path = BOOTGLY_STORAGE_DIR . 'tests/schema-migrations-' . uniqid('', true) . '/';
       if (is_dir($path) === false) {
          mkdir($path, 0775, true);
       }

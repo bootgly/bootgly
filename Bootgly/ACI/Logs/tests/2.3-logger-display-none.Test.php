@@ -34,7 +34,7 @@ return new Test(
       $savedSinks = Logger::$Sinks;
       Logger::$Tap = null;
       Logger::$Sinks = null;
-      $directory = sys_get_temp_dir() . '/bootgly-logtest-none-' . uniqid();
+      $directory = sys_get_temp_dir() . '/bootgly-logtest-none-' . uniqid('', true);
       $path = "{$directory}/app.log";
       $Counter = new class extends Processor {
          public int $calls = 0;

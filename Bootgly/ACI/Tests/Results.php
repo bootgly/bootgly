@@ -42,6 +42,23 @@ class Results
     * @var null|array{gate:string,failures:array<int,string>}
     */
    public static null|array $coverage = null;
+   /**
+    * What ran again, `null` when nothing asked for it: `limit` is how many times
+    * `--retry` runs a failed suite again, `null` without the option; `refusal`
+    * says why none did, or is `null`; `recovered` counts the suites that are
+    * flaky; `flaky` lists what failed and then passed, each with its first
+    * failure, and `failed` what never passed, each with the failure of every
+    * attempt — a suite, or a case that declares its own retry (`declared`).
+    *
+    * @var null|array{
+    *    limit: null|int,
+    *    refusal: null|string,
+    *    recovered: int,
+    *    flaky: list<array{index: int, directory: string, declared: bool, retry: int, limit: int, case: int, file: string, message: string}>,
+    *    failed: list<array{index: int, directory: string, declared: bool, limit: int, failures: list<array{case: int, file: string, message: string}>}>
+    * }
+    */
+   public static null|array $retry = null;
 
    // * Metadata
    // # Suites
@@ -97,7 +114,9 @@ class Results
    /**
     * Compile the collected records into the structured result array:
     * `failures` lists the failed cases and `skips` the cases that skipped
-    * assertions, each key present only when it has an entry.
+    * assertions, each key present only when it has an entry. A run with
+    * `--retry`, or with a failed case that declares its own, also counts
+    * `suites.flaky`, lists what was flaky in `flaky` and has a `retry` key.
     *
     * @return array<string,mixed>
     */
@@ -148,7 +167,9 @@ class Results
       //   outcome — they are SKIPPED, and reporting only what ran made a
       //   partial run look like a complete one (`skipped: 0` over a total
       //   that had silently shrunk to the suites the run got to).
-      $suitesSkipped = self::$suitesTotal - self::$suitesFailed - self::$suitesPassed;
+      // ! A flaky suite is in no other counter
+      $suitesFlaky = self::$retry['recovered'] ?? 0;
+      $suitesSkipped = self::$suitesTotal - self::$suitesFailed - self::$suitesPassed - $suitesFlaky;
       if ($suitesSkipped < 0) {
          $suitesSkipped = self::$suitesSkipped;
       }
@@ -184,6 +205,20 @@ class Results
 
       if (self::$coverage !== null) {
          $result['coverage'] = self::$coverage;
+      }
+
+      // ! The cases of a flaky suite are the ones of the attempt that passed:
+      //   its first failure is only listed here
+      if (self::$retry !== null) {
+         $result['suites']['flaky'] = $suitesFlaky;
+         if (self::$retry['flaky'] !== []) {
+            $result['flaky'] = self::$retry['flaky'];
+         }
+         $result['retry'] = [
+            'limit'   => self::$retry['limit'],
+            'refusal' => self::$retry['refusal'],
+            'failed'  => self::$retry['failed'],
+         ];
       }
 
       return $result;

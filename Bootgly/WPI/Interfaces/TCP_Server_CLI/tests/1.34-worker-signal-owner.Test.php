@@ -14,6 +14,7 @@ use Bootgly\ACI\Process\Signals;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Op;
 use Bootgly\ACI\Tests\Assertions;
+use Bootgly\ACI\Tests\Ports;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Events\Poll;
 use Bootgly\WPI\Events\Select;
@@ -193,12 +194,7 @@ PHP;
        */
       $Serve = static function (string $loop, Closure $Drive) use ($Script): array {
          // @ Reserve a free loopback port.
-         $Reservation = stream_socket_server('tcp://127.0.0.1:0', $code, $message);
-         $name = is_resource($Reservation) ? (string) stream_socket_get_name($Reservation, false) : '';
-         $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-         if (is_resource($Reservation)) {
-            fclose($Reservation);
-         }
+         $port = Ports::reserve('tcp');
          $notes = (string) tempnam(sys_get_temp_dir(), 'bootgly-signal-owner-');
 
          $Environment = (array) getenv();
@@ -338,7 +334,9 @@ PHP;
             && ($Mastered[0]['owners'] ?? null) === [Signals::class];
 
          // @ Signals that mean nothing to a worker reach it and change nothing
-         foreach ([SIGUSR2, SIGCHLD, SIGURG] as $signal) {
+         //   (SIGCHLD is master-only; SIGURG is node-only without Auto-TLS;
+         //   SIGUSR2 is omitted here because reload() uses it to drain workers)
+         foreach ([SIGCHLD, SIGURG] as $signal) {
             posix_kill($worker, $signal);
             $Await(static fn (array $Records): bool => $Of($Records, $worker, $signal) !== [], 3.0);
          }
@@ -348,8 +346,8 @@ PHP;
                static fn (array $Record): array => [$Record['level'], $Record['relay']],
                $Of($Records, $worker, $signal)
             ),
-            [SIGUSR2, SIGCHLD, SIGURG]
-         ) === [[['child', true]], [['child', true]], [['child', true]]];
+            [SIGCHLD, SIGURG]
+         ) === [[['child', true]], [['child', true]]];
          usleep(200_000);
          $Observed['the worker lives on, never reforked'] = posix_kill($worker, 0) && $Boots($Notes()) === [$worker];
 

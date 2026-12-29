@@ -13,13 +13,19 @@ namespace Bootgly\ADI\Databases\SQL\Schema;
 
 use function array_map;
 use function is_array;
+use function trim;
 use BackedEnum;
+use InvalidArgumentException;
 use Stringable;
 
+use Bootgly\ADI\Databases\SQL\Builder\Expression;
+use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Keys;
 use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Change;
+use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Check;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Column;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Index;
+use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Key;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Reference;
 use Bootgly\ADI\Databases\SQL\Schema\Blueprint\Rename;
 
@@ -39,10 +45,18 @@ class Blueprint
    public private(set) array $changes = [];
    /** @var array<int,string> */
    public private(set) array $drops = [];
+   /** @var array<int,string> */
+   public private(set) array $unconstrains = [];
    /** @var array<int,Reference> */
    public private(set) array $references = [];
    /** @var array<int,Rename> */
    public private(set) array $renames = [];
+   /** @var array<int,Check> */
+   public private(set) array $Checks = [];
+   /** @var array<int,Index> */
+   public private(set) array $Indexes = [];
+   /** @var array<int,Key> */
+   public private(set) array $Keys = [];
 
    // * Metadata
    // ...
@@ -97,39 +111,109 @@ class Blueprint
    }
 
    /**
-    * Add one table index definition.
+    * Add one table-level primary or unique key constraint.
     *
     * @param BackedEnum|Stringable|string|array<int,BackedEnum|Stringable|string> $Columns
     */
-   public function index (BackedEnum|Stringable|string|array $Columns, null|string $name = null, bool $unique = false): Index
+   public function constrain (
+      Keys $Key,
+      BackedEnum|Stringable|string|array $Columns,
+      null|string $name = null
+   ): Key
    {
       $columns = is_array($Columns)
-         ? array_map(fn (BackedEnum|Stringable|string $Column): string => $this->normalize($Column), $Columns)
+         ? array_map($this->normalize(...), $Columns)
          : [$this->normalize($Columns)];
 
-      return new Index($this->table, $columns, $name, $unique);
+      $Constraint = new Key($this->table, $Key, $columns, $name);
+      $this->Keys[] = $Constraint;
+
+      return $Constraint;
+   }
+
+   /**
+    * Add one table-level CHECK constraint.
+    */
+   public function check (string|Expression $expression, null|string $name = null): Check
+   {
+      $Check = new Check($expression, $name);
+      $this->Checks[] = $Check;
+
+      return $Check;
+   }
+
+   /**
+    * Drop one named constraint (CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY) in
+    * an ALTER TABLE blueprint (PostgreSQL and MySQL 8.0.19+; refused on SQLite).
+    */
+   public function unconstrain (BackedEnum|Stringable|string $Name): self
+   {
+      $name = $this->normalize($Name);
+
+      if (trim($name) === '') {
+         throw new InvalidArgumentException('Constraint name cannot be empty.');
+      }
+
+      $this->unconstrains[] = $name;
+
+      return $this;
+   }
+
+   /**
+    * Add one table index definition.
+    *
+    * `$where` is trusted raw SQL written into the DDL verbatim (like `check()`);
+    * never build it from user input, and bound `Expression` objects are refused.
+    *
+    * @param BackedEnum|Stringable|string|array<int,BackedEnum|Stringable|string> $Columns
+    */
+   public function index (
+      BackedEnum|Stringable|string|array $Columns,
+      null|string $name = null,
+      bool $unique = false,
+      null|string|Expression $where = null
+   ): Index
+   {
+      $columns = is_array($Columns)
+         ? array_map($this->normalize(...), $Columns)
+         : [$this->normalize($Columns)];
+
+      $Index = new Index($this->table, $columns, $name, $unique, $where);
+      $this->Indexes[] = $Index;
+
+      return $Index;
    }
 
    /**
     * Add one table-level foreign key reference.
+    *
+    * @param BackedEnum|Stringable|string|array<int,BackedEnum|Stringable|string> $Column
+    * @param BackedEnum|Stringable|string|array<int,BackedEnum|Stringable|string> $Reference
     */
    public function reference (
-      BackedEnum|Stringable|string $Column,
+      BackedEnum|Stringable|string|array $Column,
       BackedEnum|Stringable|string $Table,
-      BackedEnum|Stringable|string $Reference = 'id',
+      BackedEnum|Stringable|string|array $Reference = 'id',
       null|string $name = null
    ): Reference
    {
-      $Reference = new Reference(
+      $source = is_array($Column)
+         ? array_map($this->normalize(...), $Column)
+         : $this->normalize($Column);
+      $target = is_array($Reference)
+         ? array_map($this->normalize(...), $Reference)
+         : $this->normalize($Reference);
+
+      $Foreign = new Reference(
          $this->table,
-         $this->normalize($Column),
+         $source,
          $this->normalize($Table),
-         $this->normalize($Reference),
+         $target,
          $name
       );
-      $this->references[] = $Reference;
+      $this->references[] = $Foreign;
 
-      return $Reference;
+      return $Foreign;
    }
 
    /**

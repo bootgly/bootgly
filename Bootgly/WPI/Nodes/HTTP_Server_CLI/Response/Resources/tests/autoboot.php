@@ -51,5 +51,15 @@ return new Suite(
       '1.23-s3_resource_secrets',
       '1.24-s3_resource_signature',
       '1.25-s3_resource_recovery',
+      // # 1.6.0: a wait outside defer() sleeps instead of spinning
+      '1.26-resource_wait_outside_defer',
+      // # 1.6.0: worker reload/stop drains evicted finally awaits without FiberError
+      '1.27-eviction_drain_and_stop',
+      // # 1.6.0: HTTP resource streaming $Sink/$Source on deferred Fiber, trailers & cancel()
+      '1.28-http_resource_streaming',
+      // # 1.6.0: Streaming deferral (SSE->stream, Response->Stream, limits/H-HSC-8, RSRC-21, H-HSC-34)
+      '1.29-streaming_deferral',
+      // # 1.6.0: HTTP response resource outbound SSRF Guard & per-hop redirect veto
+      '1.30-http_resource_guard',
    ]
 );

@@ -6,11 +6,11 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Session\Handlers\Cache;
 
 
 // ! The default backend (shared) requires the System V IPC extensions
-$available = function_exists('shm_attach') && function_exists('sem_get');
+$available = extension_loaded('shmop') && function_exists('sem_get');
 
 
 return new Test(
-   description: 'Session Cache handler: default shared-memory backend (requires ext-sysvshm/sysvsem)',
+   description: 'Session Cache handler: default shared-memory backend (requires ext-shmop/sysvsem)',
    skip: $available === false,
    test: function () {
       // @ Default construction: driver 'shared', prefix 'session:'

@@ -29,7 +29,6 @@ use function explode;
 use function fclose;
 use function fflush;
 use function file_get_contents;
-use function file_put_contents;
 use function fopen;
 use function fsync;
 use function function_exists;
@@ -74,7 +73,6 @@ use function strlen;
 use function strtolower;
 use function substr;
 use function sys_get_temp_dir;
-use function tempnam;
 use function time;
 use function trim;
 use function umask;
@@ -440,28 +438,66 @@ class Certificates
       }
       $SAN = implode(',', $names);
 
-      $configuration = tempnam(sys_get_temp_dir(), 'bootgly-acme-bootstrap-');
-      if ($configuration === false) {
-         throw new RuntimeException('ACME bootstrap temporary configuration could not be created.');
+      $ini = <<<INI
+      [req]
+      distinguished_name = req_distinguished_name
+      req_extensions = v3_req
+      x509_extensions = v3_req
+      [req_distinguished_name]
+      [v3_req]
+      subjectAltName = {$SAN}
+      INI;
+
+      $shelves = [];
+      foreach ([rtrim(sys_get_temp_dir(), '/'), '/dev/shm'] as $candidate) {
+         if ($candidate !== '' && in_array($candidate, $shelves, true) === false) {
+            $shelves[] = $candidate;
+         }
+      }
+      $token = bin2hex(random_bytes(8));
+      $configuration = null;
+      foreach ($shelves as $base) {
+         $candidate = "{$base}/bootgly-acme-bootstrap-{$token}.cnf";
+         $previousMask = umask(0077);
+         try {
+            $Handle = @fopen($candidate, 'x+b');
+         }
+         finally {
+            umask($previousMask);
+         }
+         if ($Handle === false) {
+            continue;
+         }
+         $complete = false;
+         try {
+            $length = strlen($ini);
+            $offset = 0;
+            while ($offset < $length) {
+               $bytes = @fwrite($Handle, substr($ini, $offset));
+               if ($bytes === false || $bytes === 0) {
+                  break;
+               }
+               $offset += $bytes;
+            }
+            $complete = $offset === $length && @fflush($Handle);
+         }
+         finally {
+            fclose($Handle);
+         }
+         if ($complete) {
+            $configuration = $candidate;
+            break;
+         }
+         @unlink($candidate);
+      }
+      if ($configuration === null) {
+         $tried = implode(', ', $shelves);
+         throw new RuntimeException(
+            "ACME bootstrap temporary configuration could not be written in any temporary directory (tried: {$tried})."
+         );
       }
 
       try {
-         $written = file_put_contents(
-            $configuration,
-            <<<INI
-            [req]
-            distinguished_name = req_distinguished_name
-            req_extensions = v3_req
-            x509_extensions = v3_req
-            [req_distinguished_name]
-            [v3_req]
-            subjectAltName = {$SAN}
-            INI
-         );
-         if ($written === false) {
-            throw new RuntimeException('ACME bootstrap temporary configuration could not be written.');
-         }
-
          $subject = strlen($domains[0]) <= 64
             ? ['commonName' => $domains[0]]
             : [];
@@ -494,7 +530,7 @@ class Certificates
          }
       }
       finally {
-         unlink($configuration);
+         @unlink($configuration);
       }
 
       // @ Persist the combined PEM with restricted permissions — the
@@ -505,20 +541,27 @@ class Certificates
       $file = "{$this->path}" . self::BOOTSTRAP;
       $temporary = "{$file}." . bin2hex(random_bytes(8)) . '.tmp';
       $combined = "{$certificate}{$private}";
+      $committed = false;
       try {
-         $this->write($temporary, $combined, 0600);
+         try {
+            $this->write($temporary, $combined, 0600);
+         }
+         catch (Throwable) {
+            throw new RuntimeException(
+               "ACME bootstrap certificate could not be persisted at `{$file}`."
+            );
+         }
+         if (@rename($temporary, $file) === false) {
+            throw new RuntimeException(
+               "ACME bootstrap certificate could not be committed at `{$file}`."
+            );
+         }
+         $committed = true;
       }
-      catch (Throwable) {
-         @unlink($temporary);
-         throw new RuntimeException(
-            "ACME bootstrap certificate could not be persisted at `{$file}`."
-         );
-      }
-      if (rename($temporary, $file) === false) {
-         @unlink($temporary);
-         throw new RuntimeException(
-            "ACME bootstrap certificate could not be committed at `{$file}`."
-         );
+      finally {
+         if ($committed === false) {
+            @unlink($temporary);
+         }
       }
 
       $parsed = openssl_x509_parse($certificate);
@@ -819,20 +862,27 @@ class Certificates
          );
       }
 
+      $committed = false;
       try {
-         $this->write($temporary, $JSON, 0600);
+         try {
+            $this->write($temporary, $JSON, 0600);
+         }
+         catch (Throwable) {
+            throw new RuntimeException(
+               "ACME manifest could not be committed at `{$file}`."
+            );
+         }
+         if (@rename($temporary, $file) === false) {
+            throw new RuntimeException(
+               "ACME manifest could not be committed at `{$file}`."
+            );
+         }
+         $committed = true;
       }
-      catch (Throwable) {
-         @unlink($temporary);
-         throw new RuntimeException(
-            "ACME manifest could not be committed at `{$file}`."
-         );
-      }
-      if (rename($temporary, $file) === false) {
-         @unlink($temporary);
-         throw new RuntimeException(
-            "ACME manifest could not be committed at `{$file}`."
-         );
+      finally {
+         if ($committed === false) {
+            @unlink($temporary);
+         }
       }
    }
 
@@ -919,9 +969,9 @@ class Certificates
             if (is_link($file) === false && is_dir($file)) {
                continue; // unexpected nested directory — leave it alone
             }
-            unlink($file);
+            @unlink($file);
          }
-         rmdir($directory);
+         @rmdir($directory);
       }
    }
 
@@ -955,13 +1005,13 @@ class Certificates
          );
       }
       if (is_dir($directory) === false) {
-         if (mkdir($directory, 0700, true) === false && is_dir($directory) === false) {
+         if (@mkdir($directory, 0700, true) === false && is_dir($directory) === false) {
             throw new RuntimeException(
                "ACME storage directory `{$directory}` could not be created."
             );
          }
       }
-      if ($this->contain($directory) === false || chmod($directory, 0700) === false) {
+      if ($this->contain($directory) === false || @chmod($directory, 0700) === false) {
          throw new RuntimeException(
             "ACME storage directory `{$directory}` is not a private link-free directory."
          );
@@ -990,15 +1040,15 @@ class Certificates
          $length = strlen($contents);
          $offset = 0;
          while ($offset < $length) {
-            $bytes = fwrite($Handle, substr($contents, $offset));
+            $bytes = @fwrite($Handle, substr($contents, $offset));
             if ($bytes === false || $bytes === 0) {
                break;
             }
             $offset += $bytes;
          }
          $written = $offset === $length
-            && fflush($Handle)
-            && (!function_exists('fsync') || fsync($Handle));
+            && @fflush($Handle)
+            && (!function_exists('fsync') || @fsync($Handle));
       }
       finally {
          fclose($Handle);

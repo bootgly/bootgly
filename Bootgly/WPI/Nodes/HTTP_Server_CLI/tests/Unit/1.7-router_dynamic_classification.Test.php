@@ -44,8 +44,8 @@ return new Test(
          description: 'ordinary mixed routes are classified simple (segment matcher, no preg_match)',
       )
          ->expect(
-            $types['/^\/users\/([^\/]+)$/'] === 'simple'
-            && $types['/^\/users\/([^\/]+)\/posts\/([^\/]+)$/'] === 'simple'
+            $types['/^\/users\/([^\/]+)$/D'] === 'simple'
+            && $types['/^\/users\/([^\/]+)\/posts\/([^\/]+)$/D'] === 'simple'
          )
          ->to->be(true)
          ->assert();
@@ -54,10 +54,10 @@ return new Test(
          description: 'constraint, inline-regex, duplicate and catch-all routes stay complex',
       )
          ->expect(
-            $types['/^\/users\/([0-9]+)\/level$/'] === 'complex'
-            && $types['/^\/inline\/(\d{3})$/'] === 'complex'
-            && $types['/^\/dup\/([^\/]+)\/([^\/]+)$/'] === 'complex'
-            && $types['/^\/deep\/(.+)$/'] === 'complex'
+            $types['/^\/users\/([0-9]+)\/level$/D'] === 'complex'
+            && $types['/^\/inline\/(\d{3})$/D'] === 'complex'
+            && $types['/^\/dup\/([^\/]+)\/([^\/]+)$/D'] === 'complex'
+            && $types['/^\/deep\/(.+)$/D'] === 'complex'
          )
          ->to->be(true)
          ->assert();

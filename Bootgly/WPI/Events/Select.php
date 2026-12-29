@@ -1283,7 +1283,10 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return true;
       }
       if ($queued === false) {
-         return $this->reject($Fiber);
+         $Active = $Fiber;
+         unset($Fiber);
+
+         return $this->reject($Active);
       }
 
       // @ Tick-based: resume every iteration
@@ -1413,7 +1416,9 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return false;
       }
 
-      $this->deliver($Fiber, $Throwable);
+      $Active = $Fiber;
+      unset($Fiber);
+      $this->deliver($Active, $Throwable);
 
       // :
       return true;
@@ -2054,9 +2059,13 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          return;
       }
 
+      $Active = $Fiber;
+      unset($Fiber);
       $value = $this->Bindings === []
-         ? $Fiber->resume()
-         : $this->advance($Fiber);
+         ? $Active->resume()
+         : $this->advance($Active);
+      $Fiber = $Active;
+      unset($Active);
 
       // ? Resumed user code may have settled the captured token.
       if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
@@ -2088,7 +2097,9 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          $this->park($Fiber);
       }
       else if ($queued === false) {
-         $this->reject($Fiber);
+         $Active = $Fiber;
+         unset($Fiber);
+         $this->reject($Active);
       }
    }
 
@@ -2145,7 +2156,10 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       unset($frames, $frame);
 
       // :
-      return $this->deliver($Fiber, $Exception);
+      $Active = $Fiber;
+      unset($Fiber);
+
+      return $this->deliver($Active, $Exception);
    }
 
    /**
@@ -2163,15 +2177,19 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       $Binding = $this->Bindings[$FiberID] ?? null;
       $Token = $Binding['Token'] ?? null;
 
+      $Active = $Fiber;
+      unset($Fiber);
       try {
-         $value = $this->advance($Fiber, $Throwable);
+         $value = $this->advance($Active, $Throwable);
       }
       catch (Throwable) {
          $Token?->cancel();
-         $this->evict($Fiber, $Token);
+         $this->evict($Active, $Token);
 
          return false;
       }
+      $Fiber = $Active;
+      unset($Active);
 
       // ? Rejected user code may have settled the captured token.
       if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
@@ -2220,20 +2238,25 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
     */
    private function advance (Fiber $Fiber, null|Throwable $Throwable = null): mixed
    {
-      $FiberID = spl_object_id($Fiber);
+      // ! Clear the parameter slot so `zend.exception_ignore_args=0` cannot
+      //   pin `$Active` inside any Throwable's `$trace` created while resumed.
+      $Active = $Fiber;
+      unset($Fiber);
+
+      $FiberID = spl_object_id($Active);
       $Binding = $this->Bindings[$FiberID] ?? null;
       $Token = $Binding['Token'] ?? null;
 
       if ($Token?->settled === true) {
-         $this->evict($Fiber, $Token);
+         $this->evict($Active, $Token);
 
          return self::DETACH;
       }
 
       if ($Binding === null) {
          return $Throwable === null
-            ? $Fiber->resume()
-            : $Fiber->throw($Throwable);
+            ? $Active->resume()
+            : $Active->throw($Throwable);
       }
 
       $Context = $Binding['Context'] ?? null;
@@ -2251,8 +2274,8 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          }
 
          return $Throwable === null
-            ? $Fiber->resume()
-            : $Fiber->throw($Throwable);
+            ? $Active->resume()
+            : $Active->throw($Throwable);
       }
       catch (Throwable $Throwable) {
          $failed = true;
@@ -2261,7 +2284,7 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
       finally {
          try {
             if ($Context !== null) {
-               ($Binding['Leave'])($Context, $Fiber, $Token);
+               ($Binding['Leave'])($Context, $Active, $Token);
             }
             else {
                ($Binding['Leave'])();
@@ -2274,11 +2297,11 @@ class Select implements Events, Loops, Scheduler, Cancelling, Repeating, Signall
          finally {
             if ($failed) {
                $Token?->cancel();
-               $this->evict($Fiber, $Token);
+               $this->evict($Active, $Token);
             }
             // ? Executed user code may have settled the captured token.
             else if ($Token?->settled === true) { // @phpstan-ignore identical.alwaysFalse
-               $this->evict($Fiber, $Token);
+               $this->evict($Active, $Token);
             }
          }
       }

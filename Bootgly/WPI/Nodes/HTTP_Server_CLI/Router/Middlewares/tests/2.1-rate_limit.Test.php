@@ -22,7 +22,7 @@ return new Test(
       $Clock = new Clock(100);
 
       // ! Shared counter store driven by the same deterministic clock
-      $dir = sys_get_temp_dir() . '/bootgly-ratelimit-test-' . uniqid();
+      $dir = sys_get_temp_dir() . '/bootgly-ratelimit-test-' . uniqid('', true);
       $Cache = new Cache([
          'driver' => 'file',
          'path' => $dir,

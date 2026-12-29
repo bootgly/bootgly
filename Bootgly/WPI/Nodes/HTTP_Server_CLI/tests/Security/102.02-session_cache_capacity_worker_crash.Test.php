@@ -256,11 +256,11 @@ return new Test(
                . "Host: localhost\r\nConnection: close\r\n\r\n";
          }
          if (
-            ! extension_loaded('sysvshm')
+            ! extension_loaded('shmop')
             || ! extension_loaded('sysvsem')
             || ! function_exists('posix_kill')
          ) {
-            throw new RuntimeException('H1 requires sysvshm, sysvsem and POSIX.');
+            throw new RuntimeException('H1 requires shmop, sysvsem and POSIX.');
          }
 
          // A fresh IPC key prevents this destructive capacity probe from ever
@@ -305,7 +305,7 @@ return new Test(
          };
 
          $EUID = posix_geteuid();
-         $Segment = @shm_attach($Probe->segment, CacheConfig::DEFAULT_SIZE, 0600);
+         $Segment = @shmop_open($Probe->segment, 'c', 0600, CacheConfig::DEFAULT_SIZE);
          if ($Segment === false) {
             throw new RuntimeException('Could not create the isolated H1 shared-memory segment.');
          }
@@ -478,9 +478,8 @@ return new Test(
       finally {
          if ($Segment !== false) {
             if ($ownedSHM) {
-               @shm_remove($Segment);
+               @shmop_delete($Segment);
             }
-            @shm_detach($Segment);
          }
          if ($Semaphore !== false && $ownedSEM) {
             @sem_remove($Semaphore);

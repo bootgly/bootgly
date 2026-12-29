@@ -802,6 +802,11 @@ return new Test(
                   description: "concurrent cold-boot Demotable::reach() under umask(0077) succeeds for both forked root processes and preserves S_ISGID (0755, 03775, 02755) on storage/projects ({$concRaw})"
                );
             }
+            else {
+               yield (new Assertion(
+                  description: 'Demotable::reach() concurrent cold-boot leg: unshare --user --map-root-user --map-auto or pcntl_fork() unavailable'
+               ))->skip();
+            }
 
             // @ 2d. Non-strict provision() failure for files/queues does NOT log "private temporary directory"
             $nonStrictStorage = "{$base}/nonstrict-storage";
@@ -899,7 +904,7 @@ return new Test(
             $canMapAuto = trim((string) shell_exec('unshare --user --map-root-user --map-auto --ipc true >/dev/null 2>&1 && echo yes')) === 'yes';
             if (
                $canMapAuto
-               && extension_loaded('sysvshm')
+               && extension_loaded('shmop')
                && extension_loaded('sysvsem')
                && is_file('/proc/sysvipc/shm')
                && is_file('/proc/sysvipc/sem')
@@ -1009,6 +1014,7 @@ return new Test(
                $bootFailCode = "define('BOOTGLY_TEST_TAP_FILE', " . var_export($bootFailLog, true) . ");\n" . <<<'PHP'
                use Bootgly\ABI\Context;
                use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+               use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
                use Bootgly\ACI\Logs\Data\Display;
                use Bootgly\ACI\Logs\Data\Record;
                use Bootgly\ACI\Logs\Handler;
@@ -1072,10 +1078,11 @@ return new Test(
                Context::bind('BootFail');
                // Pre-create a colliding 0666 SysV segment for the exact key the demoted child derives
                $sharedFile = (string) (new ReflectionClass(Shared::class))->getFileName();
+               $format = Segment::FORMAT;
                $scope = Context::identify();
-               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}") & 0x7fffffff;
+               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}\0{$format}") & 0x7fffffff;
                $key = $key > 0 ? $key : 1;
-               shm_attach($key, 262_144, 0666);
+               shmop_open($key, 'c', 0666, 262_144);
                sem_get($key, 1, 0666, true);
 
                $Server = new HTTP_Server_CLI(Modes::Daemon);
@@ -1114,6 +1121,7 @@ return new Test(
                $daemonFailCode = "define('BOOTGLY_TEST_READY_FILE', " . var_export($daemonReadyFile, true) . ");\n" . <<<'PHP'
                use Bootgly\ABI\Context;
                use Bootgly\ABI\Resources\Cache\Drivers\Shared;
+               use Bootgly\ABI\Resources\Cache\Drivers\Shared\Segment;
                use Bootgly\ACI\Logs\Data\Display;
                use Bootgly\API\Endpoints\Server\Modes;
                use Bootgly\WPI\Interfaces\TCP_Server_CLI;
@@ -1148,10 +1156,11 @@ return new Test(
 
                Context::bind('DaemonClosedStderr');
                $sharedFile = (string) (new ReflectionClass(Shared::class))->getFileName();
+               $format = Segment::FORMAT;
                $scope = Context::identify();
-               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}") & 0x7fffffff;
+               $key = crc32("bootgly.shared\0{$scope}\0{$runtimeUID}\0{$sharedFile}\0{$format}") & 0x7fffffff;
                $key = $key > 0 ? $key : 1;
-               shm_attach($key, 262_144, 0666);
+               shmop_open($key, 'c', 0666, 262_144);
                sem_get($key, 1, 0666, true);
 
                $Server = new HTTP_Server_CLI(Modes::Daemon);
@@ -1399,6 +1408,16 @@ return new Test(
                   description: "Demotable::reach() on foreign-owned storage/projects/<scope> recommends root-owned 0755 and never chown -R <user> ({$frRaw})"
                );
             }
+            else {
+               yield (new Assertion(
+                  description: 'HTTP_Server_CLI::booting()/purge() demotion legs: unshare --user --map-root-user --map-auto --ipc or System V IPC unavailable'
+               ))->skip();
+            }
+         }
+         else {
+            yield (new Assertion(
+               description: 'Demotable::provision()/reach() and HTTP_Server_CLI::booting()/purge() root legs: unshare --user --map-root-user unavailable'
+            ))->skip();
          }
 
          // # 3. Demotable::store() Daemon fallback and Demotable::qualify() idempotency
@@ -5738,6 +5757,12 @@ return new Test(
                mkdir("{$real}/app/storage/projects/AppB/security/tls", 0700, true);
                mkdir("{$real}/app/outside", 0700, true);
 
+               // ! Built while the storage root is still root's: a root launch
+               //   refuses one that another user already owns
+               $Server = new HTTP_Server_CLI(Modes::Test);
+               $Server->configure(new Configs(host: '127.0.0.1', port: 65134, workers: 1, user: $runtimeUser));
+               $own = new ReflectionMethod(HTTP_Server_CLI::class, 'own');
+
                foreach ([
                   "{$real}/app",
                   "{$real}/app/storage",
@@ -5767,10 +5792,6 @@ return new Test(
                   && realpath("{$real}/app/storage/projects/AppA/../../../outside") === "{$real}/app/outside";
                $aliasUID = $uidOf($alias);
                $appUID = $uidOf("{$real}/app");
-
-               $Server = new HTTP_Server_CLI(Modes::Test);
-               $Server->configure(new Configs(host: '127.0.0.1', port: 65134, workers: 1, user: $runtimeUser));
-               $own = new ReflectionMethod(HTTP_Server_CLI::class, 'own');
 
                $refusedAppA = $own->invoke($Server, "{$real}/app/storage/projects/AppA") === false;
                $appAUID = $uidOf("{$real}/app/storage/projects/AppA");
@@ -6760,6 +6781,11 @@ return new Test(
                assertion: $driftAllOk,
                description: 'HTTP_Server_CLI::own() shares Context::anchor() across chdir() drift (primed by Context::prepare() or HTTP_Server_CLI::__construct()), enforces anchored storage/project caps, and does not rewrite post-drift relative paths inside $outside onto kit storage (' . json_encode($driftRaws) . ')'
             );
+         }
+         else {
+            yield (new Assertion(
+               description: 'HTTP_Server_CLI::own() unmounted root launch legs: root chown capability unavailable'
+            ))->skip();
          }
 
          // # 5. Demotable with Context::$root, chmod +t guidance, and real setfacl -d check for Downloads::open()
