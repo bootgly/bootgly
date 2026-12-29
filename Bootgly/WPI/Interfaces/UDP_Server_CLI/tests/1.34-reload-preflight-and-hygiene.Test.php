@@ -367,7 +367,8 @@ return new Test(
             }
             $l47 = (string) @file_get_contents($log47);
             $udpTimeoutOk = str_contains($l47, 'timed out after 2s')
-               && str_contains($l47, 'UDP_Server_CLI::$preflightTimeout');
+               && str_contains($l47, 'UDP_Server_CLI::$preflightTimeout')
+               && str_contains($l47, "the running server's value applies, so stop and start once after changing it");
          }
          finally {
             $Stop($Proc47);
@@ -1644,9 +1645,11 @@ return new Test(
             }
          }
 
-         // (d) Double-failure fail-closed: when both widened 0.0.0.0:$p77f AND previous 127.0.0.1:$p77f are occupied on reload, exits 1 with clear error (no silent hang)
+         // (d) Item 78: when reload changes endpoint (127.0.0.1:P -> 0.0.0.0:P) while a forked
+         //     worker child still holds the old UDP socket (both Probe and Fallback hit EADDRINUSE),
+         //     the server stays alive on 127.0.0.1:P while workers retry, answers once the child exits,
+         //     widens cleanly on the next SIGUSR2, and exits 0 on SIGINT.
          mkdir("{$root}/st77f", 0700, true);
-         $boot77f = "{$ipcDir}/boot77f";
          $cfg77f = "{$root}/cfg77f.php";
          $srv77f = "{$root}/srv77f.php";
          $log77f = "{$root}/77f.log";
@@ -1655,16 +1658,6 @@ return new Test(
          <?php
          \$_SERVER['SCRIPT_FILENAME'] = '';
          define('BOOTGLY_STORAGE_BASE', '{$root}/st77f');
-         \$held = [];
-         if (getenv('BOOTGLY_RELOAD_PREFLIGHT') === false) {
-            \$count = is_file('{$boot77f}') ? ((int) trim((string) file_get_contents('{$boot77f}')) + 1) : 1;
-            file_put_contents('{$boot77f}', (string) \$count);
-            if (\$count === 2) {
-               // Hold both sibling and previous endpoints before start() runs
-               \$held[] = @stream_socket_server('udp://127.0.0.2:{$p77f}', \$e1, \$m1, STREAM_SERVER_BIND);
-               \$held[] = @stream_socket_server('udp://127.0.0.1:{$p77f}', \$e2, \$m2, STREAM_SERVER_BIND);
-            }
-         }
          require '{$autoboot}';
          use Bootgly\API\Endpoints\Server\Modes;
          use Bootgly\WPI\Interfaces\UDP_Server_CLI;
@@ -1672,7 +1665,13 @@ return new Test(
          \$cfg = require '{$cfg77f}';
          \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
          \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
-         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "ok {\$in}");
+         \$Server->on(Events::DatagramReceive, static function (string \$in): string {
+            if (\$in === 'hold' && pcntl_fork() === 0) {
+               usleep(2_500_000);
+               posix_kill(getmypid(), SIGKILL);
+            }
+            return "ok {\$in}:" . getmypid();
+         });
          \$Server->start();
          PHP);
          $Proc77f = proc_open(
@@ -1682,27 +1681,123 @@ return new Test(
             BOOTGLY_ROOT_BASE
          );
          $pid77f = is_resource($Proc77f) ? (int) proc_get_status($Proc77f)['pid'] : 0;
-         $doubleFailClosedOk = false;
+         $item78AliveOk = false;
+         $item78ServedOk = false;
+         $item78WidenedLaterOk = false;
+         $item78ExitZeroOk = false;
          try {
             $dl = hrtime(true) + 10_000_000_000;
-            while (hrtime(true) < $dl && $AskUdp($p77f, 'oi') !== 'ok oi') {
+            $init78 = '';
+            while (hrtime(true) < $dl) {
+               $init78 = $AskUdp($p77f, 'oi');
+               if (str_starts_with($init78, 'ok oi:')) {
+                  break;
+               }
                usleep(50_000);
             }
+            $holdReply = $AskUdp($p77f, 'hold');
+            $mark78 = strlen((string) @file_get_contents($log77f));
             file_put_contents($cfg77f, "<?php return ['host' => '0.0.0.0', 'port' => {$p77f}];");
             posix_kill($pid77f, SIGUSR2);
-            $dlFail = hrtime(true) + 8_000_000_000;
-            while (hrtime(true) < $dlFail && proc_get_status($Proc77f)['running']) {
+
+            $dlWarn78 = hrtime(true) + 8_000_000_000;
+            while (hrtime(true) < $dlWarn78) {
+               $sl78 = substr((string) @file_get_contents($log77f), $mark78);
+               if (str_contains($sl78, "keeping 127.0.0.1:{$p77f} (workers serve once they can bind it")) {
+                  break;
+               }
+               usleep(40_000);
+            }
+            $sl78 = substr((string) @file_get_contents($log77f), $mark78);
+            $st78Json = json_decode((string) @file_get_contents("{$root}/st77f/pids/UDP_Server_CLI.{$p77f}.json"), true);
+            $item78AliveOk = str_starts_with($holdReply, 'ok hold:')
+               && proc_get_status($Proc77f)['running'] === true
+               && str_contains($sl78, "Reload: could not bind 0.0.0.0:{$p77f}")
+               && str_contains($sl78, "keeping 127.0.0.1:{$p77f} (workers serve once they can bind it; datagrams may be lost while the other socket stays open)")
+               && str_contains($sl78, 'Reload failed:') === false
+               && is_array($st78Json)
+               && ($st78Json['host'] ?? null) === '127.0.0.1';
+
+            // Wait for the forked grandchild (~2.5s) to exit, then confirm fresh worker answers cleanly on 127.0.0.1:P
+            usleep(2_800_000);
+            $dlAns78 = hrtime(true) + 6_000_000_000;
+            while (hrtime(true) < $dlAns78) {
+               $rep78 = $AskUdp($p77f, 'oi');
+               if (str_starts_with($rep78, 'ok oi:') && $rep78 !== $init78) {
+                  $item78ServedOk = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+
+            // Next SIGUSR2 once child is gone widens cleanly to 0.0.0.0:P
+            posix_kill($pid77f, SIGUSR2);
+            $dlW78 = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlW78) {
+               $stW78 = json_decode((string) @file_get_contents("{$root}/st77f/pids/UDP_Server_CLI.{$p77f}.json"), true);
+               if (
+                  is_array($stW78)
+                  && ($stW78['host'] ?? null) === '0.0.0.0'
+                  && str_starts_with($AskUdpUnconnected('127.0.0.2', $p77f, 'oi'), 'ok oi:')
+               ) {
+                  $item78WidenedLaterOk = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+
+            posix_kill($pid77f, SIGINT);
+            $dlExit78 = hrtime(true) + 6_000_000_000;
+            while (hrtime(true) < $dlExit78 && proc_get_status($Proc77f)['running']) {
                usleep(30_000);
             }
-            $st77f = proc_get_status($Proc77f);
-            $l77f = (string) @file_get_contents($log77f);
-            $doubleFailClosedOk = $st77f['running'] === false
-               && $st77f['exitcode'] === 1
-               && str_contains($l77f, "Reload failed: could not bind 0.0.0.0:{$p77f}")
-               && str_contains($l77f, "fallback to previous endpoint 127.0.0.1:{$p77f} also failed");
+            $stExit78 = proc_get_status($Proc77f);
+            $item78ExitZeroOk = $stExit78['running'] === false && $stExit78['exitcode'] === 0;
          }
          finally {
             $Stop($Proc77f);
+         }
+
+         // (d2) Non-EADDRINUSE fallback failure (e.g. EADDRNOTAVAIL on unbindable previous IP) still fails closed with exit 1
+         mkdir("{$root}/st77fn", 0700, true);
+         $srv77fn = "{$root}/srv77fn.php";
+         $log77fn = "{$root}/77fn.log";
+         file_put_contents($srv77fn, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77fn');
+         putenv('BOOTGLY_UDP_RELOAD=' . getmypid() . '::192.0.2.1:{$p77f}');
+         \$held = @stream_socket_server('udp://127.0.0.2:{$p77f}', \$e1, \$m1, STREAM_SERVER_BIND);
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: '0.0.0.0', port: {$p77f}, workers: 1));
+         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "ok {\$in}");
+         \$Server->start();
+         PHP);
+         $Proc77fn = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77fn],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77fn, 'w'], 2 => ['file', $log77fn, 'a']],
+            $pipes77fn,
+            BOOTGLY_ROOT_BASE
+         );
+         $doubleFailClosedOk = false;
+         try {
+            $dlFn = hrtime(true) + 8_000_000_000;
+            while (hrtime(true) < $dlFn && proc_get_status($Proc77fn)['running']) {
+               usleep(30_000);
+            }
+            $st77fn = proc_get_status($Proc77fn);
+            $l77fn = (string) @file_get_contents($log77fn);
+            $doubleFailClosedOk = $st77fn['running'] === false
+               && $st77fn['exitcode'] === 1
+               && str_contains($l77fn, "Reload failed: could not bind 0.0.0.0:{$p77f}")
+               && str_contains($l77fn, "fallback to previous endpoint 192.0.2.1:{$p77f} also failed");
+         }
+         finally {
+            $Stop($Proc77fn);
          }
 
          // (e) Spoofed BOOTGLY_UDP_RELOAD carrying wrong PID + fallback endpoint on fresh start is rejected/ignored
@@ -1996,6 +2091,10 @@ return new Test(
             'freeWiden' => $widenFreeOk,
             'freeState' => $widenFreeStateOk,
             'cleanExit' => $widenCleanExitOk,
+            'item78Alive' => $item78AliveOk,
+            'item78Served' => $item78ServedOk,
+            'item78WidenedLater' => $item78WidenedLaterOk,
+            'item78ExitZero' => $item78ExitZeroOk,
             'doubleFailClosed' => $doubleFailClosedOk,
             'spoofRejected' => $spoofRejectedOk,
             'ipv6Fb1' => $ipv6Fallback1Ok,
@@ -2012,6 +2111,10 @@ return new Test(
                && $widenFreeOk
                && $widenFreeStateOk
                && $widenCleanExitOk
+               && $item78AliveOk
+               && $item78ServedOk
+               && $item78WidenedLaterOk
+               && $item78ExitZeroOk
                && $doubleFailClosedOk
                && $spoofRejectedOk
                && $ipv6Fallback1Ok
@@ -2020,7 +2123,7 @@ return new Test(
                && $ipv6CleanExitOk
                && $toctouLockFallbackOk
                && $toctouLockExitOk,
-            description: "Item 77 Leg 1 + R1-02 (UDP-41): IPv4 & IPv6 widening fallback (incl. repeated SIGUSR2), free widening, TOCTOU lock fallback, double-failure fail-closed, env scrub, and spoofed handoff rejection: {$leg1Diag}"
+            description: "Item 77 Leg 1 + Item 78 + R1-02 (UDP-41): IPv4 & IPv6 widening fallback (incl. repeated SIGUSR2), forked-child double-EADDRINUSE survival & later widen, non-EADDRINUSE fail-closed, free widening, TOCTOU lock fallback, env scrub, and spoofed handoff rejection: {$leg1Diag}"
          );
 
          // ================================================================

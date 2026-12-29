@@ -760,7 +760,8 @@ return new Test(
             }
             $log47Text = (string) @file_get_contents($log47);
             $timeoutCited = str_contains($log47Text, 'timed out after 5s')
-               && str_contains($log47Text, 'TCP_Server_CLI::$preflightTimeout');
+               && str_contains($log47Text, 'TCP_Server_CLI::$preflightTimeout')
+               && str_contains($log47Text, "the running server's value applies, so stop and start once after changing it");
          }
          finally {
             $Stop($Proc47);

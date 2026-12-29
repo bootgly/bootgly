@@ -566,6 +566,8 @@ class TCP_Server_CLI implements Servers
    public static int $drainTimeout = 30;
    // # Reload — maximum time (seconds) the master waits for the reload
    //   preflight child to boot the new image up to `start()`.
+   //   The running master's value applies during a reload, so raising it
+   //   requires a stop/start once before later reloads use the new budget.
    public static int $preflightTimeout = Preflight::DEFAULT_TIMEOUT;
    // # Stop — graceful drain budget (seconds) on SIGTERM: each worker stops
    //   accepting, closes idle connections and finishes its in-flight requests

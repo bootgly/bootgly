@@ -1000,6 +1000,7 @@ class Encoder_ extends Encoders
          //   bound Header reads avoid magic __get() frames; unmediated and
          //   warm-hit requests skip this completely.
          $beforeTouches = $Res->touches;
+         $beforeSource = $Res->source;
          $beforeHeader = null;
          $beforeCode = 200;
          $beforeBody = '';
@@ -1046,12 +1047,13 @@ class Encoder_ extends Encoders
          }
 
          // ?: Routing ran, no route matched, and the handler left $Response
-         //   untouched (not sent, not explicitly touched, still empty 200):
-         //   answer 404 through root-scope intercept() middlewares.
+         //   untouched (not sent, not explicitly touched, no rendered source,
+         //   still empty 200): answer 404 through root-scope intercept() middlewares.
          if (
             $matched === false
             && $Res->sent === false
             && $Res->touches === $beforeTouches
+            && $Res->source === $beforeSource
             && $Res->code === 200
             && $Res->Body->raw === ''
          ) {

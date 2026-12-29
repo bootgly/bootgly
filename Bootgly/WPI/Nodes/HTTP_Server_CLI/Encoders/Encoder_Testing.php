@@ -1011,6 +1011,7 @@ class Encoder_Testing extends Encoders
                   }
 
                   $beforeTouches = $Res->touches;
+                  $beforeSource = $Res->source;
                   $before = $mediated
                      ? [Encoder_::capture($Res), $Res->deferred, $Res->cacheable, $Res->Protocol]
                      : null;
@@ -1039,11 +1040,13 @@ class Encoder_Testing extends Encoders
 
                   // ?: Mirror production: answer 404 through root-scope intercept()
                   //   middlewares when routing ran, no route matched, and the handler
-                  //   left $Response untouched (not sent, not explicitly touched, still empty 200).
+                  //   left $Response untouched (not sent, not explicitly touched,
+                  //   no rendered source, still empty 200).
                   if (
                      $matched === false
                      && $Res->sent === false
                      && $Res->touches === $beforeTouches
+                     && $Res->source === $beforeSource
                      && $Res->code === 200
                      && $Res->Body->raw === ''
                   ) {

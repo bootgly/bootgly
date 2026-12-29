@@ -113,6 +113,8 @@ use function pcntl_sigprocmask;
 use function pcntl_waitpid;
 use function pcntl_wexitstatus;
 use function pcntl_wifexited;
+use function pcntl_wifsignaled;
+use function pcntl_wtermsig;
 use function posix_geteuid;
 use function posix_getgrnam;
 use function posix_getpid;
@@ -433,6 +435,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
    private int $certifierRetry = 0;
    /** Whether the active in-memory `$certifierRetry` represents a failure whose backoff could not be persisted to `order.json`. */
    private bool $backoffUnpersisted = false;
+   /** Signal that terminated the last failed certifier when it did not persist `order.json` (0 on normal exit). */
+   private int $certifierSignal = 0;
    /** Last backoff `retry` timestamp logged by `supervise()` (log once per failure/boot). */
    private int $announced = 0;
    /** Certificate generation for which an explicit-threshold clamp warning was already logged. */
@@ -881,6 +885,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->swapsReported = false;
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
          $this->announced = 0;
          $autoTLSSecure = $Snapshot !== null
             ? $AutoTLS->options + $Snapshot->secure()
@@ -921,6 +927,8 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->swapsReported = false;
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
+         $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
          $this->announced = 0;
       }
 
@@ -3973,6 +3981,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                $this->certifierFailures = 0;
                $this->certifierRetry = 0;
                $this->backoffUnpersisted = false;
+               $this->certifierSignal = 0;
                $this->announced = 0;
                $Snapshot = $AutoTLS->snapshot(allowBootstrap: false);
                $schedule = $Snapshot !== null ? $AutoTLS->schedule($Snapshot) : null;
@@ -3994,6 +4003,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   $this->certifierFailures = 0;
                   $this->certifierRetry = 0;
                   $this->backoffUnpersisted = false;
+                  $this->certifierSignal = 0;
                }
                else {
                   $this->certifierFailures++;
@@ -4001,12 +4011,18 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   $delay = $delays[$this->certifierFailures - 1] ?? 21600;
                   $this->certifierRetry = $now + $delay;
                   $this->backoffUnpersisted = true;
+                  $this->certifierSignal = pcntl_wifsignaled($status)
+                     ? (int) pcntl_wtermsig($status)
+                     : 0;
                   $schedule = $AutoTLS->schedule();
                   if ($schedule === null || $now >= $schedule['due']) {
                      $this->announced = $this->certifierRetry;
                      $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+                     $cause = $this->certifierSignal > 0
+                        ? "the certifier was killed by signal {$this->certifierSignal}"
+                        : 'backoff could not be persisted to disk';
                      $this->Logger->log(
-                        warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); backoff could not be persisted to disk).@\\;"
+                        warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); {$cause}).@\\;"
                      );
                   }
                }
@@ -4122,6 +4138,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->certifierFailures = 0;
          $this->certifierRetry = 0;
          $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
          $this->announced = 0;
          $this->checked = min($now + 43200, $schedule['due']);
 
@@ -4133,6 +4150,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       $backoff = $AutoTLS->backoff;
       if ($backoff['retry'] > $now) {
          $this->backoffUnpersisted = false;
+         $this->certifierSignal = 0;
          if ($this->announced !== $backoff['retry']) {
             $this->announced = $backoff['retry'];
             $until = gmdate('Y-m-d H:i:s', $backoff['retry']);
@@ -4151,8 +4169,11 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          if ($this->backoffUnpersisted && $this->announced !== $this->certifierRetry) {
             $this->announced = $this->certifierRetry;
             $until = gmdate('Y-m-d H:i:s', $this->certifierRetry);
+            $cause = $this->certifierSignal > 0
+               ? "the certifier was killed by signal {$this->certifierSignal}"
+               : 'backoff could not be persisted to disk';
             $this->Logger->log(
-               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); backoff could not be persisted to disk).@\\;"
+               warning: "@\\;Auto-TLS: issuance waiting until {$until} UTC ({$this->certifierFailures} failed attempt(s); {$cause}).@\\;"
             );
          }
          $this->checked = min($this->certifierRetry, $now + 60);

@@ -266,6 +266,8 @@ class UDP_Server_CLI implements Servers
    public static bool $collectors = false;
    // # Reload — maximum time (seconds) the master waits for the reload
    //   preflight child to boot the new image up to `start()`.
+   //   The running master's value applies during a reload, so raising it
+   //   requires a stop/start once before later reloads use the new budget.
    public static int $preflightTimeout = Preflight::DEFAULT_TIMEOUT;
 
    // * Metadata
@@ -1516,6 +1518,19 @@ class UDP_Server_CLI implements Servers
                   $fallbackApplied = true;
                   $this->Logger->log(
                      warning: "@\;Reload: could not bind {$failedLabel} ({$failedReason}); falling back to previous endpoint {$prevLabel}.@.;"
+                  );
+               }
+               else if ($Fallback === SOCKET_EADDRINUSE) {
+                  // ? A reload changing the endpoint hit EADDRINUSE on both the
+                  //   new and previous addresses (for example while a forked
+                  //   worker child still holds an SO_REUSEPORT socket or a
+                  //   foreign socket holds the port): keep the previous
+                  //   endpoint so workers serve once they can bind it (while an
+                  //   orphan SO_REUSEPORT socket stays open, datagrams may be
+                  //   split and lost), instead of exiting.
+                  $fallbackApplied = true;
+                  $this->Logger->log(
+                     warning: "@\;Reload: could not bind {$failedLabel} ({$failedReason}) and previous endpoint {$prevLabel} is still held by another socket; keeping {$prevLabel} (workers serve once they can bind it; datagrams may be lost while the other socket stays open).@.;"
                   );
                }
                else {

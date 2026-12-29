@@ -297,7 +297,7 @@ INI);
          );
          $Auto6Exp->retire();
 
-         // # 4. Item 52: full-disk in-memory backoff logs `issuance waiting until` immediately on failed certifier reap
+         // # 4a. Item 52: full-disk non-zero certifier exit without persisted order.json logs `backoff could not be persisted to disk` once
          $Auto52 = new AutoTLS(
             domains: ['localhost'],
             email: 'sup52@bootgly.test',
@@ -315,28 +315,106 @@ INI);
          $HelperReadyProp->setValue($Server52, true);
          @unlink($logFile);
 
-         // Simulate certifier perishing via SIGKILL while $checked is still in the future (60s window!)
-         $failedPID = $SpawnExit(1, kill: true);
-         $CertifierProp->setValue($Server52, $failedPID);
+         // Simulate certifier exiting non-zero (disk full / unwritable order.json) while $checked is still in the future (60s window!)
+         $failedExitPID = $SpawnExit(1);
+         $CertifierProp->setValue($Server52, $failedExitPID);
          $CheckedProp->setValue($Server52, $now + 60);
 
          $Supervise->invoke($Server52);
-         $logAfterReap = (string) @file_get_contents($logFile);
-         $retryAt = $RetryProp->getValue($Server52);
+         $logAfterExitReap = (string) @file_get_contents($logFile);
+         $retryAtExit = $RetryProp->getValue($Server52);
 
          // Subsequent tick when $checked reaches 0 while still inside certifierRetry must NOT duplicate the log or fork
          $CheckedProp->setValue($Server52, 0);
          $Supervise->invoke($Server52);
-         $logAfterWait = (string) @file_get_contents($logFile);
+         $logAfterExitWait = (string) @file_get_contents($logFile);
 
          yield assert(
             assertion: $Server52->certifier === 0
                && $FailuresProp->getValue($Server52) === 1
-               && is_int($retryAt) && $retryAt >= $now + 55
-               && substr_count($logAfterReap, 'Auto-TLS: issuance waiting until ') === 1
-               && str_contains($logAfterReap, 'backoff could not be persisted to disk')
-               && substr_count($logAfterWait, 'Auto-TLS: issuance waiting until ') === 1,
-            description: 'Item 52: failed certifier without persisted order.json immediately logs in-memory `issuance waiting until` once without duplicating or forking'
+               && is_int($retryAtExit) && $retryAtExit >= $now + 55
+               && substr_count($logAfterExitReap, 'Auto-TLS: issuance waiting until ') === 1
+               && str_contains($logAfterExitReap, 'backoff could not be persisted to disk')
+               && str_contains($logAfterExitReap, 'killed by signal') === false
+               && substr_count($logAfterExitWait, 'Auto-TLS: issuance waiting until ') === 1,
+            description: 'Item 52: non-zero certifier exit without persisted order.json immediately logs in-memory `backoff could not be persisted to disk` once without duplicating or forking'
+         );
+
+         // # 4b. Item 64 (TLS-23): certifier terminated by a signal (SIGKILL / OOM) logs `the certifier was killed by signal 9`
+         //   instead of blaming disk persistence, and a later normal exit(1) clears the signal cause back to disk persistence.
+         @unlink($logFile);
+         $FailuresProp->setValue($Server52, 0);
+         $RetryProp->setValue($Server52, 0);
+         $UnpersistedProp->setValue($Server52, false);
+         $AnnouncedProp->setValue($Server52, 0);
+         $killedPID = $SpawnExit(1, kill: true);
+         $CertifierProp->setValue($Server52, $killedPID);
+         $CheckedProp->setValue($Server52, $now + 60);
+
+         $Supervise->invoke($Server52);
+         $logAfterKillReap = (string) @file_get_contents($logFile);
+         $retryAtKill = $RetryProp->getValue($Server52);
+
+         // Subsequent tick while still inside certifierRetry must NOT duplicate the signal log or fork
+         $CheckedProp->setValue($Server52, 0);
+         $Supervise->invoke($Server52);
+         $logAfterKillWait = (string) @file_get_contents($logFile);
+
+         // A subsequent non-zero exit (without signal) must report disk persistence again, never stale signal 9
+         @unlink($logFile);
+         $nextExitPID = $SpawnExit(1);
+         $CertifierProp->setValue($Server52, $nextExitPID);
+         $CheckedProp->setValue($Server52, $now + 60);
+         $Supervise->invoke($Server52);
+         $logAfterRecoveryExit = (string) @file_get_contents($logFile);
+
+         // # 4c. Item 64 deferred-announcement path (line 4165): certifier killed while a long-lived
+         //   cert is not yet due (reap suppresses log), then announced once a due cert is present
+         //   inside the in-memory retry window (zero wall-clock race, unconditional assertion).
+         $nowDef = time();
+         [$certDue, $keyDue] = $MintCert($nowDef - 3600, $nowDef + 60);
+         $AutoDef = new AutoTLS(
+            domains: ['localhost'],
+            email: 'sup64def@bootgly.test',
+            directory: 'https://127.0.0.1:1/directory',
+            path: "{$root}/tls64def/",
+            port: 18266,
+            verify: false,
+            allowPrivate: true
+         );
+         $AutoDef->Certificates->install($cert6d, $key6d, ['localhost']);
+         $ServerDef = new HTTP_Server_CLI(Mode: Modes::Test);
+         $ServerDef->configure(new Configs(host: '127.0.0.1', port: 0, workers: 1, AutoTLS: $AutoDef));
+         $WatchedProp->setValue($ServerDef, $nowDef + 3600);
+         $HelperReadyProp->setValue($ServerDef, true);
+         @unlink($logFile);
+
+         $killedDefPID = $SpawnExit(1, kill: true);
+         $CertifierProp->setValue($ServerDef, $killedDefPID);
+         $CheckedProp->setValue($ServerDef, $nowDef + 60);
+         $Supervise->invoke($ServerDef);
+         $logDefBeforeDue = (string) @file_get_contents($logFile);
+
+         $AutoDef->Certificates->install($certDue, $keyDue, ['localhost']);
+         $CheckedProp->setValue($ServerDef, 0);
+         $Supervise->invoke($ServerDef);
+         $logDefAfterDue = (string) @file_get_contents($logFile);
+         $AutoDef->retire();
+
+         yield assert(
+            assertion: $Server52->certifier === 0
+               && is_int($retryAtKill) && $retryAtKill >= $now + 55
+               && substr_count($logAfterKillReap, 'Auto-TLS: issuance waiting until ') === 1
+               && str_contains($logAfterKillReap, 'the certifier was killed by signal 9')
+               && str_contains($logAfterKillReap, 'backoff could not be persisted to disk') === false
+               && substr_count($logAfterKillWait, 'Auto-TLS: issuance waiting until ') === 1
+               && str_contains($logAfterRecoveryExit, 'backoff could not be persisted to disk')
+               && str_contains($logAfterRecoveryExit, 'killed by signal') === false
+               && str_contains($logDefBeforeDue, 'issuance waiting until') === false
+               && substr_count($logDefAfterDue, 'Auto-TLS: issuance waiting until ') === 1
+               && str_contains($logDefAfterDue, 'the certifier was killed by signal 9')
+               && str_contains($logDefAfterDue, 'backoff could not be persisted to disk') === false,
+            description: 'Item 64 (TLS-23): signal-killed certifier logs `the certifier was killed by signal 9` on both immediate and deferred announcements without blaming disk, and clears signal cause on subsequent normal exit'
          );
 
          // # 5. L1-02: healthy-disk 1s reap skew produces 0 false disk warnings & clears $certifierRetry,
@@ -375,8 +453,10 @@ INI);
          yield assert(
             assertion: $retryClearedAfterReap
                && str_contains($logPersisted, 'backoff could not be persisted to disk') === false
+               && str_contains($logPersisted, 'killed by signal') === false
                && $immediateRetryPID > 0
-               && str_contains($logAfterDelete, 'backoff could not be persisted to disk') === false,
+               && str_contains($logAfterDelete, 'backoff could not be persisted to disk') === false
+               && str_contains($logAfterDelete, 'killed by signal') === false,
             description: 'L1-02: healthy-disk 1s reap skew clears in-memory retry with 0 false disk warnings, and deleting order.json triggers immediate retry'
          );
 

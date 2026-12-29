@@ -1577,6 +1577,362 @@ return new Test(
             ->to->be([0, 1, 2, 3, 0, true])
             ->assert();
 
+         // 2F. Item 69 (ENC-21): real View->render() producing empty output without `return` responds 200 (not 404)
+         //     across Encoder_ (HTTP/1.1 & HTTP/2, unmediated & RequestId-mediated) and Encoder_Testing, and
+         //     Response::reset() clears $Res->source so a subsequent unmatched /nada still returns 404.
+         $viewRoot = "{$tempRoot}/view_enc21/";
+         mkdir("{$viewRoot}views", 0700, true);
+         file_put_contents(
+            "{$viewRoot}views/avisos.template.php",
+            '<?php foreach ($avisos as $a): ?><?= $a ?><?php endforeach; ?>'
+         );
+         $viewProbeScript = "{$viewRoot}probe.php";
+         $autobootPath = BOOTGLY_ROOT_DIR . 'autoboot.php';
+         $autobootExport = var_export($autobootPath, true);
+         file_put_contents($viewProbeScript, <<<PHP
+<?php
+require {$autobootExport};
+
+use const Bootgly\WPI;
+use Bootgly\ABI\Events\Emitter;
+use Bootgly\ACI\Logs\Data\Display;
+use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\API\Environments;
+use Bootgly\API\Projects\Project;
+use Bootgly\API\Workables\Server as SAPI;
+use Bootgly\API\Workables\Server\Middleware;
+use Bootgly\API\Workables\Server\Middlewares;
+use Bootgly\WPI\Events\Select;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
+use Bootgly\WPI\Modules\HTTP2;
+use Bootgly\WPI\Modules\HTTP2\Frame as H2Frame;
+use Bootgly\WPI\Modules\HTTP2\HPACK;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_Testing;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RequestId;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\SecureHeaders;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Suite\Test as HTTPTest;
+
+Display::show(Display::NONE);
+define('BOOTGLY_PROJECT', new Project(
+   name: 'Enc21Probe',
+   boot: static function (): void {},
+   exportable: false
+));
+
+TCP_Server_CLI::\$context = [];
+\$Server = new HTTP_Server_CLI(Modes::Test);
+\$Server->configure(new Configs(host: '127.0.0.1', port: 18268, workers: 1));
+\$Collection = new Connections(\$Server);
+TCP_Server_CLI::\$Event = new Select(\$Collection);
+TCP_Server_CLI::\$Decoder = new Decoder_;
+TCP_Server_CLI::\$Decoders = [];
+TCP_Server_CLI::\$Encoder = new Encoder_;
+\$WPI = WPI;
+\$WPI->Server = \$Server;
+SAPI::\$Environment = Environments::Test;
+Catcher::\$Environment = null;
+Request::\$allowedHosts = [];
+Emitter::\$Instance = new Emitter;
+
+\$portSeq = 57000;
+\$MakeConn = static function () use (&\$portSeq): array {
+   \$pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+   stream_set_blocking(\$pair[0], false);
+   stream_set_blocking(\$pair[1], false);
+   \$Conn = new Connection(\$pair[0], '127.0.0.1', ++\$portSeq);
+
+   return [\$Conn, \$pair[0], \$pair[1]];
+};
+
+\$Handler = static function (Request \$Req, Response \$Res, Router \$Rt): mixed {
+   if (\$Req->URI === '/um') {
+      \$Res->View->render('avisos', ['avisos' => ['oi']]);
+   }
+   else if (\$Req->URI === '/avisos') {
+      \$Res->View->render('avisos', ['avisos' => []]);
+   }
+   \$Rt->intercept(new SecureHeaders);
+   \$Rt->route('/a', static fn (Request \$R, Response \$P): Response => \$P->send('a'), 'GET');
+
+   return null;
+};
+
+\$RunH1 = static function (string \$URI, array \$hdrs = []) use (\$MakeConn): array {
+   [\$Conn] = \$MakeConn();
+   \$lines = "GET {\$URI} HTTP/1.1\\r\\nHost: localhost\\r\\n";
+   foreach (\$hdrs as \$k => \$v) {
+      \$lines .= "{\$k}: {\$v}\\r\\n";
+   }
+   \$lines .= "\\r\\n";
+   HTTP_Server_CLI::\$Request = new Request;
+   HTTP_Server_CLI::\$Decoder = new Decoder_;
+   HTTP_Server_CLI::\$Request->decode(\$Conn, \$lines, strlen(\$lines));
+   \$len = null;
+   \$raw = Encoder_::encode(\$Conn, \$len);
+   \$sep = strpos(\$raw, "\\r\\n\\r\\n");
+   \$head = \$sep !== false ? substr(\$raw, 0, \$sep) : \$raw;
+   \$body = \$sep !== false ? substr(\$raw, \$sep + 4) : '';
+   \$code = preg_match('/\\AHTTP\\/1\\.1 ([0-9]{3})\\b/', \$head, \$m) === 1 ? (int) \$m[1] : 0;
+
+   return [
+      'code' => \$code,
+      'body' => \$body,
+      'xfo' => str_contains(\$head, 'X-Frame-Options: SAMEORIGIN'),
+      'rid' => str_contains(\$head, 'X-Request-Id:'),
+   ];
+};
+
+\$RunH2 = static function (array \$specs) use (\$MakeConn): array {
+   [\$Conn, \$Sock, \$Peer] = \$MakeConn();
+   \$H2 = new Decoder_HTTP2;
+   \$Conn->Decoder = \$H2;
+   \$Conn->decoded = \$H2;
+   \$wire = HTTP2::PREFACE . H2Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, '');
+   \$sid = 1;
+   foreach (\$specs as \$spec) {
+      \$hdrs = [
+         [':method', 'GET'],
+         [':scheme', 'http'],
+         [':path', \$spec[0]],
+         [':authority', 'localhost'],
+      ];
+      foreach (\$spec[1] ?? [] as \$h) {
+         \$hdrs[] = \$h;
+      }
+      \$wire .= H2Frame::pack(
+         HTTP2::FRAME_HEADERS,
+         HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM,
+         \$sid,
+         HPACK::encode(\$hdrs)
+      );
+      \$sid += 2;
+   }
+   \$total = strlen(\$wire);
+   \$off = 0;
+   while (\$off < \$total) {
+      \$n = @fwrite(\$Peer, substr(\$wire, \$off));
+      if (\$n === false || \$n === 0) {
+         \$Conn->reading(\$Sock);
+         continue;
+      }
+      \$off += \$n;
+   }
+   \$Conn->reading(\$Sock);
+   \$out = '';
+   while ((\$chunk = fread(\$Peer, 65536)) !== false && \$chunk !== '') {
+      \$out .= \$chunk;
+   }
+   \$pos = 0;
+   \$len = strlen(\$out);
+   \$streams = [];
+   \$Hpack = new HPACK;
+   while (\$pos + 9 <= \$len) {
+      \$fLen = (ord(\$out[\$pos]) << 16) | (ord(\$out[\$pos + 1]) << 8) | ord(\$out[\$pos + 2]);
+      \$type = ord(\$out[\$pos + 3]);
+      \$id = unpack('N', substr(\$out, \$pos + 5, 4))[1] & 0x7FFFFFFF;
+      \$payload = substr(\$out, \$pos + 9, \$fLen);
+      \$pos += 9 + \$fLen;
+      if (\$type === HTTP2::FRAME_HEADERS && \$id > 0) {
+         \$dec = \$Hpack->decode(\$payload, 65536);
+         if (is_array(\$dec)) {
+            foreach (\$dec as [\$n, \$v]) {
+               if (\$n === ':status') {
+                  \$streams[\$id]['code'] = (int) \$v;
+               }
+            }
+         }
+      }
+      else if (\$type === HTTP2::FRAME_DATA && \$id > 0) {
+         \$streams[\$id]['body'] = (\$streams[\$id]['body'] ?? '') . \$payload;
+      }
+   }
+   ksort(\$streams);
+
+   return array_values(\$streams);
+};
+
+// 1) HTTP/1.1 unmediated
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Handler = \$Handler;
+\$h1Unmed = [\$RunH1('/um'), \$RunH1('/avisos'), \$RunH1('/nada'), \$RunH1('/a')];
+
+// 2) HTTP/1.1 mediated (RequestId)
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Middlewares->pipe(new RequestId);
+SAPI::\$Handler = \$Handler;
+\$h1Med = [
+   \$RunH1('/um', ['X-Request-Id' => 'v-1']),
+   \$RunH1('/avisos', ['X-Request-Id' => 'v-2']),
+   \$RunH1('/nada', ['X-Request-Id' => 'v-3']),
+   \$RunH1('/a', ['X-Request-Id' => 'v-4']),
+];
+
+// 3) HTTP/2 unmediated & mediated
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Handler = \$Handler;
+\$h2Unmed = \$RunH2([['/um'], ['/avisos'], ['/nada'], ['/a']]);
+
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Middlewares->pipe(new RequestId);
+SAPI::\$Handler = \$Handler;
+\$h2Med = \$RunH2([
+   ['/um', [['x-request-id', 'h2v-1']]],
+   ['/avisos', [['x-request-id', 'h2v-2']]],
+   ['/nada', [['x-request-id', 'h2v-3']]],
+   ['/a', [['x-request-id', 'h2v-4']]],
+]);
+
+// 4) Encoder_Testing unmediated & mediated
+\$PreRenderMw = new class implements Middleware {
+   public function process (object \$Request, object \$Response, Closure \$Next): object
+   {
+      /** @var Response \$Response */
+      \$Response->View->render('avisos', ['avisos' => []]);
+
+      return \$Next(\$Request, \$Response);
+   }
+};
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Middlewares->pipe(\$PreRenderMw);
+SAPI::\$Handler = \$Handler;
+\$h1PreRender = [\$RunH1('/um'), \$RunH1('/nada'), \$RunH1('/a')];
+
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+SAPI::\$Middlewares = new Middlewares;
+SAPI::\$Middlewares->pipe(\$PreRenderMw);
+SAPI::\$Handler = \$Handler;
+\$h2PreRender = \$RunH2([['/um'], ['/nada'], ['/a']]);
+
+\$NoopReq = static fn (): string => '';
+\$NoopTest = static fn (): true => true;
+SAPI::\$Tests = [
+   HTTP_Server_CLI::class => [
+      0 => new HTTPTest(response: \$Handler, test: \$NoopTest, request: \$NoopReq),
+      1 => new HTTPTest(response: \$Handler, test: \$NoopTest, request: \$NoopReq, middlewares: [new RequestId]),
+      2 => new HTTPTest(response: \$Handler, test: \$NoopTest, request: \$NoopReq, middlewares: [\$PreRenderMw]),
+   ],
+];
+\$RunTesting = static function (string \$URI, int \$idx) use (\$MakeConn): array {
+   [\$Conn] = \$MakeConn();
+   \$lines = "GET {\$URI} HTTP/1.1\\r\\nHost: localhost\\r\\nX-Bootgly-Test: {\$idx}\\r\\n\\r\\n";
+   HTTP_Server_CLI::\$Request = new Request;
+   HTTP_Server_CLI::\$Decoder = new Decoder_;
+   HTTP_Server_CLI::\$Request->decode(\$Conn, \$lines, strlen(\$lines));
+   \$len = null;
+   \$raw = Encoder_Testing::encode(\$Conn, \$len);
+   \$sep = strpos(\$raw, "\\r\\n\\r\\n");
+   \$head = \$sep !== false ? substr(\$raw, 0, \$sep) : \$raw;
+   \$body = \$sep !== false ? substr(\$raw, \$sep + 4) : '';
+   \$code = preg_match('/\\AHTTP\\/1\\.1 ([0-9]{3})\\b/', \$head, \$m) === 1 ? (int) \$m[1] : 0;
+
+   return [
+      'code' => \$code,
+      'body' => \$body,
+      'xfo' => str_contains(\$head, 'X-Frame-Options: SAMEORIGIN'),
+      'rid' => str_contains(\$head, 'X-Request-Id:'),
+   ];
+};
+HTTP_Server_CLI::\$Router = new Router;
+HTTP_Server_CLI::\$Response = new Response;
+\$WPI->Router = HTTP_Server_CLI::\$Router;
+\$etUnmed = [\$RunTesting('/um', 0), \$RunTesting('/avisos', 0), \$RunTesting('/nada', 0), \$RunTesting('/a', 0)];
+\$etMed = [\$RunTesting('/um', 1), \$RunTesting('/avisos', 1), \$RunTesting('/nada', 1), \$RunTesting('/a', 1)];
+\$etPreRender = [\$RunTesting('/um', 2), \$RunTesting('/nada', 2), \$RunTesting('/a', 2)];
+
+echo json_encode([
+   'h1Unmed' => \$h1Unmed,
+   'h1Med' => \$h1Med,
+   'h2Unmed' => \$h2Unmed,
+   'h2Med' => \$h2Med,
+   'etUnmed' => \$etUnmed,
+   'etMed' => \$etMed,
+   'h1PreRender' => \$h1PreRender,
+   'h2PreRender' => \$h2PreRender,
+   'etPreRender' => \$etPreRender,
+]);
+PHP);
+         $viewOut = [];
+         $viewRc = 1;
+         exec(escapeshellarg(PHP_BINARY) . ' -d opcache.jit=0 ' . escapeshellarg($viewProbeScript) . ' 2>&1', $viewOut, $viewRc);
+         $viewJson = json_decode(implode("\n", $viewOut), true);
+         $viewCodes = static fn (mixed $rows): array => is_array($rows)
+            ? array_map(static fn (mixed $r): int => is_array($r) ? (int) ($r['code'] ?? 0) : 0, $rows)
+            : [];
+
+         yield new Assertion(
+            description: 'Item 69 (ENC-21): empty View->render() without return responds 200 (empty body) across HTTP/1.1, HTTP/2 and Encoder_Testing (unmediated & RequestId), while subsequent unmatched /nada returns 404 + SecureHeaders',
+         )
+            ->expect([
+               'rc' => $viewRc,
+               'h1_unmed_codes' => $viewCodes($viewJson['h1Unmed'] ?? null),
+               'h1_unmed_bodies' => [
+                  $viewJson['h1Unmed'][0]['body'] ?? null,
+                  $viewJson['h1Unmed'][1]['body'] ?? null,
+               ],
+               'h1_unmed_nada_xfo' => (bool) ($viewJson['h1Unmed'][2]['xfo'] ?? false),
+               'h1_med_codes' => $viewCodes($viewJson['h1Med'] ?? null),
+               'h1_med_avisos_rid' => (bool) ($viewJson['h1Med'][1]['rid'] ?? false) && ($viewJson['h1Med'][1]['body'] ?? null) === '',
+               'h1_med_nada_xfo_rid' => (bool) ($viewJson['h1Med'][2]['xfo'] ?? false) && (bool) ($viewJson['h1Med'][2]['rid'] ?? false),
+               'h2_unmed_codes' => $viewCodes($viewJson['h2Unmed'] ?? null),
+               'h2_med_codes' => $viewCodes($viewJson['h2Med'] ?? null),
+               'et_unmed_codes' => $viewCodes($viewJson['etUnmed'] ?? null),
+               'et_unmed_nada_xfo' => (bool) ($viewJson['etUnmed'][2]['xfo'] ?? false),
+               'et_med_codes' => $viewCodes($viewJson['etMed'] ?? null),
+               'et_med_avisos_rid' => (bool) ($viewJson['etMed'][1]['rid'] ?? false) && ($viewJson['etMed'][1]['body'] ?? null) === '',
+               'et_med_nada_xfo_rid' => (bool) ($viewJson['etMed'][2]['xfo'] ?? false) && (bool) ($viewJson['etMed'][2]['rid'] ?? false),
+               'h1_prerender_codes' => $viewCodes($viewJson['h1PreRender'] ?? null),
+               'h2_prerender_codes' => $viewCodes($viewJson['h2PreRender'] ?? null),
+               'et_prerender_codes' => $viewCodes($viewJson['etPreRender'] ?? null),
+            ])
+            ->to->be([
+               'rc' => 0,
+               'h1_unmed_codes' => [200, 200, 404, 200],
+               'h1_unmed_bodies' => ['oi', ''],
+               'h1_unmed_nada_xfo' => true,
+               'h1_med_codes' => [200, 200, 404, 200],
+               'h1_med_avisos_rid' => true,
+               'h1_med_nada_xfo_rid' => true,
+               'h2_unmed_codes' => [200, 200, 404, 200],
+               'h2_med_codes' => [200, 200, 404, 200],
+               'et_unmed_codes' => [200, 200, 404, 200],
+               'et_unmed_nada_xfo' => true,
+               'et_med_codes' => [200, 200, 404, 200],
+               'et_med_avisos_rid' => true,
+               'et_med_nada_xfo_rid' => true,
+               'h1_prerender_codes' => [200, 404, 200],
+               'h2_prerender_codes' => [200, 404, 200],
+               'et_prerender_codes' => [200, 404, 200],
+            ])
+            ->assert();
+
          // =================================================================
          // # 3. Item 49a — Downloads.php O_CLOEXEC on .lock.downloads
          //      (both fresh create x+be, reopen c+be, worker bind r+be, and pcntl_exec)

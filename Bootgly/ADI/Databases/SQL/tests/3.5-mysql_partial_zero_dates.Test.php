@@ -67,7 +67,7 @@ $stamp = static function (int $year, int $month, int $day, null|array $time = nu
 
 
 return new Test(
-   description: 'MySQL: partial-zero dates and datetimes (year/month/day = 0) stay raw strings identically across text and binary protocols while valid dates decode to DateTimeImmutable',
+   description: 'MySQL: zero, partial-zero and impossible calendar dates (MY-32) stay raw strings identically across text and binary protocols while valid dates decode to DateTimeImmutable',
    test: function () use ($column, $textRow, $binaryRow, $stamp) {
       // # 1. Binary protocol (Decoder::read): DATE, DATETIME, DATETIME(fsp), TIMESTAMP
       $Decoder = new Decoder;
@@ -87,12 +87,22 @@ return new Test(
          ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
          ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
          ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATETIME, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATETIME, 'flags' => 0, 'decimals' => 6],
+         ['type' => Decoder::TYPE_TIMESTAMP, 'flags' => 0, 'decimals' => 3],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
+         ['type' => Decoder::TYPE_DATE, 'flags' => 0, 'decimals' => 0],
          ['type' => Decoder::TYPE_DATETIME, 'flags' => 0, 'decimals' => 6],
       ];
 
       $binaryValues = $Decoder->read(
          $binaryRow(
-            15,
+            25,
             "\x00"
             . $stamp(1980, 0, 0)
             . $stamp(1980, 5, 0)
@@ -104,9 +114,19 @@ return new Test(
             . $stamp(1980, 5, 0) // 4-byte midnight DATETIME(6) wire encoding
             . $stamp(0, 5, 10, [1, 2, 3], 456789)
             . $stamp(1980, 5, 0, [4, 5, 6], 789000)
+            . $stamp(2021, 2, 31)
+            . $stamp(2021, 4, 31)
+            . $stamp(2021, 2, 29)
+            . $stamp(1900, 2, 29)
+            . $stamp(2021, 2, 31, [12, 34, 56])
+            . $stamp(2021, 4, 31, [1, 2, 3], 456789)
+            . $stamp(2021, 6, 31, [4, 5, 6], 789000)
             . $stamp(1980, 5, 15)
             . $stamp(2024, 2, 29)
+            . $stamp(2000, 2, 29)
+            . $stamp(2021, 4, 30)
             . $stamp(1, 1, 1)
+            . $stamp(9999, 12, 31)
             . $stamp(2026, 12, 28, [10, 20, 30], 654321)
          ),
          'binary',
@@ -124,20 +144,33 @@ return new Test(
             && $binaryValues[7] === '1980-05-00 00:00:00'
             && $binaryValues[8] === '1980-05-00 00:00:00.000000'
             && $binaryValues[9] === '0000-05-10 01:02:03.456789'
-            && $binaryValues[10] === '1980-05-00 04:05:06.789',
-         description: 'Binary protocol returns all zero and partial-zero DATE/DATETIME/TIMESTAMP values as exact wire strings'
+            && $binaryValues[10] === '1980-05-00 04:05:06.789'
+            && $binaryValues[11] === '2021-02-31'
+            && $binaryValues[12] === '2021-04-31'
+            && $binaryValues[13] === '2021-02-29'
+            && $binaryValues[14] === '1900-02-29'
+            && $binaryValues[15] === '2021-02-31 12:34:56'
+            && $binaryValues[16] === '2021-04-31 01:02:03.456789'
+            && $binaryValues[17] === '2021-06-31 04:05:06.789',
+         description: 'Binary protocol returns all zero, partial-zero and impossible calendar DATE/DATETIME/TIMESTAMP values as exact wire strings'
       );
 
       yield assert(
-         assertion: $binaryValues[11] instanceof DateTimeImmutable
-            && $binaryValues[11]->format('Y-m-d') === '1980-05-15'
-            && $binaryValues[12] instanceof DateTimeImmutable
-            && $binaryValues[12]->format('Y-m-d') === '2024-02-29'
-            && $binaryValues[13] instanceof DateTimeImmutable
-            && $binaryValues[13]->format('Y-m-d') === '0001-01-01'
-            && $binaryValues[14] instanceof DateTimeImmutable
-            && $binaryValues[14]->format('Y-m-d H:i:s.u') === '2026-12-28 10:20:30.654321',
-         description: 'Binary protocol still decodes valid dates, leap years, year 0001 and microsecond datetimes as DateTimeImmutable'
+         assertion: $binaryValues[18] instanceof DateTimeImmutable
+            && $binaryValues[18]->format('Y-m-d') === '1980-05-15'
+            && $binaryValues[19] instanceof DateTimeImmutable
+            && $binaryValues[19]->format('Y-m-d') === '2024-02-29'
+            && $binaryValues[20] instanceof DateTimeImmutable
+            && $binaryValues[20]->format('Y-m-d') === '2000-02-29'
+            && $binaryValues[21] instanceof DateTimeImmutable
+            && $binaryValues[21]->format('Y-m-d') === '2021-04-30'
+            && $binaryValues[22] instanceof DateTimeImmutable
+            && $binaryValues[22]->format('Y-m-d') === '0001-01-01'
+            && $binaryValues[23] instanceof DateTimeImmutable
+            && $binaryValues[23]->format('Y-m-d') === '9999-12-31'
+            && $binaryValues[24] instanceof DateTimeImmutable
+            && $binaryValues[24]->format('Y-m-d H:i:s.u') === '2026-12-28 10:20:30.654321',
+         description: 'Binary protocol still decodes valid dates, leap years, year 0001/9999 and microsecond datetimes as DateTimeImmutable'
       );
 
       // # 2. Text protocol (Drivers\MySQL::parse) over Unix socket pair — exact parity with binary
@@ -168,14 +201,24 @@ return new Test(
             ['dt4', Decoder::TYPE_DATETIME, 6],
             ['dt5', Decoder::TYPE_DATETIME, 6],
             ['ts1', Decoder::TYPE_TIMESTAMP, 3],
+            ['inv1', Decoder::TYPE_DATE, 0],
+            ['inv2', Decoder::TYPE_DATE, 0],
+            ['inv3', Decoder::TYPE_DATE, 0],
+            ['inv4', Decoder::TYPE_DATE, 0],
+            ['inv5', Decoder::TYPE_DATETIME, 0],
+            ['inv6', Decoder::TYPE_DATETIME, 6],
+            ['inv7', Decoder::TYPE_TIMESTAMP, 3],
             ['ok1', Decoder::TYPE_DATE, 0],
             ['ok2', Decoder::TYPE_DATE, 0],
+            ['ok2b', Decoder::TYPE_DATE, 0],
+            ['ok2c', Decoder::TYPE_DATE, 0],
             ['ok3', Decoder::TYPE_DATE, 0],
+            ['ok3b', Decoder::TYPE_DATE, 0],
             ['ok4', Decoder::TYPE_DATETIME, 6],
          ];
 
          $seq = 1;
-         fwrite($server, $MySQL->Encoder->frame(chr(15), $seq++));
+         fwrite($server, $MySQL->Encoder->frame(chr(25), $seq++));
          foreach ($cols as [$name, $type, $decimals]) {
             fwrite($server, $MySQL->Encoder->frame($column($name, $type, $decimals), $seq++));
          }
@@ -193,9 +236,19 @@ return new Test(
                '1980-05-00 00:00:00.000000',
                '0000-05-10 01:02:03.456789',
                '1980-05-00 04:05:06.789',
+               '2021-02-31',
+               '2021-04-31',
+               '2021-02-29',
+               '1900-02-29',
+               '2021-02-31 12:34:56',
+               '2021-04-31 01:02:03.456789',
+               '2021-06-31 04:05:06.789',
                '1980-05-15',
                '2024-02-29',
+               '2000-02-29',
+               '2021-04-30',
                '0001-01-01',
+               '9999-12-31',
                '2026-12-28 10:20:30.654321'
             ),
             $seq++
@@ -218,8 +271,15 @@ return new Test(
                && $row['dt3'] === '1980-05-00 00:00:00'
                && $row['dt4'] === '1980-05-00 00:00:00.000000'
                && $row['dt5'] === '0000-05-10 01:02:03.456789'
-               && $row['ts1'] === '1980-05-00 04:05:06.789',
-            description: 'Text protocol returns all zero and partial-zero DATE/DATETIME/TIMESTAMP values as exact wire strings'
+               && $row['ts1'] === '1980-05-00 04:05:06.789'
+               && $row['inv1'] === '2021-02-31'
+               && $row['inv2'] === '2021-04-31'
+               && $row['inv3'] === '2021-02-29'
+               && $row['inv4'] === '1900-02-29'
+               && $row['inv5'] === '2021-02-31 12:34:56'
+               && $row['inv6'] === '2021-04-31 01:02:03.456789'
+               && $row['inv7'] === '2021-06-31 04:05:06.789',
+            description: 'Text protocol returns all zero, partial-zero and impossible calendar DATE/DATETIME/TIMESTAMP values as exact wire strings'
          );
 
          yield assert(
@@ -227,11 +287,17 @@ return new Test(
                && $row['ok1']->format('Y-m-d') === '1980-05-15'
                && $row['ok2'] instanceof DateTimeImmutable
                && $row['ok2']->format('Y-m-d') === '2024-02-29'
+               && $row['ok2b'] instanceof DateTimeImmutable
+               && $row['ok2b']->format('Y-m-d') === '2000-02-29'
+               && $row['ok2c'] instanceof DateTimeImmutable
+               && $row['ok2c']->format('Y-m-d') === '2021-04-30'
                && $row['ok3'] instanceof DateTimeImmutable
                && $row['ok3']->format('Y-m-d') === '0001-01-01'
+               && $row['ok3b'] instanceof DateTimeImmutable
+               && $row['ok3b']->format('Y-m-d') === '9999-12-31'
                && $row['ok4'] instanceof DateTimeImmutable
                && $row['ok4']->format('Y-m-d H:i:s.u') === '2026-12-28 10:20:30.654321',
-            description: 'Text protocol decodes valid dates, leap years, year 0001 and microsecond datetimes identically to binary protocol'
+            description: 'Text protocol decodes valid dates, leap years, year 0001/9999 and microsecond datetimes identically to binary protocol'
          );
       }
       finally {

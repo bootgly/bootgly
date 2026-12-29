@@ -16,6 +16,7 @@ use function array_search;
 use function array_shift;
 use function array_splice;
 use function array_unshift;
+use function checkdate;
 use function count;
 use function fclose;
 use function feof;
@@ -2239,19 +2240,14 @@ class MySQL extends Driver
     */
    private function parse (string $value): DateTimeImmutable|string
    {
-      // ? Zero and partial-zero dates (year, month or day = 0) cannot be
-      //   represented without rolling back in DateTimeImmutable.
+      // ? Zero, partial-zero, or impossible calendar dates (e.g. 2021-02-31
+      //   under ALLOW_INVALID_DATES) cannot be represented without rolling in
+      //   DateTimeImmutable.
       if (
          $value === ''
          || (
-            strlen($value) >= 10
-            && $value[4] === '-'
-            && $value[7] === '-'
-            && (
-               ($value[0] === '0' && $value[1] === '0' && $value[2] === '0' && $value[3] === '0')
-               || ($value[5] === '0' && $value[6] === '0')
-               || ($value[8] === '0' && $value[9] === '0')
-            )
+            preg_match('/\A(\d{4})-(\d{2})-(\d{2})(?:\z|[ T])/', $value, $matches) === 1
+            && checkdate((int) $matches[2], (int) $matches[3], (int) $matches[1]) === false
          )
       ) {
          return $value;

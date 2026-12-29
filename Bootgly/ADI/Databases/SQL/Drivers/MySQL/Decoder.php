@@ -517,8 +517,9 @@ class Decoder
     * only to parse it back. Every other value (out-of-range parts, invalid
     * dates, years outside 1901–2099, days next to a DST or offset change, where
     * `setTime()` would keep the midnight offset of an ambiguous hour) takes the
-    * constructor as before. Zero and partial-zero dates (year, month or day = 0)
-    * cannot be represented without rolling back and stay strings.
+    * constructor as before. Zero, partial-zero and impossible calendar dates
+    * (such as `2021-02-31` under `ALLOW_INVALID_DATES`) cannot be represented
+    * without rolling in `DateTimeImmutable` and stay exact wire strings.
     */
    private function stamp (string $payload, int &$cursor, int $type, null|int $decimals = null): DateTimeImmutable|string
    {
@@ -625,9 +626,10 @@ class Decoder
          $value .= sprintf('.%06d', $micro);
       }
 
-      // ? Zero and partial-zero dates (year, month or day = 0) cannot be
-      //   represented without rolling back in DateTimeImmutable.
-      if ($year === 0 || $month === 0 || $day === 0) {
+      // ? Zero, partial-zero, or impossible calendar dates (e.g. 2021-02-31
+      //   under ALLOW_INVALID_DATES) cannot be represented without rolling in
+      //   DateTimeImmutable.
+      if (checkdate($month, $day, $year) === false) {
          return $value;
       }
 

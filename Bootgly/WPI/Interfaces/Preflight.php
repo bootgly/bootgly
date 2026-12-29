@@ -1490,7 +1490,7 @@ PHP;
 
          if ($timedOut) {
             $Log(
-               "@\\;Reload aborted: preflight check of the new version timed out after {$timeoutSeconds}s (increase {$timeoutProperty} if startup needs longer).@\\;"
+               "@\\;Reload aborted: preflight check of the new version timed out after {$timeoutSeconds}s (increase {$timeoutProperty} if startup needs longer; the running server's value applies, so stop and start once after changing it).@\\;"
             );
             return null;
          }
