@@ -26,7 +26,7 @@
 # ============================================================================
 
 ARG PHP_IMAGE=php:8.6-nts-bookworm
-ARG BOOTGLY_VERSION=1.6.0-beta.5
+ARG BOOTGLY_VERSION=1.6.0-rc.1
 ARG BOOTGLY_FRAMEWORK_SHA=unknown
 ARG BOOTGLY_FRAMEWORK_DIRTY=unknown
 ARG BOOTGLY_FRAMEWORK_TRACKED_DIFF_SHA256=unknown
