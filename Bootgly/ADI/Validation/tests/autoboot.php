@@ -21,5 +21,10 @@ return new Suite(
       '1.5-validation_nested',
       '1.6-validation_limit',
       '1.7-validation_renderer',
+      // # 1.7.0: Draft 2020-12 JSON Schema validator, two-stage $stages and annotation extraction
+      '1.8-validation_schema_core',
+      '1.9-validation_schema_patterns_formats',
+      '1.10-validation_schema_composition_refs',
+      '1.11-validation_schema_guards_interop',
    ]
 );
