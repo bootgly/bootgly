@@ -260,7 +260,7 @@ return new Test(
 
             $ended = 'never';
             if (pcntl_sigtimedwait([SIGCHLD], $info, 30) === SIGCHLD) {
-               $ended = $info['code'] === CLD_EXITED ? "exit {$info['status']}" : 'killed';
+               $ended = $info['code'] === CLD_EXITED ? "exit {$info['status']}" : "killed {$info['status']}";
             }
             pcntl_waitpid(-1, $status, WNOHANG);
             $logged = [];
@@ -347,11 +347,13 @@ return new Test(
 
       $refusal = 'Auto-TLS: HTTP-01 helper did not acknowledge readiness.';
       $undone = 'Startup upload orphan cleanup was not completed by the demoted child.';
+      $killedKill = 'killed ' . SIGKILL;
+      $killedUsr1 = 'killed ' . SIGUSR1;
       $cases = [
          'helper: drains' => ['exit 0', [], false],
          // ! The master alone reports it: a late helper is no exception
-         'helper: too late' => ['killed', [$refusal], false],
-         'helper: fails' => ['killed', ['autotls.helper: the child failed', $refusal], false],
+         'helper: too late' => [$killedKill, [$refusal], false],
+         'helper: fails' => [$killedKill, ['autotls.helper: the child failed', $refusal], false],
          'certifier: nothing due' => ['exit 0', [], false],
          'certifier: publishes' => ['exit 0', [], true],
          'certifier: nothing to publish' => [
@@ -359,18 +361,18 @@ return new Test(
             ['Auto-TLS: certificate installed but its generation request could not be published — the manifest watch will recover.'],
             false
          ],
-         'certifier: refused' => ['killed', ['Auto-TLS: issuance failed — the authority refused'], false],
-         'certifier: fails before it renews' => ['killed', ['autotls.certifier: the child failed'], false],
-         'certifier: fails to publish' => ['killed', ['autotls.certifier: the child failed'], false],
+         'certifier: refused' => [$killedUsr1, ['Auto-TLS: issuance failed — the authority refused'], false],
+         'certifier: fails before it renews' => [$killedUsr1, ['autotls.certifier: the child failed'], false],
+         'certifier: fails to publish' => [$killedUsr1, ['autotls.certifier: the child failed'], false],
          'sweep: completes' => ['exit 0', [], false],
-         'sweep: fails' => ['killed', ['uploads.purge: the child failed', $undone], false],
-         'sweep: fails after its checks' => ['killed', ['uploads.purge: the child failed', $undone], false],
+         'sweep: fails' => [$killedKill, ['uploads.purge: the child failed', $undone], false],
+         'sweep: fails after its checks' => [$killedKill, ['uploads.purge: the child failed', $undone], false],
       ];
       foreach ($cases as $case => [$ended, $logged, $woken]) {
          $result = $results[$case] ?? null;
          // ? The `exit()` of an orderly end still runs the shutdown functions
          //   of the application: not what this spec is about
-         if ($ended !== 'killed' && is_array($result)) {
+         if (str_starts_with($ended, 'killed') === false && is_array($result)) {
             $result['reached'] = array_values(array_diff($result['reached'], ['shutdown function']));
          }
 

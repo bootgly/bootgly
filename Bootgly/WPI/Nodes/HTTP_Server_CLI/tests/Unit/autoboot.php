@@ -339,5 +339,7 @@ return new Suite(
       '1.166-autotls_rc1_resilience_and_mtls',
       // # 1.6.0 (beta.3 Cluster A): Router HEAD-to-GET fallback (RFC 9110 §9.3.2), mediated/touched 404 detection & Downloads O_CLOEXEC
       '1.167-router_head_fallback_404_and_downloads_cloexec',
+      // # 1.6.0 (Item 84): speculative Router warm-up preserves pre-yield View->layout & Header->preset on self::$Response and rolls back on abort
+      '1.168-warmup_response_persistence',
    ]
 );

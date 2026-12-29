@@ -21,6 +21,7 @@ use const PCNTL_EINTR;
 use const SIG_BLOCK;
 use const SIG_DFL;
 use const SIG_SETMASK;
+use const SIG_UNBLOCK;
 use const SIGALRM;
 use const SIGCHLD;
 use const SIGCONT;
@@ -173,6 +174,7 @@ use ReflectionType;
 use ReflectionUnionType;
 use RuntimeException;
 use SensitiveParameter;
+use stdClass;
 use Stringable;
 use Throwable;
 
@@ -217,6 +219,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Access;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\CertificateSnapshot;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\ACME_Client\Challenges;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\AutoTLS;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Cache;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Census;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_;
@@ -229,6 +232,8 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Evictions;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\View;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\RateLimit;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Telemetry;
@@ -2628,18 +2633,36 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   // ! `Router::warm()` reverts `$Router` in-place on abort or
                   //   throw so `$Router` and `$Router->Route` preserve identity
                   //   for captured `use ($Router)` groups and pre-bound closures;
-                  //   snapshot `Route` mutable fields against rollback.
+                  //   snapshot `Route` mutable fields and worker-persistent
+                  //   `Response` config (`Header`, `Body`, `Resources`, `View`)
+                  //   against rollback.
                   $BaselineRoute = $Router->Route;
                   $BaselineParams = clone $BaselineRoute->Params;
                   $baselinePath = $BaselineRoute->path;
                   $baselineMiddlewares = $BaselineRoute->Middlewares;
+                  $Response = self::$Response;
+                  $BaselineHeader = $Response->Header;
+                  $BaselineBody = $Response->Body;
+                  $BaselineResources = clone $Response->Resources;
+                  $MountedView = $BaselineResources->resources['View'] ?? null;
+                  $baselineViewLayout = $MountedView instanceof View ? $MountedView->layout : null;
+                  /** @var Closure(Header):array{0:array<string,string|true>,1:int} $CaptureHeader */
+                  $CaptureHeader = Closure::bind(
+                     static fn (Header $Header): array => [$Header->preset, $Header->presetFraming],
+                     null,
+                     Header::class
+                  );
+                  [$baselinePreset, $baselinePresetFraming] = $CaptureHeader($BaselineHeader);
                   Router::$Warming = $Router;
                   try {
                      // @ Drain through `Router::warm()` so pre-start `intercept()`
                      //   middlewares are cleared before advancing `SAPI::$Handler`
-                     //   and aborts unwind before `flatten()` executes.
-                     $Router->warm((static function () use ($Router): Generator {
-                        $Routes = (SAPI::$Handler)(new Request, new Response, $Router);
+                     //   and aborts unwind before `flatten()` executes. Pass the
+                     //   worker's persistent `self::$Response` so pre-yield config
+                     //   (`$Response->View->layout`, `$Response->Header->preset()`)
+                     //   survives onto live requests.
+                     $Router->warm((static function () use ($Router, $Response): Generator {
+                        $Routes = (SAPI::$Handler)(new Request, $Response, $Router);
                         if ($Routes instanceof Generator === false) {
                            throw new RuntimeException('Speculative warm-up aborted: non-Generator handler.');
                         }
@@ -2661,7 +2684,101 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                         $BaselineRoute->path = $baselinePath;
                         $BaselineRoute->Middlewares = $baselineMiddlewares;
                         $Router->Route = $BaselineRoute;
+                        // @ Preserve original `Header` object identity on abort and
+                        //   restore worker-persistent preset state in-place.
+                        $Response->Header = $BaselineHeader;
+                        /** @var Closure(Header,array<string,string|true>,int):void $RestoreHeader */
+                        $RestoreHeader = Closure::bind(
+                           static function (Header $Header, array $preset, int $presetFraming): void {
+                              $Header->preset = $preset;
+                              $Header->presetFraming = $presetFraming;
+                              $Header->dirty = true;
+                              $Header->clean();
+                           },
+                           null,
+                           Header::class
+                        );
+                        $RestoreHeader($BaselineHeader, $baselinePreset, $baselinePresetFraming);
+                        $Response->Body = $BaselineBody;
+                        $Response->Resources = $BaselineResources;
+                        if ($MountedView instanceof View && $baselineViewLayout !== null) {
+                           $MountedView->layout = $baselineViewLayout;
+                        }
                      }
+                     // @ Scrub every per-request field on `self::$Response` so Request #1
+                     //   (including pre-reset `RequestEvents::Received` listeners) never
+                     //   observes warm-up state while keeping worker-persistent config.
+                     /** @var Closure(Response):void $ScrubResponse */
+                     $ScrubResponse = Closure::bind(
+                        static function (Response $Target): void {
+                           $Target->Package = null;
+                           $Target->Request = null;
+                           $Target->Router = null;
+                           $Target->RouteParams = null;
+                           $Target->routePath = '';
+                           $Target->RouteMiddlewares = [];
+                           $Target->Exchange = null;
+                           $Target->Cancellation = null;
+                           $Target->linked = false;
+                           $Target->Route = null;
+                           $Target->Owner = $Target;
+
+                           $Target->source = null;
+                           $Target->type = null;
+                           $Target->cache = 0;
+                           $Target->cacheable = true;
+                           $Target->cacheGeneration = Cache::$generation;
+                           if ($Target->scoped) {
+                              $Target->Scope = new stdClass;
+                              $Target->scoped = false;
+                           }
+                           $Target->content = '';
+                           $Target->files = [];
+
+                           $Target->chunked = false;
+                           $Target->encoded = false;
+                           $Target->hints = '';
+                           $Target->stream = false;
+                           $Target->initied = false;
+                           $Target->prepared = true;
+                           $Target->processed = true;
+                           $Target->sent = false;
+                           $Target->deferred = false;
+                           if ($Target->committed || $Target->opening) {
+                              $Target->opening = false;
+                              $Target->committed = false;
+                              $Target->Writer = null;
+                              $Target->budget = 0;
+                              $Target->retired = false;
+                              if ($Target->confined) {
+                                 $Target->confined = false;
+                                 if (Response::$Confines !== null && isSet(Response::$Confines[$Target])) {
+                                    Response::$Confines[$Target]->release();
+                                    unset(Response::$Confines[$Target]);
+                                 }
+                              }
+                              if ($Target->counted) {
+                                 $Target->counted = false;
+                                 if (Response::$streams > 0) {
+                                    Response::$streams--;
+                                 }
+                              }
+                           }
+                           $Target->Header->clean();
+                           $Target->Body->raw = '';
+                           $Resources = $Target->Resources;
+                           if ($Resources->resettable) {
+                              $Resources->reset();
+                           }
+                           if ($Target->code !== 200) {
+                              $Target->code(200);
+                           }
+                           $Target->touches = 0;
+                        },
+                        null,
+                        Response::class
+                     );
+                     $ScrubResponse($Response);
                   }
                }
             }
@@ -4011,9 +4128,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   $delay = $delays[$this->certifierFailures - 1] ?? 21600;
                   $this->certifierRetry = $now + $delay;
                   $this->backoffUnpersisted = true;
-                  $this->certifierSignal = pcntl_wifsignaled($status)
+                  $signal = pcntl_wifsignaled($status)
                      ? (int) pcntl_wtermsig($status)
                      : 0;
+                  // ? `SIGUSR1` is the certifier's own `perish(SIGUSR1)` sentinel
+                  //   after logging a caught issuance failure (never an external
+                  //   kill such as OOM `SIGKILL` or `SIGTERM`).
+                  $this->certifierSignal = $signal === SIGUSR1 ? 0 : $signal;
                   $schedule = $AutoTLS->schedule();
                   if ($schedule === null || $now >= $schedule['due']) {
                      $this->announced = $this->certifierRetry;
@@ -4322,8 +4443,13 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
     * functions and the destructors of the application in it, beside a server
     * that goes on. PHP has no exit that skips them, so the child kills itself.
     */
-   private function perish (): never
+   private function perish (int $signal = SIGKILL): never
    {
+      // ! Disarm timers and async PHP signal callbacks before terminating so no
+      //   foreign handler can run or invoke `exit()` (running destructors/shutdown)
+      //   inside a dying auxiliary child.
+      pcntl_alarm(0);
+      pcntl_async_signals(false);
       try {
          // ? Until a root launch demotes, what it logs is only held in memory:
          //   the system logger gets it, as when such a process exits
@@ -4332,6 +4458,19 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          }
       }
       finally {
+         if ($signal !== SIGKILL) {
+            try {
+               pcntl_signal($signal, SIG_DFL);
+               // ! Unblock ONLY `$signal` (never `SIG_SETMASK, []`) so any pending
+               //   foreign blocked signal (`SIGTERM`, `SIGQUIT`, `SIGALRM`, `SIGUSR2`)
+               //   stays masked and cannot hijack termination or containment.
+               pcntl_sigprocmask(SIG_UNBLOCK, [$signal]);
+               posix_kill(posix_getpid(), $signal);
+            }
+            catch (Throwable) {
+               // @ Fall through to unconditional SIGKILL containment
+            }
+         }
          posix_kill(posix_getpid(), SIGKILL);
       }
 
@@ -4370,7 +4509,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
       }
       catch (Throwable $Throwable) {
          Throwables::notify($Throwable, ['origin' => 'autotls.certifier']);
-         $this->perish();
+         $this->perish(SIGUSR1);
       }
    }
 
@@ -4442,7 +4581,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
          $this->Logger->log(
             error: "@\\;Auto-TLS: issuance failed{$retryNote} — {$message}@\\;"
          );
-         $this->perish();
+         $this->perish(SIGUSR1);
       }
 
       // @ Publish the exact desired generation, then wake the master. The
