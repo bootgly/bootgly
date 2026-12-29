@@ -19,7 +19,7 @@ use Bootgly\WPI\Interfaces\UDP_Server_CLI;
 
 
 return new Test(
-   description: 'UDP_Server_CLI: reload preflight + post-drain drift recovery & Commands intact (44/R1-01/R1-03/R1-06), shutdown isolation (41), stdout-noise error FD (50), configurable preflightTimeout + worker respawn (47), read-only storage guard (43), busy-port reload rejection (63), symlink-flip deploy + boot-time flip + chdir (58/R1-02/R1-04), and script FD hygiene (49b)',
+   description: 'UDP_Server_CLI: reload preflight + post-drain drift recovery & Commands intact (44/R1-01/R1-03/R1-06), shutdown isolation (41), stdout-noise error FD (50), configurable preflightTimeout + worker respawn (47), read-only storage guard (43), busy-port reload rejection (63), symlink-flip deploy + boot-time flip + chdir + WorkingDirectory/PWD (58/70-UDP/R1-02/R1-04), reload widening fallback & instance-lock preflight (77/UDP-41), and script FD hygiene (49b)',
    skip: function_exists('pcntl_fork') === false
       || function_exists('posix_kill') === false
       || function_exists('proc_open') === false
@@ -48,8 +48,8 @@ return new Test(
          @rmdir($path);
       };
 
-      $AskUdp = static function (int $port, string $payload = 'oi'): string {
-         $S = @stream_socket_client("udp://127.0.0.1:{$port}", $c, $m, 0.5);
+      $AskUdp = static function (int $port, string $payload = 'oi', string $host = '127.0.0.1'): string {
+         $S = @stream_socket_client("udp://{$host}:{$port}", $c, $m, 0.5);
          if ($S === false) {
             return '';
          }
@@ -59,6 +59,28 @@ return new Test(
          fclose($S);
 
          return is_string($reply) ? trim($reply) : '';
+      };
+
+      $AskUdpUnconnected = static function (string $host, int $port, string $payload = 'oi'): string {
+         $S = @stream_socket_server("udp://{$host}:0", $c, $m, STREAM_SERVER_BIND);
+         if ($S === false) {
+            return '';
+         }
+         stream_set_blocking($S, false);
+         @stream_socket_sendto($S, $payload, 0, "{$host}:{$port}");
+         $read = [$S];
+         $write = null;
+         $except = null;
+         $reply = '';
+         if (@stream_select($read, $write, $except, 0, 500_000) === 1) {
+            $got = @stream_socket_recvfrom($S, 256);
+            if (is_string($got)) {
+               $reply = trim($got);
+            }
+         }
+         fclose($S);
+
+         return $reply;
       };
 
       $Stop = static function (mixed $Proc): void {
@@ -105,6 +127,15 @@ return new Test(
       $p58 = Ports::reserve('udp');
       $pR101 = Ports::reserve('udp');
       $pR102 = Ports::reserve('udp');
+      $p70 = Ports::reserve('udp');
+      $p77w = Ports::reserve('udp');
+      $p77f = Ports::reserve('udp');
+      $p77v6 = Ports::reserve('udp');
+      $p77t1 = Ports::reserve('udp');
+      $p77t2 = Ports::reserve('udp');
+      $p77a = Ports::reserve('udp');
+      $p77b = Ports::reserve('udp');
+      $p77s = Ports::reserve('udp');
 
       try {
          // ================================================================
@@ -1180,7 +1211,7 @@ return new Test(
          );
 
          // ================================================================
-         // # 8) R1-06 Reflection pins: collide() wildcards (M10) & locate() symlink/is_link/PWD/reloaded (M13, R1-02, R1-04)
+         // # 8) R1-06 + Item 77 Reflection pins: collide(), compare(), decode() & locate()
          // ================================================================
          $CollideRef = new ReflectionMethod(UDP_Server_CLI::class, 'collide');
          $collideCases = [
@@ -1203,6 +1234,33 @@ return new Test(
                $collideFailed[] = $name;
             }
          }
+
+         $CompareRef = new ReflectionMethod(UDP_Server_CLI::class, 'compare');
+         $compareCases = [
+            'v4-same' => [[AF_INET, '127.0.0.1', 9000], [AF_INET, '127.0.0.1', 9000], true],
+            'v4-vs-any4' => [[AF_INET, '127.0.0.1', 9000], [AF_INET, '0.0.0.0', 9000], false],
+            'v4-vs-any6' => [[AF_INET, '127.0.0.1', 9000], [AF_INET6, '::', 9000], false],
+            'v6-canon' => [[AF_INET6, '::1', 9000], [AF_INET6, '0:0:0:0:0:0:0:1', 9000], true],
+            'mapped-eq-v4' => [[AF_INET6, '::ffff:127.0.0.1', 9000], [AF_INET, '127.0.0.1', 9000], true],
+            'port-diff' => [[AF_INET, '127.0.0.1', 9000], [AF_INET, '127.0.0.1', 9001], false],
+         ];
+         $compareFailed = [];
+         foreach ($compareCases as $name => [$a, $b, $expected]) {
+            $got = $CompareRef->invoke(null, $a, $b);
+            if ($got !== $expected) {
+               $compareFailed[] = $name;
+            }
+         }
+
+         $DecodeRef = new ReflectionMethod(UDP_Server_CLI::class, 'decode');
+         $decodeOk = $DecodeRef->invoke(null, '127.0.0.1:9000') === [AF_INET, '127.0.0.1', 9000]
+            && $DecodeRef->invoke(null, '[::1]:9000') === [AF_INET6, '::1', 9000]
+            && $DecodeRef->invoke(null, '[fe80::1%eth0]:9000') === [AF_INET6, 'fe80::1%eth0', 9000]
+            && $DecodeRef->invoke(null, '127.0.0.1:0') === [AF_INET, '127.0.0.1', 0]
+            && $DecodeRef->invoke(null, 'not-an-ip:9000') === null
+            && $DecodeRef->invoke(null, '[fe80::1%bad zone]:9000') === null
+            && $DecodeRef->invoke(null, "127.0.0.1:9000\0") === null
+            && $DecodeRef->invoke(null, '127.0.0.1:70000') === null;
 
          $locRoot = "{$root}/loc";
          mkdir("{$locRoot}/versoes/1", 0700, true);
@@ -1240,8 +1298,848 @@ return new Test(
          }
 
          yield assert(
-            assertion: $collideFailed === [] && in_array(false, $locateResults, true) === false,
-            description: 'R1-06 Reflection pins: collide() wildcards/mapped/zones (' . implode(',', $collideFailed) . ') and locate() is_link/PWD/reloaded (' . json_encode($locateResults) . ')'
+            assertion: $collideFailed === []
+               && $compareFailed === []
+               && $decodeOk
+               && in_array(false, $locateResults, true) === false,
+            description: 'R1-06 + Item 77 Reflection pins: collide() (' . implode(',', $collideFailed) . '), compare() (' . implode(',', $compareFailed) . '), decode() (' . ($decodeOk ? 'ok' : 'fail') . '), and locate() (' . json_encode($locateResults) . ')'
+         );
+
+         // ================================================================
+         // # 9) Item 70-UDP + R1-01: cd atual with PWD, systemd WorkingDirectory without PWD, subdirectory entry script (`atual/bin/udp.php`) across 3 releases & subdir boot-time flip
+         // ================================================================
+         $deploy70 = "{$root}/deploy70";
+         mkdir("{$root}/st70", 0700, true);
+         $r70Arm = "{$ipcDir}/r70-sub-arm";
+         $r70Boot2 = "{$ipcDir}/r70-sub-boot2";
+         $r70Go2 = "{$ipcDir}/r70-sub-go2";
+         foreach (['1', '2', '3', '4'] as $rel) {
+            mkdir("{$deploy70}/versoes/{$rel}/bin", 0700, true);
+            file_put_contents("{$deploy70}/versoes/{$rel}/config.php", "<?php return 'cfg-{$rel}';\n");
+            file_put_contents("{$deploy70}/versoes/{$rel}/udp.php", <<<PHP
+            <?php
+            \$_SERVER['SCRIPT_FILENAME'] = '';
+            \$cfg = require 'config.php';
+            define('BOOTGLY_STORAGE_BASE', '{$root}/st70');
+            require '{$autoboot}';
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+            \$rel = basename(__DIR__);
+            \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+            \$Server->configure(new Configs(host: '127.0.0.1', port: {$p70}, workers: 1));
+            \$Server->on(Events::DatagramReceive, static function (string \$in) use (\$rel, \$cfg): string {
+               \$DirRef = new ReflectionProperty(UDP_Server_CLI::class, 'directory');
+               return "rel-{\$rel}:{\$cfg}:" . \$DirRef->getValue() . ':' . getmypid();
+            });
+            \$Server->start();
+            PHP);
+            file_put_contents("{$deploy70}/versoes/{$rel}/bin/udp.php", <<<PHP
+            <?php
+            \$_SERVER['SCRIPT_FILENAME'] = '';
+            \$cfg = require 'config.php';
+            \$rel = basename(dirname(__DIR__));
+            if (\$rel === '2' && getenv('BOOTGLY_RELOAD_PREFLIGHT') === false && is_file('{$r70Arm}')) {
+               file_put_contents('{$r70Boot2}', (string) getmypid());
+               \$lim = hrtime(true) + 6_000_000_000;
+               while (hrtime(true) < \$lim) {
+                  clearstatcache(true, '{$r70Go2}');
+                  if (is_file('{$r70Go2}')) {
+                     break;
+                  }
+                  usleep(10_000);
+               }
+            }
+            define('BOOTGLY_STORAGE_BASE', '{$root}/st70');
+            require '{$autoboot}';
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+            \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+            \$Server->configure(new Configs(host: '127.0.0.1', port: {$p70}, workers: 1));
+            \$Server->on(Events::DatagramReceive, static function (string \$in) use (\$rel, \$cfg): string {
+               \$DirRef = new ReflectionProperty(UDP_Server_CLI::class, 'directory');
+               return "rel-{\$rel}:{\$cfg}:" . \$DirRef->getValue() . ':' . getmypid();
+            });
+            \$Server->start();
+            PHP);
+         }
+
+         $item70Results = [];
+         $expectedDir70 = "{$deploy70}/atual";
+         foreach ([
+            'cd-rel-pwd' => ['udp.php', true],
+            'cd-abs-pwd' => ["{$deploy70}/atual/udp.php", true],
+            'cd-abs-nopwd' => ["{$deploy70}/atual/udp.php", false],
+            'cd-abs-subdir-nopwd' => ["{$deploy70}/atual/bin/udp.php", false],
+         ] as $label70 => [$scriptArg70, $withPwd70]) {
+            @unlink($r70Arm);
+            @unlink($r70Boot2);
+            @unlink($r70Go2);
+            @unlink("{$deploy70}/atual");
+            symlink('versoes/1', "{$deploy70}/atual");
+            $log70 = "{$root}/70-{$label70}.log";
+            $env70 = (array) getenv();
+            if ($withPwd70) {
+               $env70['PWD'] = $expectedDir70;
+            }
+            else {
+               unset($env70['PWD']);
+            }
+            $Proc70 = proc_open(
+               [PHP_BINARY, '-d', 'opcache.jit=0', $scriptArg70],
+               [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log70, 'w'], 2 => ['file', $log70, 'a']],
+               $pipes70,
+               $expectedDir70,
+               $env70
+            );
+            $pid70 = is_resource($Proc70) ? (int) proc_get_status($Proc70)['pid'] : 0;
+            $seen70 = [];
+            $fds70 = [];
+            try {
+               $dl = hrtime(true) + 10_000_000_000;
+               while (hrtime(true) < $dl) {
+                  $rep = $AskUdp($p70, 'oi');
+                  if (str_starts_with($rep, "rel-1:cfg-1:{$expectedDir70}:")) {
+                     $seen70[] = 'rel-1:cfg-1';
+                     break;
+                  }
+                  usleep(50_000);
+               }
+               $fds70[] = $CountMatchingFds($pid70, 'udp.php');
+
+               foreach (['2', '3'] as $nextRel) {
+                  @unlink("{$deploy70}/atual.next");
+                  symlink("versoes/{$nextRel}", "{$deploy70}/atual.next");
+                  rename("{$deploy70}/atual.next", "{$deploy70}/atual");
+                  posix_kill($pid70, SIGUSR2);
+                  $dlFlip = hrtime(true) + 10_000_000_000;
+                  while (hrtime(true) < $dlFlip) {
+                     $rep = $AskUdp($p70, 'oi');
+                     if (str_starts_with($rep, "rel-{$nextRel}:cfg-{$nextRel}:{$expectedDir70}:")) {
+                        $seen70[] = "rel-{$nextRel}:cfg-{$nextRel}";
+                        break;
+                     }
+                     usleep(50_000);
+                  }
+                  $fds70[] = $CountMatchingFds($pid70, 'udp.php');
+               }
+            }
+            finally {
+               $Stop($Proc70);
+            }
+            $item70Results[$label70] = $seen70 === ['rel-1:cfg-1', 'rel-2:cfg-2', 'rel-3:cfg-3']
+               && $fds70 === [1, 1, 1]
+               && str_contains((string) @file_get_contents($log70), 'Reload aborted:') === false;
+         }
+
+         // Subcase R1-01/M3 pin: subdirectory entry script (`atual/bin/udp.php`) preserves
+         // symlinked WorkingDirectory across a mid-boot symlink flip (kills M3_no_bootflip_dir).
+         @unlink($r70Arm);
+         @unlink($r70Boot2);
+         @unlink($r70Go2);
+         @unlink("{$deploy70}/atual");
+         symlink('versoes/1', "{$deploy70}/atual");
+         $log70bf = "{$root}/70-subdir-bootflip.log";
+         $env70bf = (array) getenv();
+         unset($env70bf['PWD']);
+         $Proc70bf = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', "{$deploy70}/atual/bin/udp.php"],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log70bf, 'w'], 2 => ['file', $log70bf, 'a']],
+            $pipes70bf,
+            $expectedDir70,
+            $env70bf
+         );
+         $pid70bf = is_resource($Proc70bf) ? (int) proc_get_status($Proc70bf)['pid'] : 0;
+         $subBootFlipOk = false;
+         try {
+            $dl = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dl && str_starts_with($AskUdp($p70, 'oi'), "rel-1:cfg-1:{$expectedDir70}:") === false) {
+               usleep(50_000);
+            }
+            file_put_contents($r70Arm, '1');
+            @unlink("{$deploy70}/atual.next");
+            symlink('versoes/2', "{$deploy70}/atual.next");
+            rename("{$deploy70}/atual.next", "{$deploy70}/atual");
+            posix_kill($pid70bf, SIGUSR2);
+
+            $dlB2 = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlB2) {
+               clearstatcache(true, $r70Boot2);
+               if (is_file($r70Boot2)) {
+                  break;
+               }
+               usleep(20_000);
+            }
+
+            // Flip atual -> versoes/3 while versoes/2/bin/udp.php is paused before start()
+            @unlink("{$deploy70}/atual.next");
+            symlink('versoes/3', "{$deploy70}/atual.next");
+            rename("{$deploy70}/atual.next", "{$deploy70}/atual");
+            posix_kill($pid70bf, SIGUSR2);
+            file_put_contents($r70Go2, 'go');
+
+            $got3bf = false;
+            $dl3bf = hrtime(true) + 12_000_000_000;
+            while (hrtime(true) < $dl3bf) {
+               if (str_starts_with($AskUdp($p70, 'oi'), "rel-3:cfg-3:{$expectedDir70}:")) {
+                  $got3bf = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+            @unlink("{$deploy70}/atual.next");
+            symlink('versoes/4', "{$deploy70}/atual.next");
+            rename("{$deploy70}/atual.next", "{$deploy70}/atual");
+            posix_kill($pid70bf, SIGUSR2);
+            $got4bf = false;
+            $dl4bf = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dl4bf) {
+               if (str_starts_with($AskUdp($p70, 'oi'), "rel-4:cfg-4:{$expectedDir70}:")) {
+                  $got4bf = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+            $subBootFlipOk = $got3bf && $got4bf;
+         }
+         finally {
+            $Stop($Proc70bf);
+            @unlink($r70Arm);
+            @unlink($r70Boot2);
+            @unlink($r70Go2);
+         }
+         $item70Results['cd-abs-subdir-bootflip'] = $subBootFlipOk;
+
+         yield assert(
+            assertion: in_array(false, $item70Results, true) === false,
+            description: 'Item 70-UDP + R1-01: cd atual (relative, absolute, subdir with/without PWD, and subdir boot-time flip) preserves WorkingDirectory symlink across SIGUSR2 reloads for relative require config.php: ' . json_encode($item70Results)
+         );
+
+         // ================================================================
+         // # 10) Item 77 Leg 1 (UDP-41): widening 127.0.0.1:P -> 0.0.0.0:P fallback, free widening, fail-closed double-failure, env hygiene & spoof rejection
+         // ================================================================
+         mkdir("{$root}/st77w", 0700, true);
+         $cfg77w = "{$root}/cfg77w.php";
+         $srv77w = "{$root}/srv77w.php";
+         $log77w = "{$root}/77w.log";
+         file_put_contents($cfg77w, "<?php return ['host' => '127.0.0.1', 'port' => {$p77w}];");
+         file_put_contents($srv77w, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77w');
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$cfg = require '{$cfg77w}';
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
+         \$Server->on(Events::DatagramReceive, static function (string \$in): string {
+            \$leakedReload = getenv('BOOTGLY_UDP_RELOAD') !== false ? 'leaked-reload' : 'clean-reload';
+            \$leakedTarget = getenv('BOOTGLY_PREFLIGHT_UDP_TARGET') !== false ? 'leaked-target' : 'clean-target';
+            return "ok {\$in}:{\$leakedReload}:{\$leakedTarget}:" . getmypid();
+         });
+         \$Server->start();
+         PHP);
+
+         // Start server on 127.0.0.1:$p77w FIRST so it never inherits $Blocker77w's FD across proc_open()
+         $Blocker77w = false;
+         $Proc77w = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77w],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77w, 'w'], 2 => ['file', $log77w, 'a']],
+            $pipes77w,
+            BOOTGLY_ROOT_BASE
+         );
+         $pid77w = is_resource($Proc77w) ? (int) proc_get_status($Proc77w)['pid'] : 0;
+         $widenFallbackOk = false;
+         $widenFallbackStateOk = false;
+         $widenFallbackWarnOk = false;
+         $widenFreeOk = false;
+         $widenFreeStateOk = false;
+         $widenCleanExitOk = false;
+         try {
+            $dl = hrtime(true) + 10_000_000_000;
+            $init77w = '';
+            while (hrtime(true) < $dl) {
+               $init77w = $AskUdp($p77w, 'oi');
+               if (str_starts_with($init77w, 'ok oi:clean-reload:clean-target:')) {
+                  break;
+               }
+               usleep(50_000);
+            }
+
+            // Now bind sibling 127.0.0.2:$p77w in the test process (after proc_open, so fclose() releases it cleanly)
+            $Blocker77w = @stream_socket_server("udp://127.0.0.2:{$p77w}", $bc, $bm, STREAM_SERVER_BIND);
+
+            // (a) Widen 127.0.0.1:$p77w -> 0.0.0.0:$p77w while 127.0.0.2:$p77w is occupied -> fallback to 127.0.0.1:$p77w
+            $mark77w = strlen((string) @file_get_contents($log77w));
+            file_put_contents($cfg77w, "<?php return ['host' => '0.0.0.0', 'port' => {$p77w}];");
+            posix_kill($pid77w, SIGUSR2);
+            $dlFb = hrtime(true) + 10_000_000_000;
+            $fbReply = '';
+            $stateFb = null;
+            while (hrtime(true) < $dlFb) {
+               $slice = substr((string) @file_get_contents($log77w), $mark77w);
+               if (str_contains($slice, "falling back to previous endpoint 127.0.0.1:{$p77w}")) {
+                  $fbReply = $AskUdp($p77w, 'oi');
+                  $stateFb = json_decode((string) @file_get_contents("{$root}/st77w/pids/UDP_Server_CLI.{$p77w}.json"), true);
+                  if (
+                     str_starts_with($fbReply, 'ok oi:clean-reload:clean-target:')
+                     && $fbReply !== $init77w
+                     && is_array($stateFb)
+                     && ($stateFb['host'] ?? null) === '127.0.0.1'
+                  ) {
+                     break;
+                  }
+               }
+               usleep(50_000);
+            }
+            $slice77w = substr((string) @file_get_contents($log77w), $mark77w);
+            $widenFallbackWarnOk = is_resource($Blocker77w)
+               && str_contains($slice77w, "Reload: could not bind 0.0.0.0:{$p77w}")
+               && str_contains($slice77w, "falling back to previous endpoint 127.0.0.1:{$p77w}");
+            $widenFallbackOk = str_starts_with($fbReply, 'ok oi:clean-reload:clean-target:')
+               && $fbReply !== $init77w
+               && proc_get_status($Proc77w)['running'] === true;
+            $widenFallbackStateOk = is_array($stateFb) && ($stateFb['host'] ?? null) === '127.0.0.1';
+
+            // (b) Release 127.0.0.2:$p77w and SIGUSR2 again -> widening to 0.0.0.0:$p77w now succeeds!
+            if (is_resource($Blocker77w)) {
+               fclose($Blocker77w);
+               $Blocker77w = false;
+            }
+            posix_kill($pid77w, SIGUSR2);
+            $dlFreeW = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlFreeW) {
+               $stateFree = json_decode((string) @file_get_contents("{$root}/st77w/pids/UDP_Server_CLI.{$p77w}.json"), true);
+               if (is_array($stateFree) && ($stateFree['host'] ?? null) === '0.0.0.0') {
+                  $r1 = $AskUdp($p77w, 'oi');
+                  $r2 = $AskUdpUnconnected('127.0.0.2', $p77w, 'oi');
+                  if (
+                     str_starts_with($r1, 'ok oi:clean-reload:clean-target:')
+                     && str_starts_with($r2, 'ok oi:clean-reload:clean-target:')
+                  ) {
+                     $widenFreeOk = true;
+                     $widenFreeStateOk = true;
+                     break;
+                  }
+               }
+               usleep(50_000);
+            }
+
+            // (c) Clean exit 0 on SIGINT
+            posix_kill($pid77w, SIGINT);
+            $dlInt = hrtime(true) + 6_000_000_000;
+            while (hrtime(true) < $dlInt && proc_get_status($Proc77w)['running']) {
+               usleep(30_000);
+            }
+            $st77w = proc_get_status($Proc77w);
+            $widenCleanExitOk = $st77w['running'] === false && $st77w['exitcode'] === 0;
+         }
+         finally {
+            $Stop($Proc77w);
+            if (is_resource($Blocker77w)) {
+               fclose($Blocker77w);
+            }
+         }
+
+         // (d) Double-failure fail-closed: when both widened 0.0.0.0:$p77f AND previous 127.0.0.1:$p77f are occupied on reload, exits 1 with clear error (no silent hang)
+         mkdir("{$root}/st77f", 0700, true);
+         $boot77f = "{$ipcDir}/boot77f";
+         $cfg77f = "{$root}/cfg77f.php";
+         $srv77f = "{$root}/srv77f.php";
+         $log77f = "{$root}/77f.log";
+         file_put_contents($cfg77f, "<?php return ['host' => '127.0.0.1', 'port' => {$p77f}];");
+         file_put_contents($srv77f, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77f');
+         \$held = [];
+         if (getenv('BOOTGLY_RELOAD_PREFLIGHT') === false) {
+            \$count = is_file('{$boot77f}') ? ((int) trim((string) file_get_contents('{$boot77f}')) + 1) : 1;
+            file_put_contents('{$boot77f}', (string) \$count);
+            if (\$count === 2) {
+               // Hold both sibling and previous endpoints before start() runs
+               \$held[] = @stream_socket_server('udp://127.0.0.2:{$p77f}', \$e1, \$m1, STREAM_SERVER_BIND);
+               \$held[] = @stream_socket_server('udp://127.0.0.1:{$p77f}', \$e2, \$m2, STREAM_SERVER_BIND);
+            }
+         }
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$cfg = require '{$cfg77f}';
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
+         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "ok {\$in}");
+         \$Server->start();
+         PHP);
+         $Proc77f = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77f],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77f, 'w'], 2 => ['file', $log77f, 'a']],
+            $pipes77f,
+            BOOTGLY_ROOT_BASE
+         );
+         $pid77f = is_resource($Proc77f) ? (int) proc_get_status($Proc77f)['pid'] : 0;
+         $doubleFailClosedOk = false;
+         try {
+            $dl = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dl && $AskUdp($p77f, 'oi') !== 'ok oi') {
+               usleep(50_000);
+            }
+            file_put_contents($cfg77f, "<?php return ['host' => '0.0.0.0', 'port' => {$p77f}];");
+            posix_kill($pid77f, SIGUSR2);
+            $dlFail = hrtime(true) + 8_000_000_000;
+            while (hrtime(true) < $dlFail && proc_get_status($Proc77f)['running']) {
+               usleep(30_000);
+            }
+            $st77f = proc_get_status($Proc77f);
+            $l77f = (string) @file_get_contents($log77f);
+            $doubleFailClosedOk = $st77f['running'] === false
+               && $st77f['exitcode'] === 1
+               && str_contains($l77f, "Reload failed: could not bind 0.0.0.0:{$p77f}")
+               && str_contains($l77f, "fallback to previous endpoint 127.0.0.1:{$p77f} also failed");
+         }
+         finally {
+            $Stop($Proc77f);
+         }
+
+         // (e) Spoofed BOOTGLY_UDP_RELOAD carrying wrong PID + fallback endpoint on fresh start is rejected/ignored
+         mkdir("{$root}/st77s", 0700, true);
+         $srv77s = "{$root}/srv77s.php";
+         $log77s = "{$root}/77s.log";
+         file_put_contents($srv77s, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77s');
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: '0.0.0.0', port: {$p77s}, workers: 1));
+         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "ok {\$in}");
+         \$Server->start();
+         PHP);
+         $Blocker77s = @stream_socket_server("udp://127.0.0.2:{$p77s}", $sc, $sm, STREAM_SERVER_BIND);
+         $env77s = (array) getenv();
+         $env77s['BOOTGLY_UDP_RELOAD'] = posix_getpid() . "::127.0.0.1:{$p77s}";
+         $Proc77s = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77s],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77s, 'w'], 2 => ['file', $log77s, 'a']],
+            $pipes77s,
+            BOOTGLY_ROOT_BASE,
+            $env77s
+         );
+         $spoofRejectedOk = false;
+         try {
+            $dlS = hrtime(true) + 6_000_000_000;
+            while (hrtime(true) < $dlS && proc_get_status($Proc77s)['running']) {
+               usleep(30_000);
+            }
+            $st77s = proc_get_status($Proc77s);
+            $l77s = (string) @file_get_contents($log77s);
+            $spoofRejectedOk = is_resource($Blocker77s)
+               && $st77s['running'] === false
+               && $st77s['exitcode'] === 1
+               && str_contains($l77s, "Could not bind to 0.0.0.0:{$p77s} exclusively")
+               && str_contains($l77s, 'falling back to previous endpoint') === false;
+         }
+         finally {
+            $Stop($Proc77s);
+            if (is_resource($Blocker77s)) {
+               fclose($Blocker77s);
+            }
+         }
+
+         // (f) R1-02 / M11 pin: live IPv6 widening fallback ([::1]:P -> [::]:P while 127.0.0.1:P is held),
+         //     repeated SIGUSR2 while still occupied, then widening cleanly after release.
+         $ipv6Probe = @socket_create(AF_INET6, SOCK_DGRAM, SOL_UDP);
+         $hasIpv6 = $ipv6Probe !== false && @socket_bind($ipv6Probe, '::1', 0);
+         if ($ipv6Probe !== false) {
+            socket_close($ipv6Probe);
+         }
+         $ipv6Fallback1Ok = $hasIpv6 === false;
+         $ipv6Fallback2Ok = $hasIpv6 === false;
+         $ipv6WidenFreeOk = $hasIpv6 === false;
+         $ipv6CleanExitOk = $hasIpv6 === false;
+         if ($hasIpv6) {
+            mkdir("{$root}/st77v6", 0700, true);
+            $cfg77v6 = "{$root}/cfg77v6.php";
+            $srv77v6 = "{$root}/srv77v6.php";
+            $log77v6 = "{$root}/77v6.log";
+            file_put_contents($cfg77v6, "<?php return ['host' => '[::1]', 'port' => {$p77v6}];");
+            file_put_contents($srv77v6, <<<PHP
+            <?php
+            \$_SERVER['SCRIPT_FILENAME'] = '';
+            define('BOOTGLY_STORAGE_BASE', '{$root}/st77v6');
+            require '{$autoboot}';
+            use Bootgly\API\Endpoints\Server\Modes;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+            use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+            \$cfg = require '{$cfg77v6}';
+            \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+            \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
+            \$Server->on(Events::DatagramReceive, static function (string \$in): string {
+               \$leakedReload = getenv('BOOTGLY_UDP_RELOAD') !== false ? 'leaked-reload' : 'clean-reload';
+               return "v6 {\$in}:{\$leakedReload}:" . getmypid();
+            });
+            \$Server->start();
+            PHP);
+
+            $BlockerV6 = false;
+            $Proc77v6 = proc_open(
+               [PHP_BINARY, '-d', 'opcache.jit=0', $srv77v6],
+               [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77v6, 'w'], 2 => ['file', $log77v6, 'a']],
+               $pipes77v6,
+               BOOTGLY_ROOT_BASE
+            );
+            $pid77v6 = is_resource($Proc77v6) ? (int) proc_get_status($Proc77v6)['pid'] : 0;
+            try {
+               $dl = hrtime(true) + 10_000_000_000;
+               $initV6 = '';
+               while (hrtime(true) < $dl) {
+                  $initV6 = $AskUdp($p77v6, 'oi', '[::1]');
+                  if (str_starts_with($initV6, 'v6 oi:clean-reload:')) {
+                     break;
+                  }
+                  usleep(50_000);
+               }
+
+               // Hold IPv4 127.0.0.1:$p77v6 AFTER proc_open so dual-stack [::]:$p77v6 hits EADDRINUSE
+               $BlockerV6 = @stream_socket_server("udp://127.0.0.1:{$p77v6}", $vc, $vm, STREAM_SERVER_BIND);
+
+               // SIGUSR2 #1: [::1]:P -> [::]:P falls back to bracketed [::1]:P (kills M11)
+               $markV6a = strlen((string) @file_get_contents($log77v6));
+               file_put_contents($cfg77v6, "<?php return ['host' => '[::]', 'port' => {$p77v6}];");
+               posix_kill($pid77v6, SIGUSR2);
+               $dlV6a = hrtime(true) + 10_000_000_000;
+               $fbV6a = '';
+               $stV6a = null;
+               while (hrtime(true) < $dlV6a) {
+                  $sl = substr((string) @file_get_contents($log77v6), $markV6a);
+                  if (str_contains($sl, "falling back to previous endpoint [::1]:{$p77v6}")) {
+                     $fbV6a = $AskUdp($p77v6, 'oi', '[::1]');
+                     $stV6a = json_decode((string) @file_get_contents("{$root}/st77v6/pids/UDP_Server_CLI.{$p77v6}.json"), true);
+                     if (
+                        str_starts_with($fbV6a, 'v6 oi:clean-reload:')
+                        && $fbV6a !== $initV6
+                        && is_array($stV6a)
+                        && ($stV6a['host'] ?? null) === '[::1]'
+                     ) {
+                        $ipv6Fallback1Ok = is_resource($BlockerV6);
+                        break;
+                     }
+                  }
+                  usleep(50_000);
+               }
+
+               // SIGUSR2 #2 while 127.0.0.1:$p77v6 is STILL occupied: stays alive on [::1]:P with fresh worker
+               $markV6b = strlen((string) @file_get_contents($log77v6));
+               posix_kill($pid77v6, SIGUSR2);
+               $dlV6b = hrtime(true) + 10_000_000_000;
+               while (hrtime(true) < $dlV6b) {
+                  $sl = substr((string) @file_get_contents($log77v6), $markV6b);
+                  if (str_contains($sl, "falling back to previous endpoint [::1]:{$p77v6}")) {
+                     $fbV6b = $AskUdp($p77v6, 'oi', '[::1]');
+                     $stV6b = json_decode((string) @file_get_contents("{$root}/st77v6/pids/UDP_Server_CLI.{$p77v6}.json"), true);
+                     if (
+                        str_starts_with($fbV6b, 'v6 oi:clean-reload:')
+                        && $fbV6b !== $fbV6a
+                        && is_array($stV6b)
+                        && ($stV6b['host'] ?? null) === '[::1]'
+                     ) {
+                        $ipv6Fallback2Ok = true;
+                        break;
+                     }
+                  }
+                  usleep(50_000);
+               }
+
+               // Release 127.0.0.1:$p77v6 and SIGUSR2 #3: widens cleanly to dual-stack [::]:P
+               if (is_resource($BlockerV6)) {
+                  fclose($BlockerV6);
+                  $BlockerV6 = false;
+               }
+               posix_kill($pid77v6, SIGUSR2);
+               $dlV6c = hrtime(true) + 10_000_000_000;
+               while (hrtime(true) < $dlV6c) {
+                  $stV6c = json_decode((string) @file_get_contents("{$root}/st77v6/pids/UDP_Server_CLI.{$p77v6}.json"), true);
+                  if (is_array($stV6c) && ($stV6c['host'] ?? null) === '[::]') {
+                     $rv6 = $AskUdp($p77v6, 'oi', '[::1]');
+                     $rv4 = $AskUdpUnconnected('127.0.0.1', $p77v6, 'oi');
+                     if (
+                        str_starts_with($rv6, 'v6 oi:clean-reload:')
+                        && str_starts_with($rv4, 'v6 oi:clean-reload:')
+                     ) {
+                        $ipv6WidenFreeOk = true;
+                        break;
+                     }
+                  }
+                  usleep(50_000);
+               }
+
+               posix_kill($pid77v6, SIGINT);
+               $dlV6Exit = hrtime(true) + 6_000_000_000;
+               while (hrtime(true) < $dlV6Exit && proc_get_status($Proc77v6)['running']) {
+                  usleep(30_000);
+               }
+               $stV6Exit = proc_get_status($Proc77v6);
+               $ipv6CleanExitOk = $stV6Exit['running'] === false && $stV6Exit['exitcode'] === 0;
+            }
+            finally {
+               $Stop($Proc77v6);
+               if (is_resource($BlockerV6)) {
+                  fclose($BlockerV6);
+               }
+            }
+         }
+
+         // (g) R1-02 / M9 pin: deterministic TOCTOU lock fallback — target port lock grabbed
+         //     between preflight and start() falls back cleanly to previous served port (kills M9).
+         mkdir("{$root}/st77t", 0700, true);
+         $boot77t = "{$ipcDir}/boot77t";
+         $cfg77t = "{$root}/cfg77t.php";
+         $srv77t = "{$root}/srv77t.php";
+         $log77t = "{$root}/77t.log";
+         file_put_contents($cfg77t, "<?php return ['host' => '127.0.0.1', 'port' => {$p77t1}];");
+         file_put_contents($srv77t, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77t');
+         \$GLOBALS['__toctouLockHold'] = null;
+         if (getenv('BOOTGLY_RELOAD_PREFLIGHT') === false) {
+            \$count = is_file('{$boot77t}') ? ((int) trim((string) file_get_contents('{$boot77t}')) + 1) : 1;
+            file_put_contents('{$boot77t}', (string) \$count);
+            if (\$count === 2) {
+               // Simulate another instance claiming the target port lock right after preflight passed
+               \$lockPath = '{$root}/st77t/pids/UDP_Server_CLI.{$p77t2}.lock';
+               \$LockHold = @fopen(\$lockPath, 'c+b');
+               if (is_resource(\$LockHold)) {
+                  @chmod(\$lockPath, 0600);
+                  @flock(\$LockHold, LOCK_EX | LOCK_NB);
+                  \$GLOBALS['__toctouLockHold'] = \$LockHold;
+               }
+            }
+         }
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$cfg = require '{$cfg77t}';
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
+         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "toctou {\$in}:" . getmypid());
+         \$Server->start();
+         PHP);
+         $Proc77t = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77t],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77t, 'w'], 2 => ['file', $log77t, 'a']],
+            $pipes77t,
+            BOOTGLY_ROOT_BASE
+         );
+         $pid77t = is_resource($Proc77t) ? (int) proc_get_status($Proc77t)['pid'] : 0;
+         $toctouLockFallbackOk = false;
+         $toctouLockExitOk = false;
+         try {
+            $dlT1 = hrtime(true) + 10_000_000_000;
+            $init77t = '';
+            while (hrtime(true) < $dlT1) {
+               $init77t = $AskUdp($p77t1, 'oi');
+               if (str_starts_with($init77t, 'toctou oi:')) {
+                  break;
+               }
+               usleep(50_000);
+            }
+            $mark77t = strlen((string) @file_get_contents($log77t));
+            file_put_contents($cfg77t, "<?php return ['host' => '127.0.0.2', 'port' => {$p77t2}];");
+            posix_kill($pid77t, SIGUSR2);
+            $dlT2 = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlT2) {
+               $slT = substr((string) @file_get_contents($log77t), $mark77t);
+               if (
+                  str_contains($slT, "Reload: another instance is already running on port {$p77t2}")
+                  && str_contains($slT, "falling back to previous endpoint 127.0.0.1:{$p77t1}")
+               ) {
+                  $repT = $AskUdp($p77t1, 'oi');
+                  $stT = json_decode((string) @file_get_contents("{$root}/st77t/pids/UDP_Server_CLI.{$p77t1}.json"), true);
+                  if (
+                     str_starts_with($repT, 'toctou oi:')
+                     && $repT !== $init77t
+                     && is_array($stT)
+                     && ($stT['host'] ?? null) === '127.0.0.1'
+                     && ($stT['port'] ?? null) === $p77t1
+                  ) {
+                     $toctouLockFallbackOk = proc_get_status($Proc77t)['running'] === true;
+                     break;
+                  }
+               }
+               usleep(50_000);
+            }
+            posix_kill($pid77t, SIGINT);
+            $dlTExit = hrtime(true) + 6_000_000_000;
+            while (hrtime(true) < $dlTExit && proc_get_status($Proc77t)['running']) {
+               usleep(30_000);
+            }
+            $stTExit = proc_get_status($Proc77t);
+            $toctouLockExitOk = $stTExit['running'] === false && $stTExit['exitcode'] === 0;
+         }
+         finally {
+            $Stop($Proc77t);
+         }
+
+         $leg1Diag = json_encode([
+            'fallbackReply' => $widenFallbackOk,
+            'fallbackState' => $widenFallbackStateOk,
+            'fallbackWarn' => $widenFallbackWarnOk,
+            'freeWiden' => $widenFreeOk,
+            'freeState' => $widenFreeStateOk,
+            'cleanExit' => $widenCleanExitOk,
+            'doubleFailClosed' => $doubleFailClosedOk,
+            'spoofRejected' => $spoofRejectedOk,
+            'ipv6Fb1' => $ipv6Fallback1Ok,
+            'ipv6Fb2' => $ipv6Fallback2Ok,
+            'ipv6Free' => $ipv6WidenFreeOk,
+            'ipv6Exit' => $ipv6CleanExitOk,
+            'toctouLockFb' => $toctouLockFallbackOk,
+            'toctouLockExit' => $toctouLockExitOk,
+         ]);
+         yield assert(
+            assertion: $widenFallbackOk
+               && $widenFallbackStateOk
+               && $widenFallbackWarnOk
+               && $widenFreeOk
+               && $widenFreeStateOk
+               && $widenCleanExitOk
+               && $doubleFailClosedOk
+               && $spoofRejectedOk
+               && $ipv6Fallback1Ok
+               && $ipv6Fallback2Ok
+               && $ipv6WidenFreeOk
+               && $ipv6CleanExitOk
+               && $toctouLockFallbackOk
+               && $toctouLockExitOk,
+            description: "Item 77 Leg 1 + R1-02 (UDP-41): IPv4 & IPv6 widening fallback (incl. repeated SIGUSR2), free widening, TOCTOU lock fallback, double-failure fail-closed, env scrub, and spoofed handoff rejection: {$leg1Diag}"
+         );
+
+         // ================================================================
+         // # 11) Item 77 Leg 2: moving instance B onto instance A's port in shared storage aborts in preflight, then succeeds once A stops
+         // ================================================================
+         mkdir("{$root}/st77l", 0700, true);
+         $cfg77a = "{$root}/cfg77a.php";
+         $cfg77b = "{$root}/cfg77b.php";
+         $srv77l = "{$root}/srv77l.php";
+         $log77a = "{$root}/77a.log";
+         $log77b = "{$root}/77b.log";
+         file_put_contents($cfg77a, "<?php return ['host' => '127.0.0.1', 'port' => {$p77a}, 'ver' => 'A'];");
+         file_put_contents($cfg77b, "<?php return ['host' => '127.0.0.2', 'port' => {$p77b}, 'ver' => 'B1'];");
+         file_put_contents($srv77l, <<<PHP
+         <?php
+         \$_SERVER['SCRIPT_FILENAME'] = '';
+         define('BOOTGLY_STORAGE_BASE', '{$root}/st77l');
+         require '{$autoboot}';
+         use Bootgly\API\Endpoints\Server\Modes;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI;
+         use Bootgly\WPI\Interfaces\UDP_Server_CLI\\{Configs, Events};
+         \$cfg = require \$argv[1];
+         \$Server = new UDP_Server_CLI(Mode: Modes::Foreground);
+         \$Server->configure(new Configs(host: (string) \$cfg['host'], port: (int) \$cfg['port'], workers: 1));
+         \$Server->on(Events::DatagramReceive, static fn (string \$in): string => "{\$cfg['ver']}:ok {\$in}:" . getmypid());
+         \$Server->start();
+         PHP);
+
+         $Proc77a = proc_open(
+            [PHP_BINARY, '-d', 'opcache.jit=0', $srv77l, $cfg77a],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77a, 'w'], 2 => ['file', $log77a, 'a']],
+            $pipes77a,
+            BOOTGLY_ROOT_BASE
+         );
+         $Proc77b = false;
+         $leg2AbortedOk = false;
+         $leg2KeptServingOk = false;
+         $leg2SamePortOk = false;
+         $leg2AfterStopOk = false;
+         try {
+            $dlA = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlA && str_starts_with($AskUdp($p77a, 'oi', '127.0.0.1'), 'A:ok oi:') === false) {
+               usleep(50_000);
+            }
+
+            $Proc77b = proc_open(
+               [PHP_BINARY, '-d', 'opcache.jit=0', $srv77l, $cfg77b],
+               [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log77b, 'w'], 2 => ['file', $log77b, 'a']],
+               $pipes77b,
+               BOOTGLY_ROOT_BASE
+            );
+            $pid77b = is_resource($Proc77b) ? (int) proc_get_status($Proc77b)['pid'] : 0;
+            $dlB = hrtime(true) + 10_000_000_000;
+            $init77b = '';
+            while (hrtime(true) < $dlB) {
+               $init77b = $AskUdp($p77b, 'oi', '127.0.0.2');
+               if (str_starts_with($init77b, 'B1:ok oi:')) {
+                  break;
+               }
+               usleep(50_000);
+            }
+
+            // (a) Reload B (127.0.0.2:$p77b) onto A's port (127.0.0.2:$p77a) -> refused in preflight citing Another instance
+            $mark77b = strlen((string) @file_get_contents($log77b));
+            file_put_contents($cfg77b, "<?php return ['host' => '127.0.0.2', 'port' => {$p77a}, 'ver' => 'B-conflict'];");
+            posix_kill($pid77b, SIGUSR2);
+            $dlAb77 = hrtime(true) + 8_000_000_000;
+            while (
+               hrtime(true) < $dlAb77
+               && str_contains(substr((string) @file_get_contents($log77b), $mark77b), 'Reload aborted:') === false
+            ) {
+               usleep(30_000);
+            }
+            $slice77b = substr((string) @file_get_contents($log77b), $mark77b);
+            $leg2AbortedOk = str_contains($slice77b, 'Reload aborted:')
+               && str_contains($slice77b, "Another instance is already running on port {$p77a}");
+            $leg2KeptServingOk = proc_get_status($Proc77b)['running'] === true
+               && $AskUdp($p77b, 'oi', '127.0.0.2') === $init77b;
+
+            // (b) Reload B on its OWN port $p77b -> never self-conflicts with its own lock
+            file_put_contents($cfg77b, "<?php return ['host' => '127.0.0.2', 'port' => {$p77b}, 'ver' => 'B2'];");
+            posix_kill($pid77b, SIGUSR2);
+            $dlSameB = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlSameB) {
+               if (str_starts_with($AskUdp($p77b, 'oi', '127.0.0.2'), 'B2:ok oi:')) {
+                  $leg2SamePortOk = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+
+            // (c) Stop A (leaving unlocked .lock inode behind); B can now cleanly move onto $p77a
+            $Stop($Proc77a);
+            $Proc77a = false;
+            file_put_contents($cfg77b, "<?php return ['host' => '127.0.0.2', 'port' => {$p77a}, 'ver' => 'B3'];");
+            posix_kill($pid77b, SIGUSR2);
+            $dlMoveB = hrtime(true) + 10_000_000_000;
+            while (hrtime(true) < $dlMoveB) {
+               if (str_starts_with($AskUdp($p77a, 'oi', '127.0.0.2'), 'B3:ok oi:')) {
+                  $leg2AfterStopOk = true;
+                  break;
+               }
+               usleep(50_000);
+            }
+         }
+         finally {
+            $Stop($Proc77b);
+            $Stop($Proc77a);
+         }
+
+         $leg2Diag = json_encode([
+            'aborted' => $leg2AbortedOk,
+            'keptServing' => $leg2KeptServingOk,
+            'samePort' => $leg2SamePortOk,
+            'afterStop' => $leg2AfterStopOk,
+         ]);
+         yield assert(
+            assertion: $leg2AbortedOk && $leg2KeptServingOk && $leg2SamePortOk && $leg2AfterStopOk,
+            description: "Item 77 Leg 2 (UDP): moving instance B onto instance A's locked port aborts in preflight while keeping B live, same-port reload never self-conflicts, and unlocked leftover lock permits reload once A stops: {$leg2Diag}"
          );
       }
       finally {
