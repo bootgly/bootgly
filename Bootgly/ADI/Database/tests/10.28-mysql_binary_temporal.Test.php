@@ -82,18 +82,18 @@ return new Test(
             description: 'Zero dates, with or without a time part, stay strings'
          );
 
-         // # Day overflow normalizes like the constructor; partial-zero dates stay strings
+         // # Impossible calendar dates and partial-zero dates stay strings
          $overflow = $Decoder->read($row(1, $stamp(2026, 2, 30)), 'binary', $DATETIME);
          $month = $Decoder->read($row(1, $stamp(2026, 0, 15)), 'binary', $DATETIME);
          $day = $Decoder->read($row(1, $stamp(1980, 5, 0)), 'binary', $DATETIME);
          $year = $Decoder->read($row(1, $stamp(0, 5, 10)), 'binary', $DATETIME);
 
          yield assert(
-            assertion: $same($overflow[0], new DateTimeImmutable('2026-02-30'))
+            assertion: $overflow[0] === '2026-02-30'
                && $month[0] === '2026-00-15'
                && $day[0] === '1980-05-00'
                && $year[0] === '0000-05-10',
-            description: 'Day overflow normalizes like new DateTimeImmutable(); partial-zero year/month/day stay strings'
+            description: 'Impossible calendar dates and partial-zero year/month/day stay strings'
          );
 
          // # The default timezone in force at decode time applies
