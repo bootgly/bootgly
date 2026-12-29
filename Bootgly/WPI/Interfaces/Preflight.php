@@ -572,7 +572,7 @@ final class Preflight
                         continue;
                      }
                   }
-                  else if (is_dir('/proc/self') === false) {
+                  else {
                      $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
                      if (self::check($PID, $artifactTime)) {
                         continue;
@@ -948,8 +948,12 @@ register_shutdown_function(static function () use ($__bootglyPreflightPid, $__bo
             }
             $meta = @stream_get_meta_data($Stream);
             $wrapper = is_string($meta['wrapper_type'] ?? null) ? $meta['wrapper_type'] : '';
+            $type = is_string($meta['stream_type'] ?? null) ? $meta['stream_type'] : '';
             $URI = is_string($meta['uri'] ?? null) ? $meta['uri'] : '';
-            if ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://')) {
+            if (
+               $type !== 'TEMP'
+               && ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://'))
+            ) {
                continue;
             }
             @fclose($Stream);
@@ -1650,9 +1654,10 @@ PHP;
    }
 
    /**
-    * Close open local `plainfile` stream resources (excluding standard streams
-    * and `php://` streams) before self-`SIGKILL` so `tmpfile()` temporary
-    * files created during boot are unlinked cleanly instead of leaking.
+    * Close open local `plainfile` and `TEMP` (`php://temp`) stream resources
+    * (excluding standard streams and other `php://` streams) before
+    * self-`SIGKILL` so `tmpfile()` and spilled `php://temp` temporary files
+    * created during boot are unlinked cleanly instead of leaking.
     */
    private static function close (): void
    {
@@ -1663,7 +1668,8 @@ PHP;
       try {
          foreach (get_resources('stream') as $Stream) {
             if (
-               (defined('STDIN') && $Stream === STDIN)
+               is_resource($Stream) === false
+               || (defined('STDIN') && $Stream === STDIN)
                || (defined('STDOUT') && $Stream === STDOUT)
                || (defined('STDERR') && $Stream === STDERR)
             ) {
@@ -1672,8 +1678,13 @@ PHP;
             $meta = @stream_get_meta_data($Stream);
             // @phpstan-ignore nullCoalesce.offset (Socket/pipe/data: streams omit wrapper_type at runtime despite PHPStan's stub)
             $wrapper = $meta['wrapper_type'] ?? '';
+            // @phpstan-ignore nullCoalesce.offset (Defensive against stream types omitting stream_type at runtime)
+            $type = $meta['stream_type'] ?? '';
             $URI = is_string($meta['uri'] ?? null) ? $meta['uri'] : '';
-            if ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://')) {
+            if (
+               $type !== 'TEMP'
+               && ($wrapper !== 'plainfile' || str_starts_with($URI, 'php://'))
+            ) {
                continue;
             }
             @fclose($Stream);

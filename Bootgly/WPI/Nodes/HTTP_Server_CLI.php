@@ -778,6 +778,29 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                   );
                }
             }
+            // ? When `challenges` lives outside `$AutoTLS->path`, `booting()`
+            //   validates and creates it on real boot even if a valid unexpired
+            //   certificate is already stored. Verify it read-only here without
+            //   mutating disk so an uncreatable or unsafe `challenges` path
+            //   aborts in preflight instead of crashing after draining workers.
+            if (str_starts_with($AutoTLS->challenges, $AutoTLS->path) === false) {
+               if (Context::prepare($AutoTLS->challenges, create: false) === false) {
+                  $reason = Context::$reason;
+                  throw new RuntimeException(
+                     "Auto-TLS challenge directory `{$AutoTLS->challenges}` could not be prepared safely: {$reason}"
+                  );
+               }
+               $challengesTarget = rtrim($AutoTLS->challenges, '/');
+               clearstatcache(true, $challengesTarget);
+               if (is_link($challengesTarget) || is_dir($challengesTarget) === false) {
+                  $challengesError = $this->inspect($challengesTarget, $user, $group);
+                  if ($challengesError !== null) {
+                     throw new RuntimeException(
+                        "Auto-TLS challenge directory `{$AutoTLS->challenges}` cannot be prepared: {$challengesError}"
+                     );
+                  }
+               }
+            }
          }
          else {
             $AutoTLS->forge();
@@ -832,7 +855,10 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
          $this->AutoTLS = $AutoTLS;
          $this->autoTLSListeners = $autoTLSListeners;
-         $this->managed = $autoTLSListeners;
+         $this->managed = [];
+         foreach ($autoTLSListeners as $listenerIndex) {
+            $this->managed[$listenerIndex] = $AutoTLS->bits;
+         }
 
          // ! Enable responders under an instance-owned lease. Other server
          //   objects keep their own paths; responders search all charters.

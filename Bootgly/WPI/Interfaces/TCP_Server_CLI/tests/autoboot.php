@@ -164,5 +164,7 @@ return new Suite(
       '1.94-reload-preflight-exclusivity-and-sweep',
       // # 1.6.0-beta.4 (Cluster B — Items 56, 57, 51, 59, 60, 42, 58-TCP, 48): boot-fork exit, tick-based btime-immune key sweep, symlink TMPDIR sweep, tmpfile cleanup before SIGKILL, helper bind-lock release, unseeded AutoTLS options/path preflight, symlink-flip deploy reload & mid-preflight drift retry cap
       '1.95-reload-beta4-regressions-and-autotls',
+      // # 1.6.0-beta.5 (Cluster A — Items 72, 73, 70, 75, 74, 71, 76): full-release symlink storage guard + PREFLIGHT_STATE scrub, hidepid sweep fallback, bootgly symlink-deploy + WorkingDirectory CWD + Scripts::validate() realpath, AutoTLS 3072-bit @SECLEVEL=3 probe retry, external challenges preflight, spilled php://temp cleanup & cross-container flock key protection
+      '1.96-reload-beta5-regressions-and-autotls',
    ]
 );

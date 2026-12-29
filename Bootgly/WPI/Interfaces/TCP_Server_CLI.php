@@ -15,6 +15,7 @@ use const AF_UNIX;
 use const BOOTGLY_ENVIRONMENT;
 use const LOCK_EX;
 use const LOCK_NB;
+use const LOCK_SH;
 use const LOCK_UN;
 use const MSG_CTRUNC;
 use const MSG_TRUNC;
@@ -353,6 +354,9 @@ class TCP_Server_CLI implements Servers
    private const string RELOAD_HANDOFF_PATH = 'BOOTGLY_RELOAD_HANDOFF_PATH';
    private const string RELOAD_HANDOFF_TOKEN = 'BOOTGLY_RELOAD_HANDOFF_TOKEN';
    private const string RELOAD_HANDOFF_PID = 'BOOTGLY_RELOAD_HANDOFF_PID';
+   // State folder of the running server, told to a reload preflight child: the
+   // state lock is handed over, so the new version must keep its state there.
+   private const string PREFLIGHT_STATE = 'BOOTGLY_PREFLIGHT_STATE';
    protected const string RELOAD_PREFLIGHT_TOKEN = Preflight::TOKEN;
    // Maximum AF_UNIX socket pathname length safe across POSIX kernels
    // (104 - 1 on BSD/macOS, safely under Linux's 108 - 1) so stream_socket_server()
@@ -786,7 +790,8 @@ class TCP_Server_CLI implements Servers
    protected string $sealError = '';
    /**
     * Listener indices whose TLS lifecycle is managed externally (e.g. Auto-TLS)
-    * and therefore skipped by static `secure:` file pre-validation.
+    * and therefore skipped by static `secure:` file pre-validation, mapped to
+    * their configured RSA key size in bits (`listenerIndex => bits`).
     *
     * @var array<int,int>
     */
@@ -1328,6 +1333,9 @@ class TCP_Server_CLI implements Servers
       //   master to verify the fresh image, complete the read-only check and
       //   exit before touching storage, locks, ports, or Project.Shutdown.
       $this->endorse();
+      // ! Scrub any stale or externally supplied preflight state marker so
+      //   neither this master nor its forked workers ever inherit it.
+      putenv(self::PREFLIGHT_STATE);
 
       // ! The log sinks first — installed, or on a root launch withheld — so
       //   not one record start() writes is ever written as root
@@ -1365,7 +1373,7 @@ class TCP_Server_CLI implements Servers
       self::$options = Interpreter::inspect();
       /** @var array<int,string> $argv */
       $argv = $_SERVER['argv'] ?? [];
-      $cwd = getcwd() ?: '';
+      $realCwd = getcwd() ?: '';
       $resolvedEntry = $Included[0] ?? ($argv[0] ?? '');
       $originStat = false;
       $originReal = false;
@@ -1375,8 +1383,88 @@ class TCP_Server_CLI implements Servers
          $originReal = @realpath($resolvedEntry);
       }
 
-      $entry = $resolvedEntry;
+      // ! Lexically normalize an absolute path while preserving symlinks (only
+      //   collapsing `..` when the immediately preceding segment is not a link).
+      $Normalize = static function (string $path): string {
+         $parts = [];
+         foreach (explode('/', $path) as $segment) {
+            if ($segment === '' || $segment === '.') {
+               continue;
+            }
+            if ($segment === '..') {
+               if ($parts !== []) {
+                  $last = $parts[count($parts) - 1];
+                  if ($last !== '..') {
+                     $prefix = '/' . implode('/', $parts);
+                     if (is_link($prefix) === false) {
+                        array_pop($parts);
+                        continue;
+                     }
+                  }
+               }
+               else {
+                  continue;
+               }
+            }
+            $parts[] = $segment;
+         }
+
+         return '/' . implode('/', $parts);
+      };
+
+      // ! Preserve the invoked launch directory by its symlink path whenever
+      //   `PWD` (or, under systemd `WorkingDirectory` without `PWD`, the parent
+      //   of an absolute `argv[0]`) stats to the same `(dev, ino)` as `getcwd()`.
       $invoked = $argv[0] ?? '';
+      $directory = $realCwd;
+      if ($realCwd !== '') {
+         clearstatcache(true, $realCwd);
+         $cwdStat = @stat($realCwd);
+         if (is_array($cwdStat)) {
+            $MatchesCwd = static function (string $candidate) use ($cwdStat, $Normalize): null|string {
+               if ($candidate === '' || $candidate[0] !== '/') {
+                  return null;
+               }
+               $normalized = $Normalize($candidate);
+               clearstatcache(true, $normalized);
+               $st = @stat($normalized);
+               if (
+                  is_array($st)
+                  && (int) $st['dev'] === (int) $cwdStat['dev']
+                  && (int) $st['ino'] === (int) $cwdStat['ino']
+               ) {
+                  return $normalized;
+               }
+
+               return null;
+            };
+
+            $rawPwd = is_string($_SERVER['PWD'] ?? null)
+               ? $_SERVER['PWD']
+               : getenv('PWD');
+            $preserved = is_string($rawPwd) ? $MatchesCwd($rawPwd) : null;
+            if (($preserved === null || $preserved === $realCwd) && $invoked !== '' && $invoked[0] === '/') {
+               $cursor = dirname($Normalize($invoked));
+               while ($cursor !== '/') {
+                  $candidate = $MatchesCwd($cursor);
+                  if ($candidate !== null && $candidate !== $realCwd) {
+                     $preserved = $candidate;
+                     break;
+                  }
+                  $parent = dirname($cursor);
+                  if ($parent === $cursor) {
+                     break;
+                  }
+                  $cursor = $parent;
+               }
+            }
+            if ($preserved !== null) {
+               $directory = $preserved;
+            }
+         }
+      }
+
+      $entry = $resolvedEntry;
       if ($invoked !== '' && is_array($originStat)) {
          $handoffPath = getenv(self::RELOAD_HANDOFF_PATH);
          $handoffToken = getenv(self::RELOAD_HANDOFF_TOKEN);
@@ -1392,11 +1480,14 @@ class TCP_Server_CLI implements Servers
             $candidates[] = $invoked;
          }
          else {
-            if ($cwd !== '') {
-               $candidates[] = rtrim($cwd, '/') . "/{$invoked}";
+            if ($directory !== '') {
+               $candidates[] = rtrim($directory, '/') . "/{$invoked}";
             }
-            $pwd = $_SERVER['PWD'] ?? null;
-            if (is_string($pwd) && $pwd !== '' && $pwd[0] === '/' && $pwd !== $cwd) {
+            if ($realCwd !== '' && $realCwd !== $directory) {
+               $candidates[] = rtrim($realCwd, '/') . "/{$invoked}";
+            }
+            $pwd = is_string($_SERVER['PWD'] ?? null) ? $_SERVER['PWD'] : getenv('PWD');
+            if (is_string($pwd) && $pwd !== '' && $pwd[0] === '/' && $pwd !== $directory && $pwd !== $realCwd) {
                $candidates[] = rtrim($pwd, '/') . "/{$invoked}";
             }
          }
@@ -1404,29 +1495,7 @@ class TCP_Server_CLI implements Servers
          $matched = false;
          $fallbackSymlink = null;
          foreach ($candidates as $candidate) {
-            $parts = [];
-            foreach (explode('/', $candidate) as $segment) {
-               if ($segment === '' || $segment === '.') {
-                  continue;
-               }
-               if ($segment === '..') {
-                  if ($parts !== []) {
-                     $last = $parts[count($parts) - 1];
-                     if ($last !== '..') {
-                        $prefix = '/' . implode('/', $parts);
-                        if (is_link($prefix) === false) {
-                           array_pop($parts);
-                           continue;
-                        }
-                     }
-                  }
-                  else {
-                     continue;
-                  }
-               }
-               $parts[] = $segment;
-            }
-            $normalized = '/' . implode('/', $parts);
+            $normalized = $Normalize($candidate);
             clearstatcache(true, $normalized);
             $invokedStat = @stat($normalized);
             if (
@@ -1465,7 +1534,7 @@ class TCP_Server_CLI implements Servers
       if (is_string($originReal)) {
          self::$scriptOrigin['real'] = $originReal;
       }
-      self::$directory = $cwd;
+      self::$directory = $directory;
       // ! Snapshot the launcher's signal mask before receive() — a reload
       //   replaces this with the original mask carried in the relay envelope.
       //   SIG_BLOCK rejects an empty list in PHP, so probe with SIGWINCH and
@@ -3603,8 +3672,9 @@ class TCP_Server_CLI implements Servers
          if (empty($spec['secure'])) {
             continue;
          }
-         $managed = in_array($index, $this->managed, true);
-         $entry = ['spec' => $spec, 'managed' => $managed];
+         $managed = array_key_exists($index, $this->managed);
+         $managedBits = $managed ? $this->managed[$index] : 0;
+         $entry = ['spec' => $spec, 'managed' => $managed, 'bits' => $managedBits];
          $targets[$index] = $entry;
          if ($managed) {
             $managedTargets[$index] = $entry;
@@ -3844,110 +3914,126 @@ class TCP_Server_CLI implements Servers
                //   generate a throwaway self-signed RSA keypair outside the
                //   Auto-TLS store so OpenSSL `options` (e.g. `ciphers`) are
                //   probed during preflight without mutating the Auto-TLS store.
-               $vetDir = null;
-               $vetCnf = null;
-               $vetFile = null;
-               try {
-                  $owner = posix_getpid();
-                  $vetTicks = Preflight::tick($owner);
-                  $vetPrefix = $vetTicks !== null
-                     ? "bootgly-vet-{$owner}-{$vetTicks}"
-                     : "bootgly-vet-{$owner}";
-                  foreach (static::shelve() as $shelf) {
-                     $candidate = "{$shelf}/{$vetPrefix}-" . bin2hex(random_bytes(8));
-                     $previousMask = umask(0077);
-                     $created = @mkdir($candidate, 0700);
-                     umask($previousMask);
-                     if ($created) {
-                        $vetDir = $candidate;
+               //   Start fast at 2048 bits; if the probe fails and the
+               //   configured Auto-TLS key size is >= 3072 bits (e.g. 4096 bits
+               //   with `@SECLEVEL=3`), retry once at 3072 bits (OpenSSL's
+               //   `@SECLEVEL=3` minimum) without paying 4096-bit keygen cost.
+               $configuredBits = $entry['bits'];
+               $probeSizes = $configuredBits >= 3072 ? [2048, 3072] : [2048];
+               $probed = false;
+               $probeFailure = null;
+               foreach ($probeSizes as $probeBits) {
+                  $vetDir = null;
+                  $vetCnf = null;
+                  $vetFile = null;
+                  try {
+                     $owner = posix_getpid();
+                     $vetTicks = Preflight::tick($owner);
+                     $vetPrefix = $vetTicks !== null
+                        ? "bootgly-vet-{$owner}-{$vetTicks}"
+                        : "bootgly-vet-{$owner}";
+                     foreach (static::shelve() as $shelf) {
+                        $candidate = "{$shelf}/{$vetPrefix}-" . bin2hex(random_bytes(8));
+                        $previousMask = umask(0077);
+                        $created = @mkdir($candidate, 0700);
+                        umask($previousMask);
+                        if ($created) {
+                           $vetDir = $candidate;
+                           break;
+                        }
+                     }
+                     if ($vetDir === null) {
+                        return "TLS listener {$address} could not create a temporary directory to probe Auto-TLS options.";
+                     }
+
+                     $vetCnf = "{$vetDir}/openssl.cnf";
+                     $cnfBody = "[req]\ndistinguished_name = dn\n[dn]\n";
+                     $previousMask = umask(0177);
+                     try {
+                        $CnfHandle = @fopen($vetCnf, 'x+b');
+                     }
+                     finally {
+                        umask($previousMask);
+                     }
+                     if (is_resource($CnfHandle) === false) {
+                        return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                     }
+                     $cnfWritten = @fwrite($CnfHandle, $cnfBody);
+                     $cnfFlushed = @fflush($CnfHandle);
+                     fclose($CnfHandle);
+                     if ($cnfWritten !== strlen($cnfBody) || $cnfFlushed === false) {
+                        return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
+                     }
+
+                     $args = [
+                        'digest_alg' => 'sha256',
+                        'config' => $vetCnf
+                     ];
+                     $Key = @openssl_pkey_new([
+                        'private_key_bits' => $probeBits,
+                        'private_key_type' => OPENSSL_KEYTYPE_RSA
+                     ]);
+                     $Request = $Key !== false
+                        ? @openssl_csr_new(['commonName' => 'localhost'], $Key, $args)
+                        : false;
+                     $X509 = $Request instanceof OpenSSLCertificateSigningRequest
+                        ? @openssl_csr_sign($Request, null, $Key, 1, $args)
+                        : false;
+                     $vetCert = '';
+                     $vetKey = '';
+                     if (
+                        $Key === false
+                        || $X509 === false
+                        || @openssl_x509_export($X509, $vetCert) === false
+                        || @openssl_pkey_export($Key, $vetKey) === false
+                     ) {
+                        return "TLS listener {$address} could not generate a temporary certificate to probe Auto-TLS options.";
+                     }
+
+                     $vetFile = "{$vetDir}/probe.pem";
+                     $combined = "{$vetCert}{$vetKey}";
+                     $previousMask = umask(0177);
+                     try {
+                        $PemHandle = @fopen($vetFile, 'x+b');
+                     }
+                     finally {
+                        umask($previousMask);
+                     }
+                     if (is_resource($PemHandle) === false) {
+                        return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                     }
+                     $pemWritten = @fwrite($PemHandle, $combined);
+                     $pemFlushed = @fflush($PemHandle);
+                     fclose($PemHandle);
+                     if ($pemWritten !== strlen($combined) || $pemFlushed === false) {
+                        return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
+                     }
+                     @chmod($vetFile, 0600);
+
+                     $probeSecure['local_cert'] = $vetFile;
+                     $probeSecure['local_pk'] = $vetFile;
+                     if ($this->probe($probeSecure, $vetCert)) {
+                        $probed = true;
                         break;
                      }
-                  }
-                  if ($vetDir === null) {
-                     return "TLS listener {$address} could not create a temporary directory to probe Auto-TLS options.";
-                  }
-
-                  $vetCnf = "{$vetDir}/openssl.cnf";
-                  $cnfBody = "[req]\ndistinguished_name = dn\n[dn]\n";
-                  $previousMask = umask(0177);
-                  try {
-                     $CnfHandle = @fopen($vetCnf, 'x+b');
-                  }
-                  finally {
-                     umask($previousMask);
-                  }
-                  if (is_resource($CnfHandle) === false) {
-                     return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
-                  }
-                  $cnfWritten = @fwrite($CnfHandle, $cnfBody);
-                  $cnfFlushed = @fflush($CnfHandle);
-                  fclose($CnfHandle);
-                  if ($cnfWritten !== strlen($cnfBody) || $cnfFlushed === false) {
-                     return "TLS listener {$address} could not write temporary OpenSSL config to probe Auto-TLS options.";
-                  }
-
-                  $args = [
-                     'digest_alg' => 'sha256',
-                     'config' => $vetCnf
-                  ];
-                  $Key = @openssl_pkey_new([
-                     'private_key_bits' => 2048,
-                     'private_key_type' => OPENSSL_KEYTYPE_RSA
-                  ]);
-                  $Request = $Key !== false
-                     ? @openssl_csr_new(['commonName' => 'localhost'], $Key, $args)
-                     : false;
-                  $X509 = $Request instanceof OpenSSLCertificateSigningRequest
-                     ? @openssl_csr_sign($Request, null, $Key, 1, $args)
-                     : false;
-                  $vetCert = '';
-                  $vetKey = '';
-                  if (
-                     $Key === false
-                     || $X509 === false
-                     || @openssl_x509_export($X509, $vetCert) === false
-                     || @openssl_pkey_export($Key, $vetKey) === false
-                  ) {
-                     return "TLS listener {$address} could not generate a temporary certificate to probe Auto-TLS options.";
-                  }
-
-                  $vetFile = "{$vetDir}/probe.pem";
-                  $combined = "{$vetCert}{$vetKey}";
-                  $previousMask = umask(0177);
-                  try {
-                     $PemHandle = @fopen($vetFile, 'x+b');
-                  }
-                  finally {
-                     umask($previousMask);
-                  }
-                  if (is_resource($PemHandle) === false) {
-                     return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
-                  }
-                  $pemWritten = @fwrite($PemHandle, $combined);
-                  $pemFlushed = @fflush($PemHandle);
-                  fclose($PemHandle);
-                  if ($pemWritten !== strlen($combined) || $pemFlushed === false) {
-                     return "TLS listener {$address} could not write a temporary certificate to probe Auto-TLS options.";
-                  }
-                  @chmod($vetFile, 0600);
-
-                  $probeSecure['local_cert'] = $vetFile;
-                  $probeSecure['local_pk'] = $vetFile;
-                  if ($this->probe($probeSecure, $vetCert) === false) {
                      $detail = $this->probeError !== '' ? " ({$this->probeError})" : '';
-                     return "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+                     $probeFailure = "TLS listener {$address} failed OpenSSL handshake probe{$detail} (check certificate, ciphers, SNI_server_certs, or client verification options).";
+                  }
+                  finally {
+                     if ($vetFile !== null) {
+                        @unlink($vetFile);
+                     }
+                     if ($vetCnf !== null) {
+                        @unlink($vetCnf);
+                     }
+                     if ($vetDir !== null) {
+                        @rmdir($vetDir);
+                     }
                   }
                }
-               finally {
-                  if ($vetFile !== null) {
-                     @unlink($vetFile);
-                  }
-                  if ($vetCnf !== null) {
-                     @unlink($vetCnf);
-                  }
-                  if ($vetDir !== null) {
-                     @rmdir($vetDir);
-                  }
+               if ($probed === false) {
+                  return $probeFailure
+                     ?? "TLS listener {$address} failed OpenSSL handshake probe (check certificate, ciphers, SNI_server_certs, or client verification options).";
                }
             }
          }
@@ -4047,6 +4133,9 @@ class TCP_Server_CLI implements Servers
       Preflight::endorse(function (): null|string {
          $this->Process->stopping = true;
 
+         $served = getenv(self::PREFLIGHT_STATE);
+         putenv(self::PREFLIGHT_STATE);
+
          $this->loading();
 
          $tlsError = $this->vet();
@@ -4056,6 +4145,24 @@ class TCP_Server_CLI implements Servers
 
          $State = clone $this->Process->State;
          $State->qualify((string) ($this->port ?? 0));
+
+         // ? Another state folder cannot adopt the lock the running server hands
+         //   over: refuse here, with the server up, instead of ending the fresh
+         //   image. A folder that is gone (an old release removed) is the same.
+         if (is_string($served) && $served !== '') {
+            $folder = dirname($State->pidLockFile);
+            clearstatcache(true);
+            $servedStat = @stat($served);
+            $folderStat = @stat($folder);
+            if (
+               is_array($servedStat) === false
+               || is_array($folderStat) === false
+               || $servedStat['dev'] !== $folderStat['dev']
+               || $servedStat['ino'] !== $folderStat['ino']
+            ) {
+               return "the new version keeps its state in '{$folder}', and the running server in '{$served}'. Stop and start once with BOOTGLY_STORAGE_DIR set to a folder outside the releases: a reload keeps the environment of the running server.";
+            }
+         }
 
          return Preflight::verify($State, commandChannel: true);
       });
@@ -4131,6 +4238,9 @@ class TCP_Server_CLI implements Servers
                }
                $this->Process->State->detach();
                $this->forget();
+               // ! Only the preflight child carries it, never this server
+               $served = dirname($this->Process->State->pidLockFile);
+               putenv(self::PREFLIGHT_STATE . "={$served}");
             },
             Stopping: function () use ($hasWait, $stops): bool {
                if ($this->stopPending > 0 || $this->Process->stopping) {
@@ -6516,6 +6626,7 @@ class TCP_Server_CLI implements Servers
             $directories[] = $directory;
          }
       }
+      $uid = posix_getuid();
       foreach ($directories as $directory) {
          if (isSet($activeDirs[$directory])) {
             continue;
@@ -6529,7 +6640,7 @@ class TCP_Server_CLI implements Servers
             continue;
          }
          $metadata = @lstat($directory);
-         if (is_array($metadata) === false || $metadata['uid'] !== posix_getuid()) {
+         if (is_array($metadata) === false || (int) $metadata['uid'] !== $uid) {
             continue;
          }
 
@@ -6541,7 +6652,7 @@ class TCP_Server_CLI implements Servers
                   continue;
                }
             }
-            else if (is_dir('/proc/self') === false) {
+            else {
                $artifactTime = max((int) $metadata['mtime'], (int) $metadata['ctime']);
                if (Preflight::check($PID, $artifactTime)) {
                   continue;
@@ -6569,9 +6680,56 @@ class TCP_Server_CLI implements Servers
                $safe = false;
                break;
             }
-            $files[] = "{$directory}/{$entry}";
+            $file = "{$directory}/{$entry}";
+            $fileStat = @lstat($file);
+            if (
+               is_array($fileStat) === false
+               || ((int) $fileStat['mode'] & 0170000) !== 0100000
+               || (int) $fileStat['uid'] !== $uid
+            ) {
+               $safe = false;
+               break;
+            }
+            $files[] = $file;
          }
          if ($safe === false) {
+            continue;
+         }
+
+         // ? Cross-PID-namespace / shared-`/tmp` protection: live owners hold a
+         //   shared `flock(LOCK_SH)` on their open key copy descriptors. Probe
+         //   each regular file with `LOCK_EX | LOCK_NB` before mutating mode or
+         //   unlinking so another container's live keys are never swept.
+         $locked = false;
+         foreach ($files as $file) {
+            $Probe = @fopen($file, 'rb');
+            if ($Probe === false) {
+               $locked = true;
+               break;
+            }
+            $probeStat = @fstat($Probe);
+            clearstatcache(true, $file);
+            $afterStat = @lstat($file);
+            if (
+               is_array($probeStat) === false
+               || is_array($afterStat) === false
+               || ((int) $probeStat['mode'] & 0170000) !== 0100000
+               || $probeStat['dev'] !== $afterStat['dev']
+               || $probeStat['ino'] !== $afterStat['ino']
+            ) {
+               fclose($Probe);
+               $locked = true;
+               break;
+            }
+            if (@flock($Probe, LOCK_EX | LOCK_NB) === false) {
+               fclose($Probe);
+               $locked = true;
+               break;
+            }
+            @flock($Probe, LOCK_UN);
+            fclose($Probe);
+         }
+         if ($locked) {
             continue;
          }
 
@@ -6607,7 +6765,13 @@ class TCP_Server_CLI implements Servers
          return false;
       }
 
+      // ! Hold a non-blocking shared lock from creation through read handoff so
+      //   another process in a different PID namespace sharing `/tmp` never
+      //   observes an unlocked window on a live key copy.
+      @flock($Handle, LOCK_SH | LOCK_NB);
+
       $complete = false;
+      $Read = false;
       try {
          $length = strlen($contents);
          $offset = 0;
@@ -6621,17 +6785,23 @@ class TCP_Server_CLI implements Servers
          $complete = $offset === $length
             && @fflush($Handle)
             && (!function_exists('fsync') || @fsync($Handle));
+         if ($complete) {
+            $Read = @fopen($file, 'rb');
+            if (is_resource($Read)) {
+               @flock($Read, LOCK_SH | LOCK_NB);
+            }
+         }
       }
       finally {
          fclose($Handle);
       }
 
-      if ($complete === false) {
+      if ($complete === false || is_resource($Read) === false) {
          @unlink($file);
          return false;
       }
 
-      return @fopen($file, 'rb');
+      return $Read;
    }
 
    /**
@@ -9449,7 +9619,9 @@ class TCP_Server_CLI implements Servers
          $Project->detached = true;
       }
       // ! With the options of the launch in front: only `php.ini` is read again
-      Preflight::replace(self::$binary, self::$options, self::$argv, getenv(), $entry, self::$scriptOrigin);
+      $environment = getenv();
+      unset($environment[self::PREFLIGHT_STATE]);
+      Preflight::replace(self::$binary, self::$options, self::$argv, $environment, $entry, self::$scriptOrigin);
 
       // ? exec only returns on failure — workers are already gone. The relay
       //   owns the transferred lock at this point, so this detached process is
