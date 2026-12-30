@@ -31,6 +31,7 @@ use Closure;
 use Fiber;
 use InvalidArgumentException;
 use LogicException;
+use SensitiveParameter;
 use Throwable;
 use WeakMap;
 use WeakReference;
@@ -174,10 +175,11 @@ final class Writer implements Disconnecting, Resuming
 
 
    /**
-    * @internal Opened through `Response::open()`.
+    * @internal Opened through `Response::open()` or `Response::finish()`.
     *
     * @param Closure(Delay): bool $Pause
     * @param null|Closure(bool): void $OnClose
+    * @param list<array{0: string, 1: string}> $trailers Pre-validated Trailers-Only fields (empty for normal open).
     */
    public function __construct (
       Connection $Connection,
@@ -195,6 +197,8 @@ final class Writer implements Disconnecting, Resuming
       null|Stream $Stream = null,
       null|int|float $idleTimeout = null,
       null|Closure $OnClose = null,
+      #[SensitiveParameter]
+      array $trailers = [],
    )
    {
       $idle = 0.0;
@@ -234,19 +238,20 @@ final class Writer implements Disconnecting, Resuming
             return;
          }
 
-         $block = Encoder_HTTP2::compress($code, $Header->raw, null);
+         $trailersOnly = $trailers !== [];
+         $block = Encoder_HTTP2::compress($code, $Header->raw, null, $headOnly ? [] : $trailers);
          $limit = max(1, $H2->Remote->frame);
 
-         // ?: HEAD finishes at the header block (END_STREAM on HEADERS)
-         if ($headOnly) {
+         // ?: HEAD or Trailers-Only finishes at the header block (END_STREAM on HEADERS)
+         if ($headOnly || $trailersOnly) {
             $this->closed = true;
             $Stream->responded = true;
             $Stream->deadline = 0;
             $Stream->idleDeadline = 0;
             // @ Detach stream owner lease BEFORE Stream::close() / park() so
-            //   normal HEAD completion never triggers stream-loss cancellation;
-            //   keep `$Connection` attached so a client disconnect still
-            //   cancels any zombie post-HEAD work inside `defer()`.
+            //   normal HEAD / Trailers-Only completion never triggers stream-loss
+            //   cancellation; keep `$Connection` attached so a client disconnect
+            //   still cancels any zombie post-close work inside `defer()`.
             Ownership::detach($Stream, $this->OwnerLease);
 
             $outbox = $H2->outbox;
@@ -310,6 +315,14 @@ final class Writer implements Disconnecting, Resuming
 
       // # HTTP/1.1 / HTTP/1.0 head
       $head = "HTTP/1.1 {$status}\r\n{$Header->raw}\r\n\r\n";
+      $trailersOnly = $trailers !== [];
+      if ($trailersOnly && $headOnly === false && $chunked) {
+         $head .= "0\r\n";
+         foreach ($trailers as [$name, $value]) {
+            $head .= "{$name}: {$value}\r\n";
+         }
+         $head .= "\r\n";
+      }
       if (self::check($Connection) === false) {
          $this->closed = true;
          return;
@@ -324,7 +337,7 @@ final class Writer implements Disconnecting, Resuming
          return;
       }
 
-      if ($headOnly) {
+      if ($headOnly || $trailersOnly) {
          $this->closed = true;
          if ($closeAfter) {
             $this->retire($Connection);
@@ -349,7 +362,10 @@ final class Writer implements Disconnecting, Resuming
     *
     * @throws InvalidArgumentException When any trailer name or value is invalid or forbidden.
     */
-   public static function validate (array $trailers): array
+   public static function validate (
+      #[SensitiveParameter]
+      array $trailers
+   ): array
    {
       $pairs = [];
 
@@ -536,7 +552,10 @@ final class Writer implements Disconnecting, Resuming
     * @throws InvalidArgumentException When any trailer is malformed or forbidden.
     * @throws LogicException When trailers are supplied on an HTTP/1.0 response.
     */
-   public function close (array $trailers = []): void
+   public function close (
+      #[SensitiveParameter]
+      array $trailers = []
+   ): void
    {
       $pairs = $trailers === [] ? [] : self::validate($trailers);
 
@@ -1317,6 +1336,7 @@ final class Writer implements Disconnecting, Resuming
             }
             $H2->Bodies->remember($stream, $supply, $H2->supply);
             $H2->Bodies->expect($supply, $H2->supply);
+            $H2->Bodies->drop($stream);
             $H2->watch();
          },
          null,

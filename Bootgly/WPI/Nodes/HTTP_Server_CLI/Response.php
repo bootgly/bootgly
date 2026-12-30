@@ -69,6 +69,7 @@ use ReflectionFunction;
 use ReflectionNamedType;
 use ReflectionType;
 use ReflectionUnionType;
+use SensitiveParameter;
 use stdClass;
 use Throwable;
 use WeakMap;
@@ -79,6 +80,7 @@ use Bootgly\ABI\Code\__String\Path;
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
+use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\IO\FS\File;
 use Bootgly\ACI\Events\Cancelling;
 use Bootgly\ACI\Events\Contextualizing;
@@ -187,6 +189,17 @@ class Response extends Server\Response
    // # Content
    public string|null $source;
    public string|null $type;
+   /**
+    * Buffered trailing header fields for HTTP/2 (and HTTP/1.1 chunked) responses
+    * such as unary gRPC `['grpc-status' => '0']` without opening a `defer()` Fiber.
+    *
+    * Validated on serialization via `Response\Writer::validate()`. Reset to `[]`
+    * on every `Response::reset()`.
+    *
+    * @var array<string, string|array<int, string>>
+    */
+   #[Secret]
+   public array $trailers = [];
    /**
     * Route response cache TTL (seconds) — stamped per request by the Router
     * dispatcher wrapper when the matched route opted in via `cache:`;
@@ -320,6 +333,8 @@ class Response extends Server\Response
    public private(set) static int $streams = 0;
    /** Whether this Response generation currently holds one slot in `self::$streams`. */
    private bool $counted = false;
+   /** Whether `Request::relax()` released the snapshot's `Shares::Inbound` share on live stream open. */
+   private bool $relaxed = false;
    /** Whether a counted stream on this Response has retired (post-stream Fiber must be confined if it parks). */
    private bool $retired = false;
    /** Whether post-stream `Shares::Inbound` + hard-cancel confinement has been applied. */
@@ -666,6 +681,7 @@ class Response extends Server\Response
       $this->committed = $this->committed || ($Exchange !== null && $Exchange->committed && $Exchange->finished === false);
       $this->Writer = null;
       $this->counted = false;
+      $this->relaxed = false;
       $this->retired = false;
       $this->confined = false;
       $this->budget = 0;
@@ -785,6 +801,9 @@ class Response extends Server\Response
       // # Content
       $this->source = null;
       $this->type = null;
+      if ($this->trailers !== []) {
+         $this->trailers = [];
+      }
       $this->cache = 0;
       $this->cacheable = true;
       $this->cacheGeneration = Cache::$generation;
@@ -821,6 +840,7 @@ class Response extends Server\Response
          $this->committed = false;
          $this->Writer = null;
          $this->budget = 0;
+         $this->relaxed = false;
          $this->retired = false;
          if ($this->confined) {
             $this->confined = false;
@@ -1932,7 +1952,7 @@ class Response extends Server\Response
          || $Request->closeConnection
          || self::throttle()
          || $this->code !== 200
-         || $this->stream || $this->chunked || $this->encoded
+         || $this->stream || $this->chunked || $this->encoded || $this->trailers !== []
       ) {
          return;
       }
@@ -2861,6 +2881,7 @@ class Response extends Server\Response
          self::$streams++;
          $this->counted = true;
          $released = $Request->relax();
+         $this->relaxed = true;
          if ($released > 0 && $this->held > 0) {
             $this->held = $this->held > $released ? $this->held - $released : 0;
          }
@@ -2879,6 +2900,278 @@ class Response extends Server\Response
                   ? $idleTimeout
                   : max(1, TCP_Server_CLI::$maxWriteWallTime)
             );
+      }
+
+      // :
+      return $Writer;
+   }
+
+   /**
+    * Commit a bodyless Trailers-Only response inside a live `Response::defer()`
+    * Fiber before `open()` or head commitment.
+    *
+    * On HTTP/2, runs the sealing pass, merges `:status`, response headers
+    * (excluding `content-length`), and validated `$trailers` into ONE HPACK
+    * header block, emits `HEADERS(END_HEADERS | END_STREAM)` (or `HEADERS` +
+    * `CONTINUATION`), detaches `Ownership` before closing the stream, emits
+    * `RST_STREAM(NO_ERROR)` if the peer request body has not ended, and never
+    * increments `Response::$streams`. On HTTP/1.1, emits a chunked head plus
+    * `0\r\n<trailers>\r\n` (throws `LogicException` on HTTP/1.0).
+    *
+    * @param array<string, string|array<int, string>> $trailers Non-empty RFC-validated trailer fields.
+    * @param null|int $code Final HTTP status (`>= 200`, excluding `204` and `304`), or `null` to keep `$this->code`.
+    * @param array<string, string> $headers Extra response headers merged before committing.
+    *
+    * @throws InvalidArgumentException When `$trailers` is empty/malformed/forbidden or `$code` is informational/invalid.
+    * @throws LogicException When called outside a live `Response::defer()` Fiber, after head commitment/upgrade/send/upload, with `204`/`304`, or on HTTP/1.0.
+    */
+   public function finish (
+      #[SensitiveParameter]
+      array $trailers,
+      null|int $code = null,
+      #[SensitiveParameter]
+      array $headers = []
+   ): Writer
+   {
+      if ($trailers === []) {
+         throw new InvalidArgumentException('Response::finish() requires at least one trailer field.');
+      }
+      $pairs = Writer::validate($trailers);
+
+      $Current = Fiber::getCurrent();
+      $Cancellation = $this->Cancellation;
+      if (
+         $Current === null
+         || $this->Fiber !== $Current
+         || $Cancellation === null
+         || $Cancellation->settled
+         || Cancellation::fetch($Current) !== $Cancellation
+      ) {
+         throw new LogicException(
+            'Response::finish() must be called inside a live Response::defer() Fiber.'
+         );
+      }
+      unset($Current);
+
+      $Package = $this->Package;
+      $Request = $this->Request;
+      if ($Package === null || $Request === null) {
+         throw new LogicException(
+            'Response::finish() requires a Response bound to a live request transport.'
+         );
+      }
+      if ($this->opening || $this->committed || $this->Exchange?->committed === true || $this->Writer !== null) {
+         throw new LogicException('Response::finish() cannot be called after the response head was committed.');
+      }
+      if ($this->Protocol !== null) {
+         throw new LogicException(
+            'Response::finish() after upgrade(): the connection switches protocols when this response is emitted.'
+         );
+      }
+      if ($this->sent || $this->stream || $this->deferred || $this->Exchange?->finished === true) {
+         throw new LogicException(
+            'Response::finish() cannot commit a response that was already sent, streamed, deferred, or finished.'
+         );
+      }
+
+      if ($Request->stream === 0 && $Request->protocol === 'HTTP/1.0') {
+         throw new LogicException('HTTP/1.0 responses do not support trailing header fields.');
+      }
+
+      $targetCode = $code ?? $this->code;
+      if ($targetCode === 204 || $targetCode === 304) {
+         throw new LogicException(
+            "Response::finish() cannot send trailers for status {$targetCode}."
+         );
+      }
+      if ($code === null && $targetCode < 200) {
+         throw new LogicException(
+            "Response::finish() cannot send trailers for status {$targetCode}."
+         );
+      }
+
+      $headOnly = $Request->method === 'HEAD';
+
+      // ! Snapshot mutable response state BEFORE mutating so any pre-commit
+      //   failure rolls back cleanly for in-place catch/Recovering handlers.
+      $prevCode = $this->code;
+      $prevMessage = $this->message;
+      $prevStatus = $this->status;
+      $prevResponse = $this->response;
+      $PrevHeader = clone $this->Header;
+      $prevBody = $this->Body->raw;
+      $prevChunked = $this->chunked;
+
+      try {
+         if ($code !== null) {
+            $this->code($code);
+         }
+
+         foreach ($headers as $name => $value) {
+            $fieldName = str_replace(["\r", "\n"], '', (string) $name);
+            if (strcasecmp($fieldName, 'Content-Type') === 0) {
+               $this->Header->own('Content-Type', (string) $value);
+            }
+            else {
+               $this->Header->set($fieldName, (string) $value);
+            }
+         }
+
+         $this->Body->raw = '';
+         $this->opening = true;
+
+         try {
+            if (
+               $this->RouteMiddlewares !== []
+               || ($this->Router !== null && $this->Router->Route->Middlewares !== [])
+               || (isSet(SAPI::$Middlewares) && SAPI::$Middlewares->stack !== [])
+            ) {
+               self::seal($this, $this);
+            }
+            if ($Request->sessioned && $Cancellation->settled === false) { // @phpstan-ignore identical.alwaysTrue (a seal may have waited)
+               self::persist($this);
+            }
+         }
+         finally {
+            $this->opening = false;
+         }
+
+         if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse (a seal or session save may have waited)
+            throw new LogicException(
+               'Response::finish() aborted: the request generation ended before the response head could be committed.'
+            );
+         }
+         if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+            throw new LogicException(
+               "Response::finish() cannot send trailers for status {$this->code}."
+            );
+         }
+         if (
+            $this->committed
+            || $this->Exchange?->committed === true
+            || $this->Writer !== null
+            || $this->Protocol !== null
+            || $this->sent
+            || $this->stream
+            || $this->deferred
+            || $this->Exchange?->finished === true
+         ) {
+            throw new LogicException(
+               'Response::finish() aborted: response state became invalid during sealing.'
+            );
+         }
+
+         if (self::$reboundBound === false) {
+            self::alias();
+         }
+         $Connection = (self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection;
+
+         if (
+            $Connection->rejected
+            || $Connection->status > Connections::STATUS_ESTABLISHED
+            || $Connection->lingering > 0
+            || is_resource($Connection->Socket) === false
+         ) {
+            throw new LogicException(
+               'Response::finish() aborted: the transport connection is no longer open.'
+            );
+         }
+
+         $stream = $Request->stream;
+         $Header = $this->Header;
+         $Header->remove('Content-Length');
+         $Header->remove('Transfer-Encoding');
+
+         $chunked = false;
+         $closeAfter = false;
+         $H2 = null;
+         $Stream = null;
+
+         if ($stream !== 0) {
+            $Decoded = $Package->decoded;
+            if (
+               $Decoded instanceof Decoder_HTTP2 === false
+               || isSet($Decoded->Streams[$stream]) === false
+               || $Decoded->Streams[$stream]->responded
+            ) {
+               throw new LogicException(
+                  'Response::finish() aborted: the HTTP/2 stream is no longer open or already responded.'
+               );
+            }
+            $H2 = $Decoded;
+            $Stream = $Decoded->Streams[$stream];
+         }
+         else {
+            if ($headOnly === false) {
+               $Header->set('Transfer-Encoding', 'chunked');
+               $this->chunked = true;
+               $chunked = true;
+            }
+            $connectionField = $Header->get('Connection');
+            $headerClose = false;
+            if ($connectionField !== '') {
+               foreach (explode(',', $connectionField) as $token) {
+                  if (strcasecmp(trim($token), 'close') === 0) {
+                     $headerClose = true;
+                     break;
+                  }
+               }
+            }
+            $pressured = (self::$pressureBound ? self::$pressured : self::throttle())
+               && (self::$meminfo || $headOnly);
+            $closeAfter = $Request->closeConnection || $headerClose || $pressured;
+            if ($closeAfter && $headerClose === false) {
+               $Header->own('Connection', 'close');
+            }
+         }
+
+         $Header->build();
+      }
+      catch (Throwable $Throwable) {
+         if ($this->committed === false) { // @phpstan-ignore identical.alwaysTrue (guarded defensively before commit)
+            $this->code = $prevCode;
+            $this->message = $prevMessage;
+            $this->status = $prevStatus;
+            $this->response = $prevResponse;
+            $this->Header = $PrevHeader;
+            $this->Body->raw = $prevBody;
+            $this->chunked = $prevChunked;
+         }
+
+         throw $Throwable;
+      }
+
+      $this->committed = true;
+      ($this->Exchange ?? $this->promote())?->commit();
+      $this->cacheable = false;
+
+      $Writer = new Writer(
+         Connection: $Connection,
+         code: $this->code,
+         status: $this->status,
+         Header: $Header,
+         stream: $stream,
+         headOnly: $headOnly,
+         chunked: $chunked,
+         closeAfter: $closeAfter,
+         watermark: 65_536,
+         Pause: self::pause(...),
+         OwnerLease: $Cancellation,
+         H2: $H2,
+         Stream: $Stream,
+         idleTimeout: null,
+         OnClose: null,
+         trailers: $pairs,
+      );
+      $this->Writer = $Writer;
+
+      if ($Writer->closed && $Writer->aborted === false) {
+         $this->retired = true;
+         $this->budget = ($this->budget > 0 && is_finite((float) $this->budget))
+            ? $this->budget
+            : max(1, TCP_Server_CLI::$maxWriteWallTime);
       }
 
       // :
@@ -3037,10 +3330,11 @@ class Response extends Server\Response
       }
 
       $Hold = null;
-      // ! Unrelaxed `HEAD` deferrals still carry their `Request::SNAPSHOT +
-      //   Request::GENERATION` reservation in `Shares::Inbound`, so only relaxed
-      //   non-HEAD streams reserve a replacement `POOL_SHARE` hold (`R1-F1`).
-      if ($this->Writer === null || $this->Writer->headOnly === false) {
+      // ! Unrelaxed `HEAD` and Trailers-Only deferrals still carry their
+      //   `Request::SNAPSHOT + Request::GENERATION` reservation in
+      //   `Shares::Inbound`, so only relaxed live streams reserve a replacement
+      //   `POOL_SHARE` hold (`R1-F1`).
+      if ($this->relaxed) {
          $Hold = new Buffers(Shares::Inbound);
          if ($Hold->reserve(self::POOL_SHARE) === false) {
             $this->evict = false;
@@ -3971,6 +4265,9 @@ class Response extends Server\Response
             if ($Response->retired) {
                $Response->retired = false;
                $Response->confined = false;
+            }
+            if ($Response->relaxed) {
+               $Response->relaxed = false;
             }
             if ($Response->committed) {
                $Response->committed = false;

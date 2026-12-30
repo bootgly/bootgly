@@ -85,13 +85,14 @@ return new Test(
          ->to->be([[':method', 'GET']])
          ->assert();
 
-      // @ Decoded header list cap (name + value + 32 accounting)
+      // @ Decoded header list cap (name + value + 32 accounting — COMPLIANCE H2-1:
+      //   advisory overflow sets `$overflow = true` and returns `[]`, not `null`)
       $HPACK = new HPACK;
       yield new Assertion(
-         description: ':method GET (7 + 3 + 32 = 42 octets) over a 41-octet cap → null',
+         description: ':method GET (7 + 3 + 32 = 42 octets) over a 41-octet cap → [] + overflow=true',
       )
-         ->expect($HPACK->decode("\x82", 41))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode("\x82", 41), $HPACK->overflow, $HPACK->total])
+         ->to->be([[], true, 42])
          ->assert();
 
       // @ Huffman: EOS inside the data is a coding error

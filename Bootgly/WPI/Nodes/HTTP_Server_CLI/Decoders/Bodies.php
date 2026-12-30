@@ -83,6 +83,15 @@ final class Bodies
 
 
    /**
+    * Read-only worker-wide body budget check for a single-packet inline body
+    * that completes before opening a `Stream` or `Buffers` token (D6 fast lane).
+    */
+   public static function fit (int $bytes): bool
+   {
+      return $bytes <= 0 || $bytes <= self::$maxWorkerBodySize - self::$total;
+   }
+
+   /**
     * Hold exactly `$bytes` for this decoder, spending `$footprint` bytes of
     * the worker memory budget, and move both ledgers by the difference.
     * Returns false when growth does not fit either one, leaving the previous

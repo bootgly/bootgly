@@ -11,11 +11,13 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 
 
+use function dechex;
 use function is_array;
 use function is_int;
 use function is_string;
 use function strlen;
 use Closure;
+use LogicException;
 
 use Bootgly\ABI\Data\Language;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -24,6 +26,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 
 
 trait Raw
@@ -225,11 +228,12 @@ trait Raw
       }
 
       // @ Fast lane (typical case): plain buffered HTTP/1.1 response, no
-      //   stream/chunked/pre-encoded body, not a HEAD request. Content-Length
-      //   is derived from the body, so the cached bytes stay correct whenever
-      //   status line + header block + body all match.
+      //   stream/chunked/pre-encoded body or trailers, not a HEAD request.
+      //   Content-Length is derived from the body, so the cached bytes stay
+      //   correct whenever status line + header block + body all match.
       if (
          $this->stream === false && $this->chunked === false && $this->encoded === false
+         && $this->trailers === []
          && $Request->method !== 'HEAD' && $Request->protocol !== 'HTTP/1.0'
       ) {
          $Header->build();
@@ -272,6 +276,38 @@ trait Raw
          }
 
          return $wire;
+      }
+
+      // ? Buffered trailers over HTTP/1.x (non-HEAD): reject HTTP/1.0, bodyless
+      //   statuses (`< 200`, `204`, `304`, RFC 9112 §6.3), and incompatible
+      //   transfer modes (`stream`/`chunked`/`encoded`, R2-05) fail-closed;
+      //   otherwise validate and emit chunked transfer coding with trailing header section.
+      if ($this->trailers !== [] && $Request->method !== 'HEAD') {
+         if ($Request->protocol === 'HTTP/1.0') {
+            throw new LogicException('HTTP/1.0 responses do not support trailing header fields.');
+         }
+         if ($this->code < 200 || $this->code === 204 || $this->code === 304) {
+            throw new LogicException("Cannot send trailers for status {$this->code}.");
+         }
+         if ($this->stream || $this->chunked || $this->encoded) {
+            throw new LogicException(
+               'Buffered Response::$trailers cannot be combined with file uploads, chunked, or pre-encoded HTTP/1.1 responses.'
+            );
+         }
+         $trailerPairs = Writer::validate($this->trailers);
+         $Header->own('Content-Length');
+         $Header->own('Transfer-Encoding', 'chunked');
+         $Header->build();
+         $response ??= $this->response;
+         $raw = $Body->raw;
+         $chunkedBody = $raw === ''
+            ? "0\r\n"
+            : dechex(strlen($raw)) . "\r\n{$raw}\r\n0\r\n";
+         foreach ($trailerPairs as [$name, $value]) {
+            $chunkedBody .= "{$name}: {$value}\r\n";
+         }
+
+         return "{$response}\r\n{$Header->raw}\r\n\r\n{$chunkedBody}\r\n";
       }
 
       // @ Prepare

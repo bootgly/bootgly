@@ -1113,7 +1113,9 @@ return new Test(
          || ($probe['near_release']['pending'] ?? -1) !== 0
          || ($probe['over_list_bytes'] ?? 0) !== 16409
          || ($over['preface']['settings_acks'] ?? 0) !== 1
-         || ($over['goaways'][Errors::Compression->value] ?? 0) < 1
+         || ($over['headers'] ?? 0) < 1
+         || ($over['resets'][Errors::None->value] ?? 0) < 1
+         || ($over['goaways'] ?? []) !== []
          || ($probe['over_snapshot']['tagged_streams'] ?? -1) !== 0
       ) {
          Vars::$labels = ['H3 protocol boundary controls'];

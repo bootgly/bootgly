@@ -225,19 +225,17 @@ class Decompression implements Middleware
     */
    public function process (object $Request, object $Response, Closure $next): object
    {
-      if ($Request instanceof Request && $Request->Body->streamed) { // @phpstan-ignore instanceof.alwaysTrue (runtime accepts test doubles)
-         throw new LogicException(
-            'Decompression middleware cannot buffer a streamed HTTP/2 request; decode compression incrementally while reading $Request->Body->read().'
-         );
-      }
-
-      // ? Fast path — zero cost when Content-Encoding is absent
+      // ? Fast path — zero cost when Content-Encoding is absent (also lets
+      //   global Decompression middleware pass through `stream: true` routes
+      //   such as gRPC streams carrying no HTTP `Content-Encoding`)
       $contentEncoding = $this->read($Request);
       if ($contentEncoding === null) {
          return $next($Request, $Response);
       }
 
-      // @ Strictly parse RFC 9110 Content-Encoding coding chain
+      // @ Strictly parse RFC 9110 Content-Encoding coding chain BEFORE checking
+      //   streamed mode so invalid codings return 415 and `identity`-only chains
+      //   pass through cleanly on `stream: true` routes (e.g. gRPC).
       $codings = $this->parse($contentEncoding);
       if ($codings === null) {
          return $this->refuse($Response, 415);
@@ -251,13 +249,20 @@ class Decompression implements Middleware
          }
       }
 
-      $Body = $Request->Body;
       // ? Identity-only chains carry no compression work
       if ($hasCompression === false) {
          $Request->Header->remove('Content-Encoding');
 
          return $next($Request, $Response);
       }
+
+      if ($Request instanceof Request && $Request->Body->streamed) { // @phpstan-ignore instanceof.alwaysTrue (runtime accepts test doubles)
+         throw new LogicException(
+            'Decompression middleware cannot buffer a streamed HTTP/2 request; decode compression incrementally while reading $Request->Body->read().'
+         );
+      }
+
+      $Body = $Request->Body;
 
       // ? multipart/form-data streams straight to Decoder_Downloading before
       //   middlewares run — fail closed rather than forwarding undecoded bytes

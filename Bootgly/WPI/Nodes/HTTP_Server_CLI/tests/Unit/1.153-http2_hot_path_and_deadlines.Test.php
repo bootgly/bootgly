@@ -407,13 +407,29 @@ return new Test(
          $expMidSizeUpdate = $Expand(new HPACK, chr(0x80 | 2) . "\x20", PHP_INT_MAX);
          $expOverLimitSize = $Expand(new HPACK(64), $writeInt(65, 5, 0x20), PHP_INT_MAX);
          $expValidLeadSize = $Expand(new HPACK(64), $writeInt(32, 5, 0x20) . chr(0x80 | 2), PHP_INT_MAX);
-         $expOverMaxTotal = $Expand(new HPACK, chr(0x80 | 2), 41); // strlen(':method') + strlen('GET') + 32 = 42 > 41
-         $expExactMaxTotal = $Expand(new HPACK, chr(0x80 | 2), 42);
+         $HOverMax = new HPACK;
+         $expOverMaxTotal = $Expand($HOverMax, chr(0x80 | 2), 41); // strlen(':method') + strlen('GET') + 32 = 42 > 41
+         $HExactMax = new HPACK;
+         $expExactMaxTotal = $Expand($HExactMax, chr(0x80 | 2), 42);
+         // F1: expand() post-overflow incremental indexing still syncs dynamic table, and trailing invalid index returns null
+         $HPostOver = new HPACK;
+         $expPostOver = $Expand($HPostOver, "\x00\x05x-big" . chr(50) . str_repeat('p', 50) . "\x40\x09x-after-o\x02ok", 60);
+         $expPostOverFlag = $HPostOver->overflow;
+         $expPostSynced = $Expand($HPostOver, "\xbe", 1024);
+         $HOverErr = new HPACK;
+         $expOverErr = $Expand($HOverErr, chr(0x80 | 2) . "\x80", 41);
          $expandGuardsOk = $expMidSizeUpdate === null
             && $expOverLimitSize === null
             && $expValidLeadSize === [[':method', 'GET', 3]]
-            && $expOverMaxTotal === null
-            && $expExactMaxTotal === [[':method', 'GET', 3]];
+            && $expOverMaxTotal === []
+            && $HOverMax->overflow === true
+            && $expExactMaxTotal === [[':method', 'GET', 3]]
+            && $HExactMax->overflow === false
+            && $expPostOver === []
+            && $expPostOverFlag === true
+            && $expPostSynced === [['x-after-o', 'ok', -1]]
+            && $HPostOver->overflow === false
+            && $expOverErr === null;
 
          // R1-PERF-1 worst-case heap bound: 128 x "\x40\x00\x00" x 2 persistent heap < Decoder_HTTP2::estimate(4096) (58,880 B)
          $worstBlock = str_repeat("\x40\x00\x00", 128);

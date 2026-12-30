@@ -45,6 +45,9 @@ final class Bodies
    //   Caps per-connection memory while letting in-flight DATA/RST/trailers
    //   after an early answer (e.g. middleware 401) drain with zero churn.
    private const int EARLY_CAP = 256;
+   // ! Bounded FIFO set of stream IDs the server ended early via refusal,
+   //   reset, or expiry while a request body was still in flight (DEC-18).
+   private const int ENDED_TRAILERS_CAP = 64;
 
    // * Config
    /** Per-connection ceiling. */
@@ -74,6 +77,37 @@ final class Bodies
     * @var array<int, int>
     */
    private array $early = [];
+   /**
+    * Stream IDs the server refused, reset, or expired while a request body was
+    * still in flight (DEC-18). A late trailing `HEADERS(END_STREAM)` on one of
+    * these decodes HPACK, charges churn, and drops cleanly without GOAWAY.
+    *
+    * @var array<int, true>
+    */
+   private array $endedTrailers = [];
+   /**
+    * Highest client stream ID opened when `$incompleteAborts` first latched on
+    * a dispatched connection (DEC-16; `0` when unlatched). Only pre-latch
+    * active uploads (`$id <= $latchedPeak` with >= 4 KiB prior progress) may
+    * renew the connection idle lease; new rotating uploads (`> $latchedPeak`)
+    * stay blocked (H-HSC-20 / R13-H1).
+    */
+   public private(set) int $latchedPeak = 0;
+   /**
+    * Per-stream real DATA byte accumulators toward the 4 KiB renewal quantum
+    * (populated ONLY after the connection latches, for eligible pre-latch
+    * streams — zero overhead on healthy unlatched connections, R2-01/R2-03b).
+    *
+    * @var array<int, int>
+    */
+   private array $progress = [];
+   /**
+    * Frozen set of pre-latch streams that had already received >= 4 KiB of
+    * real DATA when `$latchedPeak` first latched (DEC-16, R1-05, R2-01).
+    *
+    * @var array<int, true>
+    */
+   private array $latchedProgressed = [];
 
 
    public function __construct (int $limit, int $worker)
@@ -204,7 +238,7 @@ final class Bodies
       }
 
       if ($end) {
-         unset($this->early[$stream]);
+         unset($this->early[$stream], $this->endedTrailers[$stream]);
       }
       else {
          $this->early[$stream] = $credit - $bytes;
@@ -235,11 +269,137 @@ final class Bodies
    }
 
    /**
-    * Drop all early-answered stream records on connection teardown.
+    * Record a stream ID ended early by server refusal, reset, or expiry while
+    * a request body was still coming (DEC-18), bounded to `ENDED_TRAILERS_CAP`.
+    */
+   public function track (int $stream): void
+   {
+      if ($stream <= 0) {
+         return;
+      }
+
+      if (
+         isSet($this->endedTrailers[$stream]) === false
+         && count($this->endedTrailers) >= self::ENDED_TRAILERS_CAP
+      ) {
+         unset($this->endedTrailers[array_key_first($this->endedTrailers)]);
+      }
+
+      $this->endedTrailers[$stream] = true;
+   }
+
+   /**
+    * Consume a server-ended-early stream ID once for a late trailing HEADERS
+    * frame (DEC-18).
+    */
+   public function consume (int $stream): bool
+   {
+      if (isSet($this->endedTrailers[$stream]) === false) {
+         return false;
+      }
+
+      unset($this->endedTrailers[$stream]);
+
+      // :
+      return true;
+   }
+
+   /**
+    * Read-only budget check for a single-packet inline buffered body that
+    * completes before allocating a `Stream` (D6 fast lane).
+    */
+   public function fit (int $bytes): bool
+   {
+      if ($bytes <= 0) {
+         return true;
+      }
+
+      $growth = Buffers::weigh($bytes);
+
+      return $bytes <= $this->limit - $this->retained
+         && ($this->parsed === 0 || $this->parsed + $this->footprint + $growth <= $this->limit * self::FOOTPRINT)
+         && $bytes <= $this->worker - self::$total
+         && WorkerBodies::fit($bytes);
+   }
+
+   /**
+    * Charge `$bytes` of real inbound DATA toward an eligible pre-latch stream's
+    * 4 KiB renewal quantum (DEC-16). Invoked ONLY when latched and eligible.
+    *
+    * @return bool `true` when another 4 KiB quantum completed, `false` otherwise.
+    */
+   public function advance (int $stream, int $bytes): bool
+   {
+      if ($bytes <= 0 || isSet($this->latchedProgressed[$stream]) === false) {
+         return false;
+      }
+
+      $next = ($this->progress[$stream] ?? 0) + $bytes;
+      if ($next < 4_096) {
+         $this->progress[$stream] = $next;
+
+         return false;
+      }
+
+      $this->progress[$stream] = 0;
+
+      // :
+      return true;
+   }
+
+   /**
+    * Whether stream `$stream` had already transferred >= 4 KiB of real DATA
+    * BEFORE the connection latched (DEC-16).
+    */
+   public function check (int $stream): bool
+   {
+      return isSet($this->latchedProgressed[$stream]);
+   }
+
+   /**
+    * Release per-stream progress tracking when stream `$stream` ends or closes.
+    */
+   public function drop (int $stream): void
+   {
+      if ($this->latchedPeak === 0 && $this->progress === [] && $this->latchedProgressed === []) {
+         return;
+      }
+
+      unset($this->progress[$stream], $this->latchedProgressed[$stream]);
+   }
+
+   /**
+    * Stamp (once, recording the pre-latch >= 4 KiB eligible streams) or clear
+    * the pre-refusal stream-ID high-water mark (DEC-16).
+    *
+    * @param array<int, true> $eligible
+    */
+   public function latch (int $peak, array $eligible = []): void
+   {
+      if ($peak <= 0) {
+         $this->latchedPeak = 0;
+         $this->latchedProgressed = [];
+         $this->progress = [];
+         return;
+      }
+
+      if ($this->latchedPeak === 0) {
+         $this->latchedPeak = $peak;
+         $this->latchedProgressed = $eligible;
+         $this->progress = [];
+      }
+   }
+
+   /**
+    * Drop all early-answered and per-stream tracking records on connection teardown.
     */
    public function clear (): void
    {
       $this->early = [];
+      $this->endedTrailers = [];
+      $this->latchedPeak = 0;
+      $this->progress = [];
+      $this->latchedProgressed = [];
       $this->late = 0;
    }
 

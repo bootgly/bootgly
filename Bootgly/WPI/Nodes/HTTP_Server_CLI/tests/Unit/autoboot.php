@@ -343,5 +343,7 @@ return new Suite(
       '1.168-warmup_response_persistence',
       // # 1.7.0 (RSRC-27, APP-2, RSRC-28): View::share() across live warm-up & HTTP/1.1+HTTP/2 defer() and in-place Resources rollback on warm-up abort
       '1.169-view_share_defer_and_resources_rollback',
+      // # 1.7.0 (Phase 6b): DEC-16 sibling upload survival, DEC-18 late trailers, per-stream gRPC tune(), buffered HTTP/2 trailers (D6), and Stream::end() Trailers-Only
+      '1.170-http2_phase6b_prerequisites',
    ]
 );

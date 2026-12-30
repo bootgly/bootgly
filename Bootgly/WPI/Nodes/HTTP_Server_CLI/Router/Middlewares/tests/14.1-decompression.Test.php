@@ -12,6 +12,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Reader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Decompression;
 
@@ -749,6 +750,68 @@ return new Test(
          ])
       )
          ->expect($HeadResponse->code === 200 && $HeadRequest->Header->get('Content-Encoding') === null)
+         ->to->be(true)
+         ->assert();
+
+      // @ Streamed HTTP/2 request without Content-Encoding or with `identity` passes
+      //   through cleanly, invalid coding returns 415, and real compression (`gzip`)
+      //   still throws LogicException (R1-09)
+      $StreamPassReq = $makeRequest(method: 'POST', headers: [['Content-Type', 'application/grpc']], body: '');
+      $StreamPassReq->Body->attach(new Reader(1_048_576));
+      $StreamPassRes = new Response;
+      $StreamNext = static fn (object $Req, object $Res): object => $Res(code: 200, body: 'streamed-ok');
+      $Default->process($StreamPassReq, $StreamPassRes, $StreamNext);
+
+      $StreamIdentReq = $makeRequest(
+         method: 'POST',
+         headers: [['Content-Type', 'application/grpc'], ['Content-Encoding', 'identity']],
+         body: ''
+      );
+      $StreamIdentReq->Body->attach(new Reader(1_048_576));
+      $StreamIdentRes = new Response;
+      $Default->process($StreamIdentReq, $StreamIdentRes, $StreamNext);
+
+      $StreamBadReq = $makeRequest(
+         method: 'POST',
+         headers: [['Content-Type', 'application/grpc'], ['Content-Encoding', 'br']],
+         body: ''
+      );
+      $StreamBadReq->Body->attach(new Reader(1_048_576));
+      $StreamBadRes = new Response;
+      $Default->process($StreamBadReq, $StreamBadRes, $StreamNext);
+
+      $StreamFailReq = $makeRequest(
+         method: 'POST',
+         headers: [['Content-Type', 'application/grpc'], ['Content-Encoding', 'gzip']],
+         body: ''
+      );
+      $StreamFailReq->Body->attach(new Reader(1_048_576));
+      $streamThrew = '';
+      try {
+         $Default->process($StreamFailReq, new Response, $StreamNext);
+      }
+      catch (LogicException $E) {
+         $streamThrew = $E->getMessage();
+      }
+      yield new Assertion(
+         description: 'Streamed request passes through without Content-Encoding and with identity, returns 415 on invalid coding, and throws LogicException on gzip',
+         fallback: json_encode([
+            'passCode' => $StreamPassRes->code,
+            'identCode' => $StreamIdentRes->code,
+            'identEnc' => $StreamIdentReq->Header->get('Content-Encoding'),
+            'badCode' => $StreamBadRes->code,
+            'failMsg' => $streamThrew,
+         ])
+      )
+         ->expect(
+            $StreamPassRes->code === 200
+            && $StreamPassRes->Body->raw === 'streamed-ok'
+            && $StreamIdentRes->code === 200
+            && $StreamIdentRes->Body->raw === 'streamed-ok'
+            && $StreamIdentReq->Header->get('Content-Encoding') === null
+            && $StreamBadRes->code === 415
+            && str_contains($streamThrew, 'Decompression')
+         )
          ->to->be(true)
          ->assert();
    })

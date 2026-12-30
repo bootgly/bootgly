@@ -21,6 +21,7 @@ use function trim;
 use InvalidArgumentException;
 use JsonException;
 use LogicException;
+use SensitiveParameter;
 
 use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
@@ -185,6 +186,84 @@ class Stream extends Resource
    }
 
    /**
+    * Commit a bodyless Trailers-Only response inside a live `Response::defer()`
+    * Fiber before `open()` has been called.
+    *
+    * On HTTP/2, folds `:status`, response headers (never `content-length`), and
+    * validated `$trailers` into a single `HEADERS(END_HEADERS | END_STREAM)`
+    * frame (RFC 9113 §8.1 / gRPC Trailers-Only) without incrementing
+    * `Response::$streams`. On HTTP/1.1, emits a chunked head plus
+    * `0\r\n<trailers>\r\n` (throws `LogicException` on HTTP/1.0).
+    *
+    * @param array<string, string|array<int, string>> $trailers Non-empty RFC-validated trailer fields.
+    * @param null|string $type Optional response `Content-Type` (`null` preserves any pre-set `Content-Type`).
+    * @param null|int $code Final HTTP status (`null` preserves `$Response->code`; must be `>= 200`, excluding `204` and `304`).
+    * @param array<string, string> $headers Extra response headers merged before committing.
+    *
+    * @throws InvalidArgumentException When `$trailers` is empty/malformed/forbidden, or `$type`/`$headers`/`$code` is invalid.
+    * @throws LogicException When called outside a live `Response::defer()` Fiber, after `open()`/`end()`/head commitment, with `204`/`304`, or on HTTP/1.0.
+    */
+   public function end (
+      #[SensitiveParameter]
+      array $trailers,
+      null|string $type = null,
+      null|int $code = null,
+      #[SensitiveParameter]
+      array $headers = []
+   ): void
+   {
+      if ($this->opened || $this->closed) {
+         throw new LogicException('Stream::end() cannot be called after Stream::open() or Stream::end().');
+      }
+
+      if ($trailers === []) {
+         throw new InvalidArgumentException('Stream::end() requires at least one trailer field.');
+      }
+      Writer::validate($trailers);
+
+      if ($type !== null && (trim($type, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $type) === 1)) {
+         throw new InvalidArgumentException(
+            'Stream::end() requires a valid non-empty Content-Type without control characters.'
+         );
+      }
+
+      $endHeaders = $headers;
+      foreach ($endHeaders as $name => $value) {
+         $key = (string) $name;
+         if ($key === '' || preg_match('/[^!#$%&\'*+\-.^_`|~0-9A-Za-z]/', $key) === 1) {
+            throw new InvalidArgumentException(
+               'Stream::end() requires valid RFC 9110 header field names without CR/LF or control characters.'
+            );
+         }
+         if (strcasecmp($key, 'Content-Type') === 0) {
+            $val = (string) $value;
+            if (trim($val, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $val) === 1) {
+               throw new InvalidArgumentException(
+                  'Stream::end() requires a valid non-empty Content-Type without control characters.'
+               );
+            }
+            if ($type !== null) {
+               unset($endHeaders[$name]);
+            }
+         }
+      }
+      if ($type !== null) {
+         $endHeaders = ['Content-Type' => $type] + $endHeaders;
+      }
+
+      $Response = $this->Response ?? $this->resolve(); // @phpstan-ignore nullCoalesce.initializedProperty
+      $Writer = $Response->finish(
+         trailers: $trailers,
+         code: $code,
+         headers: $endHeaders,
+      );
+
+      $this->Writer = $Writer;
+      $this->opened = true;
+      $this->closed = true;
+   }
+
+   /**
     * Write one raw chunk to the open response stream, parking the deferred
     * Fiber when pending output reaches `$watermark`.
     *
@@ -263,7 +342,10 @@ class Stream extends Resource
     * @throws InvalidArgumentException When any trailer field is malformed or forbidden.
     * @throws LogicException When trailers are supplied before `open()` or on an HTTP/1.0 response.
     */
-   public function close (array $trailers = []): void
+   public function close (
+      #[SensitiveParameter]
+      array $trailers = []
+   ): void
    {
       if ($this->Writer === null) {
          if ($trailers !== []) {

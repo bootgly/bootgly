@@ -66,5 +66,44 @@ return new Test(
          ->expect(substr(Frame::pack(HTTP2::FRAME_DATA, 0, 1, str_repeat('a', 16384)), 0, 3))
          ->to->be("\x00\x40\x00")
          ->assert();
+
+      // @ H2-1 (BUGS): 24-bit maximum boundary (16,777,215 passes; 16,777,216 throws)
+      $maxFrame = Frame::pack(HTTP2::FRAME_DATA, 0, 1, str_repeat('x', 16777215));
+      yield new Assertion(
+         description: 'Length 16777215 (2^24-1) packs cleanly with 0xffffff length prefix',
+      )
+         ->expect([substr($maxFrame, 0, 3), strlen($maxFrame)])
+         ->to->be(["\xff\xff\xff", 16777224])
+         ->assert();
+      unset($maxFrame);
+
+      $overThrew = false;
+      try {
+         Frame::pack(HTTP2::FRAME_DATA, 0, 1, str_repeat('x', 16777216));
+      }
+      catch (InvalidArgumentException) {
+         $overThrew = true;
+      }
+      yield new Assertion(
+         description: 'Length 16777216 (2^24) throws InvalidArgumentException (RFC 9113 §4.1)',
+      )
+         ->expect($overThrew)
+         ->to->be(true)
+         ->assert();
+
+      // @ H2-2 (COMPLIANCE): bit 31 (reserved bit) MUST remain unset on the wire
+      yield new Assertion(
+         description: 'Stream id 2147483649 (0x80000001) clears bit 31 → 00000001',
+      )
+         ->expect(bin2hex(substr(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 2147483649, "\x82"), 5, 4)))
+         ->to->be('00000001')
+         ->assert();
+
+      yield new Assertion(
+         description: 'Stream id 4294967295 (0xffffffff) clears bit 31 → 7fffffff',
+      )
+         ->expect(bin2hex(substr(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 4294967295, "\x82"), 5, 4)))
+         ->to->be('7fffffff')
+         ->assert();
    })
 );

@@ -104,8 +104,15 @@ final class Session
       . "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F"
       . "\x7F";
 
+   /** Maximum CONTINUATION frames accepted per header block (CVE-2024-27316 / H-HCLI-10). */
+   private const int MAX_CONTINUATIONS = 64;
+
    // * Config
-   /** Local cap on concurrent locally-initiated streams (mirror of the server engine). */
+   /**
+    * Local cap on concurrent locally-initiated streams (mirror of the server engine).
+    *
+    * @var int<0, 4294967295>
+    */
    public static int $streams = 128;
    /** Advertised + enforced SETTINGS_MAX_HEADER_LIST_SIZE. */
    public static int $list = 16384;
@@ -194,7 +201,7 @@ final class Session
    private array $uploading = [];
    /** Spare stream capacity (pool protocol-awareness hook). */
    public int $capacity {
-      get => ($this->closing || $this->error !== null)
+      get => ($this->closing || $this->error !== null || $this->next > 0x7fffffff)
          ? 0
          : max(0, min(self::$streams, $this->Remote->streams) - $this->opened);
    }
@@ -210,6 +217,8 @@ final class Session
    // # Header block continuation
    /** Stream id awaiting CONTINUATION frames (0 = none). */
    private int $expected = 0;
+   /** CONTINUATION frames accumulated for the current header block. */
+   private int $continuations = 0;
    /** Accumulated header block fragments. */
    #[Secret]
    private string $fragments = '';
@@ -331,6 +340,11 @@ final class Session
       // ? Peer header-list cap (RFC 9113 §10.5.1) — local failure, nothing
       //   is sent and no stream id is spent
       if ($size > $this->Remote->list) {
+         return 0;
+      }
+
+      // ? RFC 9113 §5.1.1: 31-bit stream identifier space exhausted
+      if ($this->next > 0x7fffffff) {
          return 0;
       }
 
@@ -824,6 +838,7 @@ final class Session
                }
 
                // !
+               $this->continuations = 0;
                $this->ending = ($flags & HTTP2::FLAG_END_STREAM) !== 0;
 
                // ?: Block complete in one frame?
@@ -847,12 +862,18 @@ final class Session
                // @ Await CONTINUATION frames
                $this->expected = $stream;
                $this->fragments = $data;
+               $this->continuations = 0;
                break;
 
             case HTTP2::FRAME_CONTINUATION:
                // ? Stray CONTINUATION (no block in progress)
                if ($this->expected === 0) {
                   return $this->fail(Errors::Protocol);
+               }
+
+               // ? Per-block CONTINUATION frame count cap (CVE-2024-27316 / H-HCLI-10)
+               if (++$this->continuations > self::MAX_CONTINUATIONS) {
+                  return $this->fail(Errors::EnhanceYourCalm, 'Too Many Continuation Frames');
                }
 
                // ? Charge full raw CONTINUATION frame (9-octet header + compressed HPACK fragment)
@@ -872,6 +893,7 @@ final class Session
                // ?: Block complete?
                if (($flags & HTTP2::FLAG_END_HEADERS) !== 0) {
                   $this->expected = 0;
+                  $this->continuations = 0;
                   $block = $this->fragments;
                   $this->fragments = '';
                   if ($this->resolve($stream, $block) === false) {
@@ -1320,6 +1342,14 @@ final class Session
          return true;
       }
 
+      // ? Advisory decoded header-list cap exceeded (SETTINGS_MAX_HEADER_LIST_SIZE,
+      //   RFC 9113 §10.5.1): HPACK kept the dynamic table synchronized; reset
+      //   ONLY this stream so healthy sibling streams survive on the connection.
+      if ($this->HPACK->overflow) {
+         $this->reset($stream, Errors::Cancel, 'Response Headers Too Large');
+         return true;
+      }
+
       // ?: Trailers — HEADERS on an already-headed stream (RFC 9113 §8.1)
       if ($Stream->headed) {
          // ? Already received END_STREAM, or trailers without END_STREAM
@@ -1704,6 +1734,7 @@ final class Session
       $this->closing = true;
       $this->buffer = '';
       $this->expected = 0;
+      $this->continuations = 0;
       $this->fragments = '';
       $this->updated = [];
       $this->credited = [];

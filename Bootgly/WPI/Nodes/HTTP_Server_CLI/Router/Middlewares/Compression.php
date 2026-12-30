@@ -15,7 +15,12 @@ use function function_exists;
 use function gzdeflate;
 use function gzencode;
 use function str_contains;
+use function str_starts_with;
 use function strlen;
+use function strpos;
+use function strtolower;
+use function substr;
+use function trim;
 use Closure;
 
 use Bootgly\API\Workables\Server\Middleware;
@@ -103,9 +108,18 @@ class Compression implements Middleware, Sealing
          return;
       }
 
-      // ? Check body size meets minimum
+      // ? Check body size meets minimum BEFORE inspecting Content-Type so small
+      //   responses stay on the zero-overhead fast path.
       $body = $Response->Body->raw;
       if (strlen($body) < $this->minSize) {
+         return;
+      }
+
+      // ? Never apply HTTP transport compression to gRPC frames — gRPC manages
+      //   per-message compression inside its own 5-byte LPM framing (`grpc-encoding`)
+      //   and rejects HTTP `Content-Encoding` / must not receive `Vary: Accept-Encoding`.
+      //   Outlined so small-body fast returns allocate zero extra CV slots.
+      if (self::exclude($Response)) {
          return;
       }
 
@@ -133,5 +147,26 @@ class Compression implements Middleware, Sealing
             $Response->Header->set('Content-Encoding', 'deflate');
          }
       }
+   }
+
+   /**
+    * Whether `$Response` carries a gRPC media type (`application/grpc` or
+    * `application/grpc+*`, stripping optional `; params` and RFC 9110 OWS)
+    * that must bypass HTTP transport compression and `Vary: Accept-Encoding`.
+    *
+    * @param Response $Response
+    */
+   private static function exclude (object $Response): bool
+   {
+      $rawType = (string) $Response->Header->get('Content-Type');
+      if ($rawType === '') {
+         return false;
+      }
+
+      $semi = strpos($rawType, ';');
+      $media = strtolower(trim($semi === false ? $rawType : substr($rawType, 0, $semi), " \t"));
+
+      // :
+      return $media === 'application/grpc' || str_starts_with($media, 'application/grpc+');
    }
 }

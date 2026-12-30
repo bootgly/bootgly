@@ -1576,6 +1576,7 @@ class SSE extends Resource implements Disconnecting
             }
             $H2->Bodies->remember($stream, $supply, $H2->supply);
             $H2->Bodies->expect($supply, $H2->supply);
+            $H2->Bodies->drop($stream);
             $H2->watch();
          },
          null,

@@ -1463,8 +1463,26 @@ return new Test(
 
             if ($Req->URI === '/mw-other') {
                $Next = static fn (object $R, object $S): object => $S(code: 200, body: 'passed');
+               // Decompression passes through stream: true when Content-Encoding is absent
+               $Decomp = new Decompression;
+               $rDecomp = $Decomp->process($Req, $Res, $Next);
+               $mwChecks['decompression_passthrough'] = ($rDecomp instanceof Response && $rDecomp->code === 200)
+                  ? 'ok'
+                  : 'fail';
+               // Decompression STILL throws LogicException on stream: true WITH Content-Encoding
+               $Req->Header->append('Content-Encoding', 'gzip');
+               try {
+                  $Decomp->process($Req, $Res, $Next);
+                  $mwChecks['decompression'] = 'no-throw';
+               }
+               catch (LogicException $E) {
+                  $mwChecks['decompression'] = str_contains($E->getMessage(), 'Decompression')
+                     ? 'threw-named'
+                     : $E->getMessage();
+               }
+               $Req->Header->remove('Content-Encoding');
+
                foreach ([
-                  'decompression' => new Decompression,
                   'csrf' => new CSRF,
                   'validator_fields' => new Validator([], Sources::Fields),
                   'validator_files' => new Validator([], Sources::Files),
@@ -1475,7 +1493,6 @@ return new Test(
                   }
                   catch (LogicException $E) {
                      $mwChecks[$name] = str_contains($E->getMessage(), match ($name) {
-                        'decompression' => 'Decompression',
                         'csrf' => 'CSRF',
                         default => 'Validator',
                      }) ? 'threw-named' : $E->getMessage();
@@ -1565,6 +1582,7 @@ return new Test(
                   'read_sync' => LogicException::class,
                ],
                'mw' => [
+                  'decompression_passthrough' => 'ok',
                   'decompression' => 'threw-named',
                   'csrf' => 'threw-named',
                   'validator_fields' => 'threw-named',

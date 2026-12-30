@@ -320,5 +320,8 @@ return new Suites(
       // # 1.7.0: ABI/Data/Protobuf — pure-PHP proto3 wire codec + message model
       //   (appended last to keep every suite index above stable)
       'Bootgly/ABI/Data/Protobuf/',
+      // # 1.7.0: API/RPC/GRPC — transport-independent gRPC protocol core
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/API/RPC/GRPC/tests/',
    ]
 );

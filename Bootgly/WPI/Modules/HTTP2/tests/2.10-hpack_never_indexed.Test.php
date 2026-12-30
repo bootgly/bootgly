@@ -104,16 +104,16 @@ return new Test(
       $block = hex2bin('100870617373776f726406736563726574');
       $HPACK = new HPACK;
       yield new Assertion(
-         description: 'password: secret (8 + 6 + 32 = 46 octets) over a 45-octet cap → null',
+         description: 'password: secret (8 + 6 + 32 = 46 octets) over a 45-octet cap → [] + overflow=true',
       )
-         ->expect($HPACK->decode($block, 45))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode($block, 45), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
       yield new Assertion(
-         description: '...at a 46-octet cap (the cap itself is allowed) → decoded',
+         description: '...at a 46-octet cap (the cap itself is allowed) → decoded + overflow=false',
       )
-         ->expect($HPACK->decode($block, 46))
-         ->to->be([['password', 'secret']])
+         ->expect([$HPACK->decode($block, 46), $HPACK->overflow])
+         ->to->be([[['password', 'secret']], false])
          ->assert();
 
       // # :method GET (indexed, 7 + 3 + 32 = 42) then password: secret (46) = 88
@@ -124,10 +124,10 @@ return new Test(
          ->to->be([[':method', 'GET'], ['password', 'secret']])
          ->assert();
       yield new Assertion(
-         description: '...at an 87-octet cap → null (each field fits alone; their sum does not)',
+         description: '...at an 87-octet cap → [] + overflow=true (each field fits alone; their sum does not)',
       )
-         ->expect($HPACK->decode("\x82{$block}", 87))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode("\x82{$block}", 87), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
 
       // @ The other literal kinds count too: x: 1 with incremental indexing
@@ -142,10 +142,10 @@ return new Test(
          ->assert();
       $HPACK = new HPACK;
       yield new Assertion(
-         description: '...at a 67-octet cap → null (both literals count)',
+         description: '...at a 67-octet cap → [] + overflow=true (both literals count)',
       )
-         ->expect($HPACK->decode("\x40\x01x\x011\x00\x01y\x012", 67))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode("\x40\x01x\x011\x00\x01y\x012", 67), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
 
       // @ A name fetched from a table and a Huffman-coded value count at their
@@ -163,10 +163,10 @@ return new Test(
          ->assert();
       $HPACK = new HPACK;
       yield new Assertion(
-         description: '...at a 56-octet cap → null (the decoded lengths count)',
+         description: '...at a 56-octet cap → [] + overflow=true (the decoded lengths count)',
       )
-         ->expect($HPACK->decode($block, 56))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode($block, 56), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
 
       // # The same field never indexed (118c…): its table name and Huffman
@@ -180,10 +180,10 @@ return new Test(
          ->to->be([[':authority', 'www.example.com']])
          ->assert();
       yield new Assertion(
-         description: '...at a 56-octet cap → null (the decoded lengths count)',
+         description: '...at a 56-octet cap → [] + overflow=true (the decoded lengths count)',
       )
-         ->expect($HPACK->decode($block, 56))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode($block, 56), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
 
       // # A Huffman-coded name counts decoded too: C.4.3's custom-key (8 wire
@@ -198,10 +198,10 @@ return new Test(
          ->to->be([['custom-key', 'custom-value']])
          ->assert();
       yield new Assertion(
-         description: '...at a 53-octet cap → null (the decoded lengths count)',
+         description: '...at a 53-octet cap → [] + overflow=true (the decoded lengths count)',
       )
-         ->expect($HPACK->decode($block, 53))
-         ->to->be(Type::Null)
+         ->expect([$HPACK->decode($block, 53), $HPACK->overflow])
+         ->to->be([[], true])
          ->assert();
    })
 );

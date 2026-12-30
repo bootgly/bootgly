@@ -66,8 +66,24 @@ final class Stream implements Lifetime
    //   outbound backlog drains cleanly (`Response\Writer::close($trailers)`)
    public null|string $trailers = null;
    // @ Monotonic NS idle deadline for an opt-in streamed request body (requires
-   //   >= 16 KiB real DATA progress to refresh; 0 when unused or paused on 0 supply)
+   //   >= 16 KiB real DATA progress to refresh by default; 0 when unused or paused on 0 supply)
    public int $idleDeadline = 0;
+   // @ Optional per-stream wall-time override in seconds (`null` = server default, `0` = disabled);
+   //   get-only virtual hook reading `$Reader` (canonical setter: `Body::tune()` / `Reader::tune()`),
+   //   preserving Stream's exact 29 backed instance slots (+0 B/stream on ordinary HTTP).
+   public null|int $wallTimeout {
+      get => $this->Reader?->wallTimeout;
+   }
+   // @ Optional per-stream idle-time override in seconds (`null` = server default, `0` = disabled)
+   public null|int $idleTimeout {
+      get => $this->Reader?->idleTimeout;
+   }
+   // @ Optional per-stream idle progress quantum in bytes (`null` = default 16 KiB)
+   public null|int $idleQuantum {
+      get => $this->Reader !== null && $this->Reader->idleQuantum !== Reader::IDLE_QUANTUM
+         ? $this->Reader->idleQuantum
+         : null;
+   }
 
    // * Metadata
    public readonly int $id;
@@ -176,6 +192,9 @@ final class Stream implements Lifetime
       if ($this->idleDeadline !== 0) {
          $this->idleDeadline = 0;
       }
+      if ($this->Bodies->latchedPeak !== 0) {
+         $this->Bodies->drop($this->id);
+      }
 
       // @ Close any attached streamed request body reader before ownership
       //   cancellation so queued body bytes are released back to `$Bodies`
@@ -274,6 +293,12 @@ final class Stream implements Lifetime
    public function measure (): int
    {
       $bytes = Buffers::weigh(strlen($this->backlog));
+      if ($this->trailers !== null) {
+         $trailerBytes = Buffers::weigh(strlen($this->trailers));
+         $bytes = $trailerBytes > PHP_INT_MAX - $bytes
+            ? PHP_INT_MAX
+            : $bytes + $trailerBytes;
+      }
 
       foreach ($this->chunks as $index => $segment) {
          if ($index < $this->chunk || ! is_string($segment['data'] ?? null)) {

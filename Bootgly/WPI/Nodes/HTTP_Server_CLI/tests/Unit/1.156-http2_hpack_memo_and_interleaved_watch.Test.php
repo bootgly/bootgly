@@ -1461,14 +1461,17 @@ return new Test(
             && $rstEnc === Errors::Protocol->value;
          $Conn3d->encrypted = false;
 
-         // (iv) Decoder_HTTP2::$list lowered below $memo[9] -> GOAWAY(COMPRESSION_ERROR)
+         // (iv) Decoder_HTTP2::$list lowered below $memo[9] -> 431 on stream 11, connection survives (H2-1 / RFC 9113 §10.5.1)
          Decoder_HTTP2::$list = max(1, $hotListSize - 1);
+         $H23d->outbox = '';
          $stList = $H23d->decode($Conn3d, $headersFrame(11, 'POST', '/hot-cfg', [['content-length', '100']], false), strlen($headersFrame(11, 'POST', '/hot-cfg', [['content-length', '100']], false)));
          Decoder_HTTP2::$list = 16_384;
          $wireList = $drain($Peer3d);
-         $dynListOk = $stList === States::Rejected
-            && $Conn3d->rejected === true
-            && str_contains($wireList, pack('N', Errors::Compression->value));
+         [$framesList] = $parseFrames($wireList);
+         $listHead = (new HPACK(4096))->decode($framesList[0]['payload'] ?? '', 16_384) ?? [];
+         $dynListOk = $stList === States::Incomplete
+            && $Conn3d->rejected === false
+            && ($listHead[0] ?? null) === [':status', '431'];
          $H23d->disconnect();
 
          // (v) Valid POST CL:5 (!ES) + DATA(ES) warmed 2x, then invalid POST CL:5 (ES) same block

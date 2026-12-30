@@ -99,13 +99,15 @@ return new Test(
       $Response->Header->Cookies->append(new Cookie('PHPSID', $wired));
       $length = null;
       $wire = $Response->encode($Connection, $length);
+      $trailerSecret = 'trailer-secret-token-1.84';
+      $Response->trailers = ['x-token-bin' => $trailerSecret];
 
       // ! The holders, what each must mask and what each must still show
       $Holders = [
          'Response\Raw\Header' => [$Header, [$field, $prepared, $preset, $session], ['visible-response-field-1.84']],
          'Response\Raw\Header\Cookies' => [$Header->Cookies, [$field, $prepared, $preset, $session], ['visible-response-field-1.84']],
          'Header\Cookie' => [$Cookie, [$value], ['PHPSID']],
-         'Response' => [$Response, [$wired], ['visible-response-field-1.84']],
+         'Response' => [$Response, [$wired, $trailerSecret], ['visible-response-field-1.84']],
       ];
 
       // @@ Every holder through every channel
@@ -158,7 +160,7 @@ return new Test(
          ]],
          Cookies::class => [$Header->Cookies, ['cookies']],
          Cookie::class => [$Cookie, ['value']],
-         Response::class => [$Response, ['wire', 'wireHeader']],
+         Response::class => [$Response, ['trailers', 'wire', 'wireHeader']],
       ];
       $wrong = [];
       foreach ($Expected as $class => [$Object, $properties]) {

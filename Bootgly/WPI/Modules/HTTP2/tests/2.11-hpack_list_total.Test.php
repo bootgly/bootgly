@@ -100,14 +100,56 @@ return new Test(
          ->to->be([[[':path', '/']], 38])
          ->assert();
 
-      // @ The total is the one the cap measures: a cap equal to it decodes,
-      //   one octet less refuses
+      // @ The total is the one the cap measures: a cap equal to it decodes;
+      //   one octet less signals `$overflow = true`, returns `[]`, and STILL
+      //   keeps the dynamic table synchronized for subsequent blocks (COMPLIANCE H2-1)
       $block = hex2bin('828684418cf1e3c2e5f23a6ba0ab90f4ff');
+      $Fit = new HPACK;
+      $Over = new HPACK;
+      $fitFields = $Fit->decode($block, 180);
+      $overFields = $Over->decode($block, 179);
+      $overFlag = $Over->overflow;
+      $overTotal = $Over->total;
+      // ! Index 62 was inserted by the overflowed block (C.4.1 incremental indexing)
+      $syncedFields = $Over->decode("\xbe", 1024);
+      $syncedFlag = $Over->overflow;
+      // ! Genuine HPACK error AFTER overflow still returns null (never disguised as overflow)
+      $Corrupt = new HPACK;
+      $corruptResult = $Corrupt->decode("{$block}\x80", 100);
+      // ! Incremental indexing appearing STRICTLY AFTER the overflow threshold MUST
+      //   still mutate the dynamic table (proves decoding did not stop early)
+      $PostOver = new HPACK;
+      $postOverBlock = "\x00\x06x-huge" . chr(60) . str_repeat('z', 60) . "\x40\x0ax-post-cap\x03yes";
+      $postOverFields = $PostOver->decode($postOverBlock, 80); // first field = 6 + 60 + 32 = 98 > 80!
+      $postOverFlag = $PostOver->overflow;
+      $postOverSynced = $PostOver->decode("\xbe", 1024);
       yield new Assertion(
-         description: 'C.4.1 at a 180-octet cap → decoded; at 179 → null',
+         description: 'C.4.1 at 180 → decoded; at 179 → [] + overflow=true + dynamic table synced; post-overflow indexing still syncs; trailing bad index → null',
       )
-         ->expect([new HPACK()->decode($block, 180) !== null, new HPACK()->decode($block, 179)])
-         ->to->be([true, null])
+         ->expect([
+            $fitFields !== null && $Fit->overflow === false,
+            $overFields,
+            $overFlag,
+            $overTotal,
+            $syncedFields,
+            $syncedFlag,
+            $corruptResult,
+            $postOverFields,
+            $postOverFlag,
+            $postOverSynced,
+         ])
+         ->to->be([
+            true,
+            [],
+            true,
+            180,
+            [[':authority', 'www.example.com']],
+            false,
+            null,
+            [],
+            true,
+            [['x-post-cap', 'yes']],
+         ])
          ->assert();
    })
 );

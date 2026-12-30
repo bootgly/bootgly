@@ -236,14 +236,14 @@ return new Test(
       yield new Assertion(
          description: 'A memo answer never bypasses the header-list cap (5 + 6 + 32 = 43 octets over a 42-octet cap)',
       )
-         ->expect($First->decode($block, 42))
-         ->to->be(Type::Null)
+         ->expect([$First->decode($block, 42), $First->overflow])
+         ->to->be([[], true])
          ->assert();
       yield new Assertion(
          description: 'The same memo answer fits a 43-octet cap',
       )
-         ->expect($First->decode($block, 43))
-         ->to->be([[':path', 'POISON']])
+         ->expect([$First->decode($block, 43), $First->overflow])
+         ->to->be([[[':path', 'POISON']], false])
          ->assert();
    })
 );

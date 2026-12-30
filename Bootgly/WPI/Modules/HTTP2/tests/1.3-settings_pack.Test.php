@@ -58,5 +58,27 @@ return new Test(
          ->expect([$Mirror->table, $Mirror->streams, $Mirror->window, $Mirror->list])
          ->to->be([0, 128, 1048576, 16384])
          ->assert();
+
+      // @ H2-2 (BUGS): `list` clamps outside uint32 instead of wrapping mod 2^32
+      $OverList = new Settings;
+      $OverList->list = 4294967296;
+      $NegList = new Settings;
+      $NegList->list = -5;
+      $Unlimited = new Settings;
+      $Unlimited->list = PHP_INT_MAX;
+      yield new Assertion(
+         description: 'list > 2^32-1 clamps to 4294967295, negative clamps to 0, PHP_INT_MAX stays omitted',
+      )
+         ->expect([
+            $OverList->pack(),
+            $NegList->pack(),
+            $Unlimited->pack(),
+         ])
+         ->to->be([
+            pack('nN', HTTP2::SETTINGS_MAX_HEADER_LIST_SIZE, 4294967295),
+            pack('nN', HTTP2::SETTINGS_MAX_HEADER_LIST_SIZE, 0),
+            '',
+         ])
+         ->assert();
    })
 );

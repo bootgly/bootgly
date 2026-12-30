@@ -15,6 +15,7 @@ use function max;
 use function strlen;
 use Closure;
 use Fiber;
+use InvalidArgumentException;
 use LogicException;
 use Throwable;
 use WeakReference;
@@ -55,6 +56,12 @@ final class Reader
    public private(set) int $maxBytes;
 
    // * Data
+   /** Optional per-stream wall-time override in seconds (`null` = server default, `0` = disabled). */
+   public private(set) null|int $wallTimeout = null;
+   /** Optional per-stream idle-time override in seconds (`null` = server default, `0` = disabled). */
+   public private(set) null|int $idleTimeout = null;
+   /** Real decoded octets required to refresh the streamed idle deadline. */
+   public private(set) int $idleQuantum = self::IDLE_QUANTUM;
    /**
     * Validated trailing header fields received with `END_STREAM`, available
     * once EOF is reached.
@@ -91,6 +98,8 @@ final class Reader
    private null|Closure $Release;
    /** @var null|Closure(Delay): bool Parks current deferred Fiber through `Response`. */
    private null|Closure $Park;
+   /** @var null|Closure(null|int, null|int, null|int): void Applies per-stream wall/idle timeout overrides on `Decoder_HTTP2\Stream`. */
+   private null|Closure $Tune;
    /** @var null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> */
    private null|WeakReference $Fiber = null;
    private null|Cancellation $Lease = null;
@@ -124,6 +133,7 @@ final class Reader
     * @param null|Closure(int): void $Replenish
     * @param null|Closure(int, int): void $Release
     * @param null|Closure(Delay): bool $Park
+    * @param null|Closure(null|int, null|int, null|int): void $Tune
     */
    public function __construct (
       int $maxBytes,
@@ -131,6 +141,7 @@ final class Reader
       null|Closure $Release = null,
       null|Closure $Park = null,
       bool $ended = false,
+      null|Closure $Tune = null,
    )
    {
       // * Config
@@ -141,6 +152,60 @@ final class Reader
       $this->Release = $Release;
       $this->Park = $Park;
       $this->ended = $ended;
+      $this->Tune = $Tune;
+   }
+
+   /**
+    * Tune per-stream inbound request-body timeouts and idle progress quantum
+    * on an opted-in stream (e.g. long-lived gRPC bidi/client streams).
+    *
+    * Passing `0` for `$wallTimeout` or `$idleTimeout` disables that timeout on
+    * this stream only (leaving ordinary HTTP defaults untouched everywhere else).
+    * Passing `$idleQuantum = 1` refreshes the idle deadline on every non-empty
+    * DATA chunk instead of the default `IDLE_QUANTUM` (16 KiB).
+    *
+    * @throws InvalidArgumentException When any timeout is negative or `$idleQuantum < 1`.
+    */
+   public function tune (
+      null|int $wallTimeout = null,
+      null|int $idleTimeout = null,
+      null|int $idleQuantum = null
+   ): void
+   {
+      if ($wallTimeout !== null && $wallTimeout < 0) {
+         throw new InvalidArgumentException(
+            'Reader::tune() requires a non-negative wallTimeout in seconds.'
+         );
+      }
+      if ($idleTimeout !== null && $idleTimeout < 0) {
+         throw new InvalidArgumentException(
+            'Reader::tune() requires a non-negative idleTimeout in seconds.'
+         );
+      }
+      if ($idleQuantum !== null && $idleQuantum < 1) {
+         throw new InvalidArgumentException(
+            'Reader::tune() requires a positive idleQuantum in bytes.'
+         );
+      }
+
+      if ($wallTimeout !== null) {
+         $this->wallTimeout = $wallTimeout;
+      }
+      if ($idleTimeout !== null) {
+         $this->idleTimeout = $idleTimeout;
+      }
+      if ($idleQuantum !== null) {
+         $this->idleQuantum = $idleQuantum;
+      }
+
+      if (
+         $this->Tune !== null
+         && $this->closed === false
+         && $this->ended === false
+         && $this->Failure === null
+      ) {
+         ($this->Tune)($wallTimeout, $idleTimeout, $idleQuantum);
+      }
    }
 
    /**
@@ -202,7 +267,7 @@ final class Reader
       $quantumHit = false;
       if ($bytes > 0) {
          $this->idleProgress += $bytes;
-         if ($this->idleProgress >= self::IDLE_QUANTUM) {
+         if ($this->idleProgress >= $this->idleQuantum) {
             $this->idleProgress = 0;
             $quantumHit = true;
          }
@@ -230,6 +295,7 @@ final class Reader
       $this->trailers = $trailers;
       $this->ended = true;
       $this->Replenish = null;
+      $this->Tune = null;
 
       $this->wake();
    }
@@ -247,6 +313,7 @@ final class Reader
       $this->closed = true;
       $this->drain();
       $this->Replenish = null;
+      $this->Tune = null;
       $this->wake();
 
       // :
@@ -394,6 +461,7 @@ final class Reader
          && $this->Replenish === null
          && $this->Release === null
          && $this->Park === null
+         && $this->Tune === null
          && $this->Fiber === null
       ) {
          return;
@@ -405,6 +473,7 @@ final class Reader
       $this->Replenish = null;
       $this->Release = null;
       $this->Park = null;
+      $this->Tune = null;
       $this->Fiber = null;
       $this->Lease = null;
       $this->awaiting = false;

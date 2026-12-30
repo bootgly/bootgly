@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Modules\HTTP2;
 
 
+use const PHP_INT_MAX;
 use function chr;
 use function count;
 use function ord;
@@ -199,6 +200,11 @@ class HPACK
    private const int CLASS_SCHEME = 4;
    private const int CLASS_PATH = 5;
    private const int CLASS_AUTHORITY = 6;
+   // @ Bit 62 of `$generation` carries the advisory header-list overflow flag
+   //   (keeps `HPACK` at 11 backed slots / 256 B Zend MM bin; bits 0..61 hold
+   //   the monotonic dynamic-table mutation counter).
+   private const int FLAG_OVERFLOW = 1 << 62;
+   private const int GENERATION_MASK = (1 << 62) - 1;
    // @ Lowercase HTTP token chars allowed in HTTP/2 regular field names (RFC 9113 §8.2.1)
    private const string FIELD_NAME = "!#$%&'*+-.0123456789^_`abcdefghijklmnopqrstuvwxyz|~";
    // @ RFC field values allow HTAB; every other C0 control and DEL is invalid
@@ -229,6 +235,8 @@ class HPACK
       'dnt' => true,
       'expect' => true,
       'from' => true,
+      'grpc-accept-encoding' => true,
+      'grpc-encoding' => true,
       'host' => true,
       'if-match' => true,
       'if-modified-since' => true,
@@ -348,6 +356,16 @@ class HPACK
     * `$max` caps. Meaningful only after a non-`null` return.
     */
    public private(set) int $total;
+   /**
+    * Whether the last decoded block exceeded the advisory `$max` cap
+    * (`SETTINGS_MAX_HEADER_LIST_SIZE`). Reset at the start of every call; when
+    * `true`, the block was still decoded to the end so the dynamic table stays
+    * synchronized with the peer and `[]` was returned (`null` is reserved for
+    * genuine HPACK compression errors, RFC 9113 §7 / §10.5.1).
+    */
+   public bool $overflow {
+      get => ($this->generation & self::FLAG_OVERFLOW) !== 0;
+   }
    // # Current effective maximum (≤ $limit; peer can lower it in-block)
    protected int $maximum;
    // # Current table octet size (entry sizes include the 32-octet overhead)
@@ -405,6 +423,10 @@ class HPACK
     */
    public function decode (string $block, int $max): null|array
    {
+      if ($this->generation >= self::FLAG_OVERFLOW) {
+         $this->generation &= self::GENERATION_MASK;
+      }
+
       // ! Single-table invariant: migrate classified entries back to `$dynamic`
       if ($this->classified !== []) {
          foreach ($this->classified as $id => [$n, $v]) {
@@ -505,10 +527,18 @@ class HPACK
             continue;
          }
 
-         // ? Enforce the decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE)
+         // ? Enforce the advisory decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE):
+         //   once crossed, stop retaining fields (preventing HPACK bomb allocation)
+         //   while continuing to decode to the end so incremental indexing keeps the
+         //   dynamic table synchronized with the peer (RFC 9113 §10.5.1).
          $total += strlen($entry[0]) + strlen($entry[1]) + 32;
          if ($total > $max) {
-            return null;
+            $begun = true;
+            $fields = [];
+            if ($total > PHP_INT_MAX - 1_073_741_824 && $max < PHP_INT_MAX) {
+               $total = $max + 1;
+            }
+            continue;
          }
 
          $begun = true;
@@ -516,6 +546,9 @@ class HPACK
       }
 
       $this->total = $total;
+      if ($begun && $total > $max) {
+         $this->generation |= self::FLAG_OVERFLOW;
+      }
 
       // :
       return $fields;
@@ -650,7 +683,8 @@ class HPACK
          if ($offset >= $length) {
             return null;
          }
-         // ? Overflow guard (values above 2^28 have no legitimate use here)
+         // ? Overflow guard: at most 5 continuation octets (shifts 0, 7, 14, 21, 28),
+         //   bounding the decoded integer to 2^35 - 1 above the prefix (RFC 7541 §5.1)
          if ($shift > 28) {
             return null;
          }
@@ -963,6 +997,9 @@ class HPACK
     */
    private static function expand (self $HPACK, string $block, int $max, int &$generation = -1): null|array // @phpstan-ignore method.unused (invoked via Closure::bind from Decoder_HTTP2)
    {
+      if ($HPACK->generation >= self::FLAG_OVERFLOW) {
+         $HPACK->generation &= self::GENERATION_MASK;
+      }
       $generation = -1;
       $cacheable = true;
 
@@ -1120,10 +1157,18 @@ class HPACK
             continue;
          }
 
-         // ? Enforce the decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE)
+         // ? Enforce the advisory decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE):
+         //   stop retaining fields on overflow while decoding to the end so incremental
+         //   indexing keeps the dynamic table synchronized (RFC 9113 §10.5.1).
          $total += strlen($entry[0]) + strlen($entry[1]) + 32;
          if ($total > $max) {
-            return null;
+            $begun = true;
+            $cacheable = false;
+            $fields = [];
+            if ($total > PHP_INT_MAX - 1_073_741_824 && $max < PHP_INT_MAX) {
+               $total = $max + 1;
+            }
+            continue;
          }
 
          // ? Never memoize blocks carrying non-allowlisted or invalid fields
@@ -1136,6 +1181,9 @@ class HPACK
       }
 
       $HPACK->total = $total;
+      if ($begun && $total > $max) {
+         $HPACK->generation |= self::FLAG_OVERFLOW;
+      }
       $generation = ($cacheable && $HPACK->generation >= 0) ? $HPACK->generation : -1;
 
       // :

@@ -175,6 +175,25 @@ class Body
    }
 
    /**
+    * Tune per-stream request-body wall/idle timeouts and idle progress quantum
+    * on an opt-in streamed HTTP/2 request (e.g. long-lived gRPC streams).
+    *
+    * Pass `0` for `$wallTimeout` or `$idleTimeout` to disable that timeout on
+    * this stream; pass `$idleQuantum = 1` to refresh the idle deadline on every
+    * non-empty DATA chunk instead of the 16 KiB HTTP default.
+    */
+   public function tune (
+      null|int $wallTimeout = null,
+      null|int $idleTimeout = null,
+      null|int $idleQuantum = null
+   ): void
+   {
+      if (self::$Readers !== null && isSet(self::$Readers[$this])) {
+         self::$Readers[$this]->tune($wallTimeout, $idleTimeout, $idleQuantum);
+      }
+   }
+
+   /**
     * Pull the next decoded chunk of the request body inside a live
     * `Response::defer()` context.
     *

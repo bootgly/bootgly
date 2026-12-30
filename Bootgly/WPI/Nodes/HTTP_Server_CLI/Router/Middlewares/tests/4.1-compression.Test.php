@@ -98,5 +98,56 @@ return new Test(
          ->expect($Result->Header->get('Vary'))
          ->to->be('Accept-Encoding')
          ->assert();
+
+      // @ Test 4: gRPC Content-Types skip HTTP compression (including OWS before `;`),
+      //   while non-gRPC sibling media types like `application/grpc-web` still compress (F7)
+      foreach ([
+         'application/grpc',
+         'application/grpc+proto',
+         ' APPLICATION/GRPC; charset=utf-8 ',
+         'application/grpc ; charset=utf-8',
+      ] as $grpcType) {
+         [$Request, $Response] = $createMocks(
+            requestHeaders: ['Accept-Encoding' => 'gzip, deflate']
+         );
+         $handler = function (object $Request, object $Response) use ($largeBody, $grpcType): object {
+            $Response->Header->set('Content-Type', $grpcType);
+            $Response->Body->raw = $largeBody;
+            return $Response;
+         };
+         $Compression = new Compression(minSize: 1024);
+         $Result = $Compression->process($Request, $Response, $handler);
+         yield new Assertion(
+            description: "gRPC Content-Type '{$grpcType}' above minSize skips compression and omits Content-Encoding / Vary",
+         )
+            ->expect([
+               $Result->Header->get('Content-Encoding'),
+               $Result->Header->get('Vary'),
+               $Result->Body->raw === $largeBody,
+            ])
+            ->to->be([null, null, true])
+            ->assert();
+      }
+
+      [$Request, $Response] = $createMocks(
+         requestHeaders: ['Accept-Encoding' => 'gzip, deflate']
+      );
+      $handler = function (object $Request, object $Response) use ($largeBody): object {
+         $Response->Header->set('Content-Type', 'application/grpc-web');
+         $Response->Body->raw = $largeBody;
+         return $Response;
+      };
+      $Compression = new Compression(minSize: 1024);
+      $Result = $Compression->process($Request, $Response, $handler);
+      yield new Assertion(
+         description: 'Non-gRPC sibling Content-Type application/grpc-web is still compressed normally',
+      )
+         ->expect([
+            $Result->Header->get('Content-Encoding'),
+            $Result->Header->get('Vary'),
+            $Result->Body->raw !== $largeBody,
+         ])
+         ->to->be(['gzip', 'Accept-Encoding', true])
+         ->assert();
    })
 );

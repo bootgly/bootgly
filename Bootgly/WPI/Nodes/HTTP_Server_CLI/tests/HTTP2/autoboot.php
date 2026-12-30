@@ -73,6 +73,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authenticating;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Authentication\Bearer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\BodyParser;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Compression;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\Decompression;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Tests\Deferred\Routes;
 
@@ -169,7 +170,7 @@ return new Suite(
             // @ Phase 5 live HTTP/2 server streaming routes (8.12) — declared via
             //   a streamed Router group (`stream: true` inherited by all children)
             //   and warmed automatically in `HTTP_Server_CLI::wire()` before stream 1
-            yield $Router->route('/stream/:*', static function () use ($Router): Generator {
+            yield $Router->route('/stream/:*', static function () use ($Router, $Decompression): Generator {
                yield $Router->route('auth', static fn (Request $Request, Response $Response): Response => $Response(code: 401, body: 'unauthorized'));
                yield $Router->route('duplex', static fn (Request $Request, Response $Response): Response => $Response->defer(
                   static function (Response $Response, Request $Snapshot): void {
@@ -208,6 +209,23 @@ return new Suite(
                      $Response->send('done');
                   }
                ));
+               yield $Router->route('phase6b-end', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $R): void {
+                     $R->Stream->end(
+                        trailers: ['grpc-status' => '16', 'grpc-message' => 'unauthenticated'],
+                        type: 'application/grpc',
+                     );
+                  }
+               ));
+               yield $Router->route('phase6b-decomp', static fn (Request $Request, Response $Response): Response => $Response->defer(
+                  static function (Response $R, Request $Snap): void {
+                     $body = '';
+                     while (($chunk = $Snap->Body->read()) !== null) {
+                        $body .= $chunk;
+                     }
+                     $R->send("decomp-pass={$body}");
+                  }
+               ), middlewares: [$Decompression]);
             }, methods: 'POST', stream: true);
 
             yield $Router->route('/*', static function (Request $Request, Response $Response) use (&$hooked, &$holdHooks, &$capSent, &$capHooks, &$armed, &$Pressure, &$connectionCap, &$Retained, &$rsrc21Closed, $Teardown, $Mode, $Decompression, $DecompressionLayered): Response {
@@ -836,6 +854,42 @@ return new Suite(
                });
             }
 
+            // # Phase 6b (v1.7.0): H2-1 dynamic sync check, buffered trailers (D6), Compression gRPC bypass
+            if ($Request->URI === '/phase6b/echo-header') {
+               $val = (string) ($Request->Header->get('x-h21-sync') ?? 'missing');
+
+               return $Response->send("x-h21-sync={$val}");
+            }
+            if ($Request->URI === '/phase6b/grpc-unary') {
+               $Response->Header->set('Content-Type', 'application/grpc');
+               $Response->trailers = ['grpc-status' => '0'];
+
+               return $Response->send("\x00\x00\x00\x00\x02\x08\x2a");
+            }
+            if ($Request->URI === '/phase6b/grpc-trailers-only') {
+               $Response->Header->set('Content-Type', 'application/grpc');
+               $Response->trailers = ['grpc-status' => '12', 'grpc-message' => 'unimplemented'];
+
+               return $Response->send('');
+            }
+            if ($Request->URI === '/phase6b/grpc-starved') {
+               $Response->Header->set('Content-Type', 'application/grpc');
+               $Response->trailers = ['grpc-status' => '0'];
+
+               return $Response->send(str_repeat('S', 48));
+            }
+            if ($Request->URI === '/phase6b/grpc-compressed') {
+               return (new Compression(minSize: 128))->process(
+                  $Request,
+                  $Response,
+                  static function (Request $Req, Response $Res): Response {
+                     $Res->Header->set('Content-Type', 'application/grpc+proto');
+
+                     return $Res->send(str_repeat('P', 2_048));
+                  }
+               );
+            }
+
             return $Response->send("method={$Request->method};uri={$Request->URI};protocol={$Request->protocol};body={$Request->input}");
             });
          }
@@ -946,5 +1000,7 @@ return new Suite(
       '8.12-server_streaming',
       // # 1.6.0 (Phase 6): live streaming deferral relay, backpressure, RSRC-21 & single-head guarantee
       '8.13-streaming_deferral',
+      // # 1.7.0 (Phase 6b): H2-1 431 multiplexing, DEC-18 late trailers, buffered trailers (D6), Stream::end() Trailers-Only, gRPC middleware rules
+      '8.14-phase6b_trailers_and_compliance',
    ]
 );

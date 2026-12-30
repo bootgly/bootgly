@@ -12,6 +12,8 @@ namespace Bootgly\WPI\Modules\HTTP2;
 
 
 use const PHP_INT_MAX;
+use function max;
+use function min;
 use function pack;
 use function strlen;
 use function unpack;
@@ -27,12 +29,15 @@ final class Settings
 {
    // * Data
    // # SETTINGS_HEADER_TABLE_SIZE — HPACK dynamic table octet limit
+   /** @var int<0, 4294967295> */
    public int $table = 4096;
    // # SETTINGS_ENABLE_PUSH — whether the peer accepts PUSH_PROMISE
    public bool $push = true;
    // # SETTINGS_MAX_CONCURRENT_STREAMS — streams the sender allows the peer to open
+   /** @var int<0, 4294967295> */
    public int $streams = 2147483647;
    // # SETTINGS_INITIAL_WINDOW_SIZE — per-stream flow-control window
+   /** @var int<0, 2147483647> */
    public int $window = 65535;
    // # SETTINGS_MAX_FRAME_SIZE — largest frame payload the sender accepts
    /** @var int<16384, 16777215> `parse()` rejects values outside the RFC range */
@@ -56,7 +61,7 @@ final class Settings
 
       // @@
       for ($offset = 0; $offset < $size; $offset += 6) {
-         /** @var array{id: int, value: int} $pair */
+         /** @var array{id: int<0, 65535>, value: int<0, 4294967295>} $pair */
          $pair = unpack('nid/Nvalue', $payload, $offset);
          $value = $pair['value'];
 
@@ -128,7 +133,7 @@ final class Settings
          $payload .= pack('nN', HTTP2::SETTINGS_MAX_FRAME_SIZE, $this->frame);
       }
       if ($this->list !== PHP_INT_MAX) {
-         $payload .= pack('nN', HTTP2::SETTINGS_MAX_HEADER_LIST_SIZE, $this->list);
+         $payload .= pack('nN', HTTP2::SETTINGS_MAX_HEADER_LIST_SIZE, min(max(0, $this->list), 4294967295));
       }
 
       // :
