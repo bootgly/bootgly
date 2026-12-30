@@ -11,7 +11,9 @@
 namespace Bootgly\ABI\Resources\Cache;
 
 
+use const BOOTGLY_ROOT_BASE;
 use const NAN;
+use const PHP_BINARY;
 use const PHP_INT_MAX;
 use const PHP_INT_MIN;
 use const SQLITE3_ASSOC;
@@ -22,28 +24,29 @@ use function assert;
 use function base64_encode;
 use function count;
 use function extension_loaded;
+use function fclose;
 use function function_exists;
 use function hash;
 use function implode;
 use function in_array;
 use function is_int;
-use function pcntl_fork;
-use function pcntl_waitpid;
-use function pcntl_wexitstatus;
-use function pcntl_wifexited;
+use function is_resource;
+use function proc_close;
+use function proc_open;
 use function serialize;
 use function spl_autoload_register;
 use function spl_autoload_unregister;
 use function str_contains;
 use function str_repeat;
 use function str_starts_with;
+use function stream_get_contents;
 use function strlen;
 use function strtoupper;
+use function var_export;
 use Closure;
 use Exception;
 use InvalidArgumentException;
 use PDOException;
-use ReflectionProperty;
 use RuntimeException;
 use SQLite3;
 use Throwable;
@@ -1193,47 +1196,101 @@ return new Test(
          }
 
          $forkVerified = true;
-         if (function_exists('pcntl_fork') && function_exists('pcntl_waitpid')) {
-            $InheritedProp = new ReflectionProperty(Database::class, 'Inherited');
-            $beforeInherited = count((array) $InheritedProp->getValue());
+         if (function_exists('pcntl_fork') && function_exists('pcntl_waitpid') && function_exists('proc_open')) {
+            $exportedBoot = var_export(BOOTGLY_ROOT_BASE . '/autoboot.php', true);
+            $exportedSqlite = var_export($sqlitePath, true);
+            $forkClockTs = $Clock->time;
 
-            $pid = pcntl_fork();
-            if ($pid === 0) {
-               // R1-05: 5 consecutive factory failures in child must park parent's runner ONLY ONCE, then recover on 6th
-               $failFactoryUntil = 6;
-               $failures = 0;
-               for ($i = 0; $i < 5; $i++) {
-                  try {
-                     $FactoryCache->fetch('parent-before');
-                  }
-                  catch (RuntimeException) {
-                     $failures++;
-                  }
-               }
-               $afterFailuresInherited = count((array) $InheritedProp->getValue());
-               // 6th call succeeds (factoryCalls becomes 7 > failFactoryUntil=6)
-               $seen = $FactoryCache->fetch('parent-before');
-               $wrote = $FactoryCache->store('child-wrote', 'c1');
-               $afterRecoveryInherited = count((array) $InheritedProp->getValue());
-               $ok = $failures === 5
-                  && $afterFailuresInherited === $beforeInherited + 1
-                  && $afterRecoveryInherited === $beforeInherited + 1
-                  && $seen === 'p1'
-                  && $wrote === true
-                  && $factoryCalls === 7;
-               exit($ok ? 0 : 1);
-            }
+            $forkCode = <<<PHP
+require {$exportedBoot};
+\$Clock = new Bootgly\\ACI\\Tests\\Doubles\\Fake\\Clock({$forkClockTs});
+\$factoryCalls = 0;
+\$failFactoryUntil = 0;
+\$FactoryCache = new Bootgly\\ABI\\Resources\\Cache([
+   'driver' => 'database',
+   'dialect' => 'sqlite',
+   'prefix' => 'fork-sub:',
+   'clock' => \$Clock,
+   'runner' => static function () use (&\$factoryCalls, &\$failFactoryUntil): Closure {
+      \$factoryCalls++;
+      if (\$factoryCalls <= \$failFactoryUntil) {
+         throw new RuntimeException("transient factory failure #{\$factoryCalls}");
+      }
+      \$ChildHandle = new SQLite3({$exportedSqlite});
+      \$ChildHandle->enableExceptions(true);
+      \$ChildHandle->busyTimeout(5_000);
 
-            if ($pid > 0) {
-               $status = 0;
-               pcntl_waitpid($pid, $status);
-               $childExitedOk = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
-               $parentReadsChild = $FactoryCache->fetch('child-wrote') === 'c1';
-               $parentWritesAfter = $FactoryCache->store('parent-after', 'p2') && $FactoryCache->fetch('parent-after') === 'p2';
-               $forkVerified = $childExitedOk && $parentReadsChild && $parentWritesAfter && $factoryCalls === 1;
+      return static function (string \$SQL, array \$parameters = []) use (\$ChildHandle): array {
+         \$Statement = \$ChildHandle->prepare(\$SQL);
+         foreach (\$parameters as \$index => \$parameter) {
+            \$Statement->bindValue(\$index + 1, \$parameter, is_int(\$parameter) ? SQLITE3_INTEGER : SQLITE3_TEXT);
+         }
+         \$Result = \$Statement->execute();
+         \$rows = [];
+         if (\$Result->numColumns() > 0) {
+            while ((\$row = \$Result->fetchArray(SQLITE3_ASSOC)) !== false) {
+               \$rows[] = \$row;
             }
-            else {
-               $forkVerified = false;
+         }
+         \$Result->finalize();
+         \$Statement->close();
+
+         return ['rows' => \$rows, 'affected' => \$ChildHandle->changes()];
+      };
+   },
+]);
+\$FactoryCache->store('parent-before', 'p1');
+\$InheritedProp = new ReflectionProperty(Bootgly\\ABI\\Resources\\Cache\\Drivers\\Database::class, 'Inherited');
+\$beforeInherited = count((array) \$InheritedProp->getValue());
+
+\$pid = pcntl_fork();
+if (\$pid === 0) {
+   \$failFactoryUntil = 6;
+   \$failures = 0;
+   for (\$i = 0; \$i < 5; \$i++) {
+      try {
+         \$FactoryCache->fetch('parent-before');
+      }
+      catch (RuntimeException) {
+         \$failures++;
+      }
+   }
+   \$afterFailuresInherited = count((array) \$InheritedProp->getValue());
+   \$seen = \$FactoryCache->fetch('parent-before');
+   \$wrote = \$FactoryCache->store('child-wrote', 'c1');
+   \$afterRecoveryInherited = count((array) \$InheritedProp->getValue());
+   \$ok = \$failures === 5
+      && \$afterFailuresInherited === \$beforeInherited + 1
+      && \$afterRecoveryInherited === \$beforeInherited + 1
+      && \$seen === 'p1'
+      && \$wrote === true
+      && \$factoryCalls === 7;
+   exit(\$ok ? 0 : 1);
+}
+
+if (\$pid > 0) {
+   \$status = 0;
+   pcntl_waitpid(\$pid, \$status);
+   \$childExitedOk = pcntl_wifexited(\$status) && pcntl_wexitstatus(\$status) === 0;
+   \$parentReadsChild = \$FactoryCache->fetch('child-wrote') === 'c1';
+   \$parentWritesAfter = \$FactoryCache->store('parent-after', 'p2') && \$FactoryCache->fetch('parent-after') === 'p2';
+   exit((\$childExitedOk && \$parentReadsChild && \$parentWritesAfter && \$factoryCalls === 1) ? 0 : 1);
+}
+exit(1);
+PHP;
+            $forkProc = proc_open(
+               [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $forkCode],
+               [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+               $forkPipes
+            );
+            $forkVerified = false;
+            if (is_resource($forkProc)) {
+               fclose($forkPipes[0]);
+               stream_get_contents($forkPipes[1]);
+               stream_get_contents($forkPipes[2]);
+               fclose($forkPipes[1]);
+               fclose($forkPipes[2]);
+               $forkVerified = proc_close($forkProc) === 0;
             }
          }
 

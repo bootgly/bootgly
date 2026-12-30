@@ -23,10 +23,6 @@ use function getenv;
 use function is_array;
 use function is_resource;
 use function json_decode;
-use function pcntl_fork;
-use function pcntl_waitpid;
-use function pcntl_wexitstatus;
-use function pcntl_wifexited;
 use function proc_close;
 use function proc_open;
 use function random_bytes;
@@ -467,37 +463,62 @@ PHP;
                   );
                }
 
-               // # 5. Live pcntl_fork() isolation over SQL::pin() on real SQLite / PostgreSQL / MySQL sockets
-               if (function_exists('pcntl_fork') && function_exists('pcntl_waitpid')) {
-                  $ForkCache = new Cache([
-                     'driver' => 'database',
-                     'dialect' => $dialect,
-                     'prefix' => "fork_{$tag}:",
-                     'clock' => $Clock,
-                     'runner' => $DB->pin(),
-                  ]);
-                  $ForkCache->store('parent-before', 'p1', 120);
+               // # 5. Live pcntl_fork() isolation over SQL::pin() on real SQLite / PostgreSQL / MySQL sockets (run in isolated PHP subprocess so parallel test-worker shutdown hooks never interfere with child exit())
+               if (function_exists('pcntl_fork') && function_exists('pcntl_waitpid') && function_exists('proc_open')) {
+                  $exportedBoot = var_export(BOOTGLY_ROOT_BASE . '/autoboot.php', true);
+                  $exportedConfig = var_export($config, true);
+                  $exportedForkPrefix = var_export("fork_{$tag}:", true);
+                  $forkTs = $Clock->time;
 
-                  $pid = pcntl_fork();
-                  if ($pid === 0) {
-                     $saw = $ForkCache->fetch('parent-before');
-                     $wrote = $ForkCache->store('child-wrote', 'c1', 120);
-                     $inc = $ForkCache->increment('fork-hits', 1, 120);
-                     exit(($saw === 'p1' && $wrote === true && $inc === 1) ? 0 : 1);
-                  }
+                  $forkCode = <<<PHP
+require {$exportedBoot};
+\$DB = new Bootgly\\ADI\\Databases\\SQL({$exportedConfig});
+\$Clock = new Bootgly\\ACI\\Tests\\Doubles\\Fake\\Clock({$forkTs});
+\$ForkCache = new Bootgly\\ABI\\Resources\\Cache([
+   'driver' => 'database',
+   'dialect' => \$DB->SQLConfig->driver,
+   'prefix' => {$exportedForkPrefix},
+   'clock' => \$Clock,
+   'runner' => \$DB->pin(),
+]);
+\$ForkCache->store('parent-before', 'p1', 120);
 
+\$pid = pcntl_fork();
+if (\$pid === 0) {
+   \$saw = \$ForkCache->fetch('parent-before');
+   \$wrote = \$ForkCache->store('child-wrote', 'c1', 120);
+   \$inc = \$ForkCache->increment('fork-hits', 1, 120);
+   exit((\$saw === 'p1' && \$wrote === true && \$inc === 1) ? 0 : 1);
+}
+
+\$forkOk = false;
+if (\$pid > 0) {
+   \$status = 0;
+   pcntl_waitpid(\$pid, \$status);
+   \$childOk = pcntl_wifexited(\$status) && pcntl_wexitstatus(\$status) === 0;
+   \$parentSawChild = \$ForkCache->fetch('child-wrote') === 'c1';
+   \$parentInc = \$ForkCache->increment('fork-hits', 1, 120);
+   \$parentStillWrites = \$ForkCache->store('parent-after', 'p2', 120)
+      && \$ForkCache->fetch('parent-after') === 'p2';
+   \$forkOk = \$childOk && \$parentSawChild && \$parentInc === 2 && \$parentStillWrites;
+}
+\$ForkCache->clear();
+exit(\$forkOk ? 0 : 1);
+PHP;
+                  $forkProc = proc_open(
+                     [PHP_BINARY, '-d', 'opcache.jit=0', '-r', $forkCode],
+                     [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                     $forkPipes
+                  );
                   $forkOk = false;
-                  if ($pid > 0) {
-                     $status = 0;
-                     pcntl_waitpid($pid, $status);
-                     $childOk = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
-                     $parentSawChild = $ForkCache->fetch('child-wrote') === 'c1';
-                     $parentInc = $ForkCache->increment('fork-hits', 1, 120);
-                     $parentStillWrites = $ForkCache->store('parent-after', 'p2', 120)
-                        && $ForkCache->fetch('parent-after') === 'p2';
-                     $forkOk = $childOk && $parentSawChild && $parentInc === 2 && $parentStillWrites;
+                  if (is_resource($forkProc)) {
+                     fclose($forkPipes[0]);
+                     stream_get_contents($forkPipes[1]);
+                     stream_get_contents($forkPipes[2]);
+                     fclose($forkPipes[1]);
+                     fclose($forkPipes[2]);
+                     $forkOk = proc_close($forkProc) === 0;
                   }
-                  $ForkCache->clear();
 
                   yield assert(
                      assertion: $forkOk === true,

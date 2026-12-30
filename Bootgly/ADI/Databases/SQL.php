@@ -87,6 +87,7 @@ class SQL extends Database implements Awaiting, Querying
     *
     * @var array<int,self>
     */
+   // @phpstan-ignore property.onlyWritten (keeps inherited parent facades alive across fork so a child never closes the parent socket)
    private static array $Inherited = [];
    // ...
 
