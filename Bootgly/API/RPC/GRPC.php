@@ -42,6 +42,8 @@ final class GRPC
    public const int DEFAULT_MAX_SIZE = Wire::DEFAULT_MAX_SIZE;
    /** Official gRPC Health Checking Protocol service name. */
    public const string HEALTH_SERVICE = 'grpc.health.v1.Health';
+   /** Maximum inbound `CheckRequest` payload size for built-in Health RPCs (4 KiB). */
+   private const int HEALTH_MAX_RECEIVE_SIZE = 4_096;
 
 
    /**
@@ -93,6 +95,7 @@ final class GRPC
             // :
             return $Response;
          },
+         maxReceiveSize: self::HEALTH_MAX_RECEIVE_SIZE,
       );
 
       // @ Server-streaming Watch RPC
@@ -103,6 +106,8 @@ final class GRPC
          response: CheckResponse::class,
          Handler: static function (CheckRequest $Request, Closure $Emit) use ($Health): Closure {
             $service = $Request->service;
+            // ! Drop any captured unknown fields before subscribing so parked watchers never retain them
+            $Request->Unknowns = [];
 
             $id = 0;
             $id = $Health->subscribe(
@@ -137,6 +142,7 @@ final class GRPC
                $Health->unsubscribe($id);
             };
          },
+         maxReceiveSize: self::HEALTH_MAX_RECEIVE_SIZE,
       );
 
       // :

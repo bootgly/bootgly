@@ -791,5 +791,177 @@ return new Test(
             true,
          ])
          ->assert();
+
+      // @ PERF-M1 + COR-L2 + COR-L3 + COR-L5:
+      //   1. Schema::compile() reusable compiled Specification across check() & extract() + fail-closed $stages guard
+      //   2. Schema::extract() collects annotations inside a passing `if` subschema (COR-L2)
+      //   3. Count keywords accept finite whole-number floats (`1.0`, `2.0`, `0.0`) and reject fractional/negative/non-finite/out-of-range (COR-L3)
+      //   4. Nested empty containers in array-mode values match `{}` in `const`/`enum` while strict stdClass remains distinct (COR-L5)
+      $stageEnvelope = [
+         'type' => 'object',
+         'required' => ['kind'],
+         'properties' => ['kind' => ['type' => 'string']],
+      ];
+      $stageMap = [
+         'kind' => [
+            'a' => ['properties' => ['v' => ['type' => 'integer', 'minimum' => 1, 'x-ref' => 'stage-a']]],
+            'b' => ['properties' => ['v' => ['type' => 'string', 'minLength' => 2.0, 'x-ref' => 'stage-b']]],
+         ],
+      ];
+      $Compiled = Schema::compile($stageEnvelope, $stageMap, depth: 32, limit: 5_000);
+
+      $ifExtractSchema = [
+         'if' => ['properties' => ['k' => ['const' => 1, 'x-ref' => 'R']]],
+         'then' => ['properties' => ['k' => ['x-ref' => 'T']]],
+         'else' => ['properties' => ['k' => ['x-ref' => 'E']]],
+      ];
+
+      $nestedObjConstSchema = json_decode('{"const":{"a":{}}}');
+      $nestedObjEnumSchema = json_decode('{"enum":[{"a":{}},{"b":1}]}');
+
+      yield new Assertion(description: 'PERF-M1 + COR-L2/L3/L5: Schema::compile() reuses Specification, extract() collects passing if annotations, count keywords accept whole floats, and nested array-mode [] matches {} in const/enum without weakening stdClass')
+         ->expect([
+            $Compiled instanceof Specification,
+            $Compiled->depth,
+            $Compiled->limit,
+            Schema::check($Compiled, ['kind' => 'a', 'v' => 5]),
+            Schema::check($Compiled, ['kind' => 'b', 'v' => 'x']),
+            Schema::extract($Compiled, ['kind' => 'b', 'v' => 'ok'], 'x-ref'),
+            $throws(static fn () => Schema::check($Compiled, ['kind' => 'a'], $stageMap)),
+            $throws(static fn () => Schema::extract($Compiled, ['kind' => 'a'], 'x-ref', $stageMap)),
+            Schema::extract($ifExtractSchema, ['k' => 1], 'x-ref'),
+            Schema::extract($ifExtractSchema, ['k' => 2], 'x-ref'),
+            Schema::check(['minLength' => 1.0, 'maxLength' => 3.0], 'ab'),
+            Schema::check(['minItems' => 1.0, 'maxItems' => 2.0], [1]),
+            Schema::check(['minProperties' => 1.0, 'maxProperties' => 2.0], ['a' => 1]),
+            Schema::check(['contains' => ['type' => 'integer'], 'minContains' => 1.0, 'maxContains' => 2.0], [1, 'x']),
+            $throws(static fn () => Schema::check(['minLength' => 1.5], 'a')),
+            $throws(static fn () => Schema::check(['minLength' => -1.0], 'a')),
+            $throws(static fn () => Schema::check(['minLength' => INF], 'a')),
+            $throws(static fn () => Schema::check(['minLength' => 1e30], 'a')),
+            Schema::check($nestedObjConstSchema, ['a' => []]),
+            Schema::check($nestedObjEnumSchema, ['a' => []]),
+            Schema::check($nestedObjConstSchema, json_decode('{"a":[]}')),
+            Schema::check(json_decode('{"const":{"a":{"b":{}}}}'), ['a' => (object) ['b' => []]]),
+         ])
+         ->to->be([
+            true,
+            32,
+            5_000,
+            [],
+            ['$.v: at least 2 characters'],
+            [['path' => '$.v', 'annotation' => 'stage-b', 'value' => 'ok']],
+            true,
+            true,
+            [
+               ['path' => '$.k', 'annotation' => 'R', 'value' => 1],
+               ['path' => '$.k', 'annotation' => 'T', 'value' => 1],
+            ],
+            [['path' => '$.k', 'annotation' => 'E', 'value' => 2]],
+            [],
+            [],
+            [],
+            [],
+            true,
+            true,
+            true,
+            true,
+            [],
+            [],
+            ['$: must equal {"a":{}}'],
+            ['$: must equal {"a":{"b":{}}}'],
+         ])
+         ->assert();
+
+      // @ R2-S4/R3-S5/L2-L5 + L2-L2 + L3-M2 + L3-L5 + L3-T1:
+      //   1. Compiled Specification deep-copies const/enum stdClass values (top-level, enum, nested, array-wrapped & PHP & refs)
+      //   2. Enum without `{}` candidates skips reconcile() completely (zero $visits burn on 300-entry enum)
+      //   3. reconcile() rejects missing keys, mismatched object/list counts, mismatched numbers, and enforces $visits
+      //   4. Compiled Specification enforces its compiled $depth and $limit at runtime in check() & extract()
+      $MutableConst = (object) ['a' => new stdClass];
+      $FrozenSpec = Schema::compile(['const' => $MutableConst]);
+      $MutableConst->a = 'mutated';
+
+      $MutableEnum = (object) ['a' => new stdClass];
+      $FrozenEnumSpec = Schema::compile(['enum' => [$MutableEnum]]);
+      $MutableEnum->a = 'mutated';
+
+      $MutableNested = (object) ['inner' => (object) ['x' => new stdClass]];
+      $FrozenNestedSpec = Schema::compile(['const' => $MutableNested]);
+      $MutableNested->inner->x = 'mutated';
+
+      $MutableInArray = (object) ['a' => new stdClass];
+      $FrozenArraySpec = Schema::compile(['const' => ['wrap' => $MutableInArray]]);
+      $MutableInArray->a = 'mutated';
+
+      $refVal = 1;
+      $FrozenRefSpec = Schema::compile(['const' => ['e' => new stdClass, 'w' => ['a' => &$refVal]]]);
+      $refVal = 2;
+
+      $enum300 = [];
+      for ($i = 0; $i < 300; $i++) {
+         $enum300[] = ['id' => $i, 'label' => "item-{$i}"];
+      }
+      $enum300Schema = [
+         'type' => 'array',
+         'items' => [
+            'anyOf' => [
+               ['enum' => $enum300],
+               ['type' => 'object', 'required' => ['custom']],
+            ],
+         ],
+      ];
+      $enum300Items = [];
+      for ($i = 0; $i < 40; $i++) {
+         $enum300Items[] = ['custom' => $i, 'tags' => []];
+      }
+
+      $TightDepthSpec = Schema::compile(
+         ['$defs' => ['n' => ['type' => 'array', 'items' => ['$ref' => '#/$defs/n']]], '$ref' => '#/$defs/n'],
+         depth: 2,
+         limit: 100
+      );
+      $TightLimitSpec = Schema::compile(['type' => 'array', 'items' => ['type' => 'integer', 'x-t' => 1]], depth: 64, limit: 8);
+
+      yield new Assertion(description: 'R2-S4/R3-S5/L2-L5/L2-L2/L3-M2/L3-L5/L3-T1: Specification deep-copies const/enum (incl. nested, array-wrapped & & refs), enum skips non-{} reconcile(), reconcile() rejects every mismatch & honors $visits, and compiled $depth/$limit apply at runtime')
+         ->expect([
+            Schema::check($FrozenSpec, ['a' => []]),
+            Schema::check($FrozenEnumSpec, ['a' => []]),
+            Schema::check($FrozenNestedSpec, ['inner' => ['x' => []]]),
+            Schema::check($FrozenArraySpec, ['wrap' => ['a' => []]]),
+            Schema::check($FrozenRefSpec, ['e' => [], 'w' => ['a' => 1]]),
+            Schema::check($FrozenRefSpec, ['e' => [], 'w' => ['a' => 2]]) !== [],
+            Schema::check($enum300Schema, $enum300Items),
+            Schema::check(json_decode('{"const":{"a":{},"b":1}}'), ['a' => [], 'c' => 1]) !== [],
+            Schema::check(json_decode('{"const":{"a":{},"role":"admin"}}'), ['a' => []]) !== [],
+            Schema::check(json_decode('{"const":[{},1]}'), [[]]) !== [],
+            Schema::check(json_decode('{"const":{"a":{},"n":1}}'), ['a' => [], 'n' => 2]) !== [],
+            Schema::check(json_decode('{"enum":[{"a":{},"n":1}]}'), ['a' => [], 'n' => 2]) !== [],
+            str_contains(Schema::check(json_decode('{"const":{"a":{},"b":{"c":{},"d":{}}}}'), ['a' => [], 'b' => ['c' => [], 'd' => []]], limit: 8)[0] ?? '', 'validation limit'),
+            str_contains(Schema::check($TightDepthSpec, [[[[1]]]])[0] ?? '', 'maximum depth'),
+            $throws(static fn () => Schema::extract($TightDepthSpec, [[[[1]]]], 'x-t')),
+            str_contains(Schema::check($TightLimitSpec, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])[0] ?? '', 'validation limit'),
+            $throws(static fn () => Schema::extract($TightLimitSpec, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'x-t')),
+         ])
+         ->to->be([
+            [],
+            [],
+            [],
+            [],
+            [],
+            true,
+            [],
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+         ])
+         ->assert();
    })
 );

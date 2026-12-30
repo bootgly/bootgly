@@ -18,7 +18,10 @@ use function count;
 use function explode;
 use function gmdate;
 use function implode;
+use function is_array;
+use function is_string;
 use function ltrim;
+use function preg_match;
 use function preg_replace;
 use function str_replace;
 use function strcasecmp;
@@ -32,6 +35,8 @@ use function strtolower;
 use function substr;
 use function time;
 use function trim;
+use InvalidArgumentException;
+use SensitiveParameter;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
@@ -60,6 +65,32 @@ class Header extends HeaderBase
       . "\x7F";
    private const string TOKEN_CHARS =
       "!#\$%&'*+.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-";
+   /** Lowercase RFC 9110 token characters valid in HTTP/2 and HTTP/1.1 trailer names. */
+   private const string LOWER_TCHAR =
+      "!#\$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz";
+   /**
+    * Header field names forbidden in HTTP/2 & HTTP/1.1 trailers (RFC 9113 §8.2.2
+    * connection-specific fields + RFC 9110 §6.5.1 framing/routing/trailer fields).
+    *
+    * @var array<string, true>
+    */
+   private const array FORBIDDEN_TRAILERS = [
+      'authorization' => true,
+      'connection' => true,
+      'content-length' => true,
+      'cookie' => true,
+      'host' => true,
+      'keep-alive' => true,
+      'proxy-authenticate' => true,
+      'proxy-authorization' => true,
+      'proxy-connection' => true,
+      'set-cookie' => true,
+      'te' => true,
+      'trailer' => true,
+      'transfer-encoding' => true,
+      'upgrade' => true,
+      'www-authenticate' => true,
+   ];
    private const int BUILT_CACHE_LIMIT = 64;
    /** @var array<string,string|true> */
    private const array DEFAULT_PRESET = [
@@ -424,6 +455,82 @@ class Header extends HeaderBase
    private static function check (string $value): bool
    {
       return strcspn($value, self::VALUE_CTL) === strlen($value);
+   }
+
+   /**
+    * Validate outgoing trailer fields against RFC 9113 §8.2 + RFC 9110 §6.5.1.
+    *
+    * @param array<array-key, mixed> $trailers
+    *
+    * @return list<array{0: string, 1: string}> Normalized `[name, value]` pairs.
+    *
+    * @throws InvalidArgumentException When any trailer name or value is invalid or forbidden.
+    */
+   public static function verify (
+      #[SensitiveParameter]
+      array $trailers
+   ): array
+   {
+      $pairs = [];
+
+      foreach ($trailers as $rawName => $rawValue) {
+         // ! PHP coerces all-decimal string keys (`'123'`) to `int`; restore string form
+         $name = (string) $rawName;
+         if ($name === '') {
+            throw new InvalidArgumentException('Trailer field name must be a non-empty string.');
+         }
+         if ($name[0] === ':') {
+            throw new InvalidArgumentException("Pseudo-header '{$name}' is forbidden in HTTP trailers.");
+         }
+         if (strspn($name, self::LOWER_TCHAR) !== strlen($name)) {
+            throw new InvalidArgumentException(
+               "Trailer field name '{$name}' must be a lowercase RFC 9110 token."
+            );
+         }
+         if (isSet(self::FORBIDDEN_TRAILERS[$name])) {
+            throw new InvalidArgumentException(
+               "Header field '{$name}' is forbidden in HTTP trailers."
+            );
+         }
+
+         $values = is_array($rawValue) ? $rawValue : [$rawValue];
+         if ($values === []) {
+            throw new InvalidArgumentException(
+               "Trailer field '{$name}' must provide at least one string value."
+            );
+         }
+
+         foreach ($values as $value) {
+            if (is_string($value) === false) {
+               throw new InvalidArgumentException(
+                  "Trailer field '{$name}' value must be a string."
+               );
+            }
+            if (
+               $value !== ''
+               && (
+                  $value[0] === ' '
+                  || $value[0] === "\t"
+                  || $value[-1] === ' '
+                  || $value[-1] === "\t"
+               )
+            ) {
+               throw new InvalidArgumentException(
+                  "Trailer field '{$name}' value must not have leading or trailing whitespace."
+               );
+            }
+            if (preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value) === 1) {
+               throw new InvalidArgumentException(
+                  "Trailer field '{$name}' value contains forbidden control characters."
+               );
+            }
+
+            $pairs[] = [$name, $value];
+         }
+      }
+
+      // :
+      return $pairs;
    }
 
    /**

@@ -49,7 +49,10 @@ use function unpack;
 use function usleep;
 use InvalidArgumentException;
 use LogicException;
+use ReflectionMethod;
+use ReflectionProperty;
 use SensitiveParameter;
+use WeakMap;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\WPI\Modules\HTTP2;
@@ -154,28 +157,44 @@ return new Test(
          }
       }
 
-      // RFC 9113 §8.2.1: Session::open() rejects outer SP/HTAB in field values without spending a stream id
-      $owsRejected = true;
+      // COR-L1 + RFC 9113 §8.2.1: Session::open() trims outer SP/HTAB cleanly (HTTP/1.x parity)
+      // while rejecting C0/DEL control bytes without spending a stream id
+      $S1->outbox = '';
+      $owsTrimId = $S1->open('GET', 'http', 'localhost', '/ows', [
+         'x-lead-sp' => ' leading',
+         'x-trail-sp' => 'trailing ',
+         'x-lead-tab' => "\tleading",
+         'x-trail-tab' => "trailing\t",
+         'x-multi-ows' => ['ok', ' bad'],
+      ], '');
+      $owsFrames = $parse($S1->outbox);
+      $owsDecoded = (new HPACK)->decode($owsFrames[0]['payload'] ?? '', 16384) ?? [];
+      $owsTrimmed = [];
+      foreach ($owsDecoded as [$k, $v]) {
+         if ($k[0] !== ':') {
+            $owsTrimmed[] = "{$k}={$v}";
+         }
+      }
+      $ctlRejected = true;
       foreach ([
-         ['x-lead-sp' => ' leading'],
-         ['x-trail-sp' => 'trailing '],
-         ['x-lead-tab' => "\tleading"],
-         ['x-trail-tab' => "trailing\t"],
-         ['x-multi-ows' => ['ok', ' bad']],
+         ['x-ctl-cr' => "bad\rvalue"],
+         ['x-ctl-lf' => "bad\nvalue"],
+         ['x-ctl-nul' => "bad\x00value"],
+         ['x-multi-ctl' => ['ok', "bad\x7fvalue"]],
       ] as $badFields) {
          $caught = false;
          try {
-            $S1->open('GET', 'http', 'localhost', '/ows', $badFields, '');
+            $S1->open('GET', 'http', 'localhost', '/ctl', $badFields, '');
          }
          catch (InvalidArgumentException) {
             $caught = true;
          }
          if ($caught === false) {
-            $owsRejected = false;
+            $ctlRejected = false;
             break;
          }
       }
-      // Next valid open() must still receive stream id 3 (none spent by rejected opens)
+      // Next valid open() must still receive stream id 5 (none spent by rejected CTL opens)
       $nextIdAfterOws = $S1->open('GET', 'http', 'localhost', '/ok', [], '');
 
       yield assert(
@@ -185,9 +204,11 @@ return new Test(
             && $rejectedCrlf
             && $atomicUnchanged
             && $emittedMulti === ['one', 'two', 'three']
-            && $owsRejected
-            && $nextIdAfterOws === 3,
-         description: 'Request::__invoke() supports multi-value headers atomically and Session::open() emits distinct HPACK fields while rejecting outer SP/HTAB'
+            && $owsTrimId === 3
+            && $owsTrimmed === ['x-lead-sp=leading', 'x-trail-sp=trailing', 'x-lead-tab=leading', 'x-trail-tab=trailing', 'x-multi-ows=ok', 'x-multi-ows=bad']
+            && $ctlRejected
+            && $nextIdAfterOws === 5,
+         description: 'Request::__invoke() supports multi-value headers atomically and Session::open() trims outer SP/HTAB while rejecting CTL bytes without spending stream ids (COR-L1)'
       );
 
       // # 2. Opt-in abortEarly=true aborts active 2xx upload immediately with RST_STREAM(NO_ERROR)
@@ -1041,16 +1062,30 @@ return new Test(
 
          if ($pid > 0) {
             try {
-               // (a) R2-01 dispatch(): warm h2 conn (MAX_CONCURRENT_STREAMS=2), 2 OWS throws, then valid 200 & busy===0
+               $OriginProp = new ReflectionProperty(HTTP_Client_CLI::class, 'origin');
+               $RequestsProp = new ReflectionProperty(HTTP_Client_CLI::class, 'Requests');
+               $WireMethod = new ReflectionMethod(HTTP_Client_CLI::class, 'wire');
+               $DispatchMethod = new ReflectionMethod(HTTP_Client_CLI::class, 'dispatch');
+               $DialMethod = new ReflectionMethod(HTTP_Client_CLI::class, 'dial');
+
+               // (a) COR-L1 live h2 parity + R2-01 dispatch(): warm h2 conn (MAX_CONCURRENT_STREAMS=2),
+               //     outer-SP header succeeds 200 over h2, 2 CTL Session::open() throws release slots cleanly, then valid 200 & busy===0
                $PoolC = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
                $PoolC->requireHTTP2 = true;
                $PoolC->timeout = 3;
                $PoolC->configure(new Configs(host: '127.0.0.1', port: $r2Port, enableHTTP2: true));
-               $Warm = $PoolC->request('GET', '/ok');
+               $Warm = $PoolC->request('GET', '/ok', ['x-ows' => ' trimmed ']);
                $owsThrows = 0;
                for ($k = 0; $k < 2; $k++) {
+                  $Conn = $PoolC->Pool->acquire();
+                  $BadReq = new Request;
+                  $BadReq('GET', '/ok');
+                  $BadReq->Header->fields['x-ctl'] = "a\r\nb";
+                  $BadReq->origin = $OriginProp->getValue($PoolC);
                   try {
-                     $PoolC->request('GET', '/ok', ['x-ows' => ' bad']);
+                     if ($Conn !== null) {
+                        $DispatchMethod->invoke($PoolC, $BadReq, $Conn);
+                     }
                   }
                   catch (InvalidArgumentException) {
                      $owsThrows++;
@@ -1063,15 +1098,21 @@ return new Test(
                   && count($PoolC->Pool->busy) === 0;
                $PoolC->abort();
 
-               // (b) R3-02: fresh-dial OWS throw in onClientConnect triggers Connection::__construct() close() cleanly (created=0, busy=0),
+               // (b) R3-02: fresh-dial Session::open() throw in onClientConnect triggers Connection::__construct() close() cleanly (created=0, busy=0),
                //     so a follow-up request dials fresh and succeeds 200
                $FreshC = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
                $FreshC->requireHTTP2 = true;
                $FreshC->timeout = 3;
                $FreshC->configure(new Configs(host: '127.0.0.1', port: $r2Port, enableHTTP2: true));
+               $WireMethod->invoke($FreshC);
+               $BadFresh = new Request;
+               $BadFresh('GET', '/ok');
+               $BadFresh->Header->fields['x-ctl'] = "a\r\nb";
+               $BadFresh->origin = $OriginProp->getValue($FreshC);
                $freshThrew = false;
                try {
-                  $FreshC->request('GET', '/ok', ['x-ows' => ' bad']);
+                  $DialMethod->invoke($FreshC, $BadFresh);
+                  $FreshC->drain();
                }
                catch (InvalidArgumentException) {
                   $freshThrew = true;
@@ -1083,7 +1124,7 @@ return new Test(
                   && count($FreshC->Pool->busy) === 0;
                $FreshC->abort();
 
-               // (b2) R3-01 queued drain(): MAX_CONCURRENT_STREAMS=1, pool.max=1; R1 fills slot, R2 (OWS) & R3 queued;
+               // (b2) R3-01 queued drain(): MAX_CONCURRENT_STREAMS=1, pool.max=1; R1 fills slot, R2 (CTL) & R3 queued;
                //      R2 throws inside promote() during Event->loop(), exits cleanly via $DialException without wedging
                //      Select::$entered, never re-queues R2, so next drain() delivers R3=200 and follow-up R4=200 succeeds!
                $QDrainC = new HTTP_Client_CLI(HTTP_Client_CLI::MODE_EMBEDDED);
@@ -1093,8 +1134,12 @@ return new Test(
                $CapRes = $QDrainC->request('GET', '/cap1');
                $QDrainC->batch();
                $R1 = $QDrainC->request('GET', '/slow-ok');
-               $R2 = $QDrainC->request('GET', '/ok', ['x-ows' => ' bad']);
+               $R2 = $QDrainC->request('GET', '/ok');
                $R3 = $QDrainC->request('GET', '/ok');
+               $QDrainMap = $RequestsProp->getValue($QDrainC);
+               if ($R2 instanceof Response && $QDrainMap instanceof WeakMap && isSet($QDrainMap[$R2])) {
+                  $QDrainMap[$R2]->Header->fields['x-ctl'] = "a\r\nb";
+               }
                $qDrainThrew = false;
                try {
                   $QDrainC->drain();
@@ -1122,8 +1167,12 @@ return new Test(
                $QStepC->request('GET', '/cap1');
                $QStepC->batch();
                $S1 = $QStepC->request('GET', '/slow-ok');
-               $S2 = $QStepC->request('GET', '/ok', ['x-ows' => ' bad']);
+               $S2 = $QStepC->request('GET', '/ok');
                $S3 = $QStepC->request('GET', '/ok');
+               $QStepMap = $RequestsProp->getValue($QStepC);
+               if ($S2 instanceof Response && $QStepMap instanceof WeakMap && isSet($QStepMap[$S2])) {
+                  $QStepMap[$S2]->Header->fields['x-ctl'] = "a\r\nb";
+               }
                $qStepThrew = false;
                try {
                   $QStepC->step(
@@ -1352,7 +1401,7 @@ require 'autoboot.php';
 use Bootgly\WPI\Nodes\HTTP_Client_CLI\Session;
 $secret = 'SECRET_SESSION_OPEN_BODY_R202';
 try {
-   (new Session)->open('POST', 'https', 'example.invalid', '/ok', ['x-ows' => ' bad'], $secret);
+   (new Session)->open('POST', 'https', 'example.invalid', '/ok', ['x-ctl' => "a\r\nb"], $secret);
    echo 'NO_THROW';
 } catch (Throwable $E) {
    $dump = $E->getTraceAsString() . "\n" . print_r($E->getTrace(), true);

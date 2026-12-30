@@ -27,6 +27,7 @@ use function extension_loaded;
 use function fclose;
 use function function_exists;
 use function hash;
+use function hrtime;
 use function implode;
 use function in_array;
 use function ini_get;
@@ -276,14 +277,14 @@ return new Test(
                && $pgStore === true && count($qStore) === 1 && str_contains($qStore[0][0], 'INSERT INTO "public"."bootgly_cache"') && str_contains($qStore[0][0], 'ON CONFLICT ("key_hash") DO UPDATE')
                && $pgCreateTrue === true && $pgCreateFalse === false && count($qCreateTrue) === 1
                && str_contains($qCreateTrue[0][0], 'AS "bootgly_target"') && str_contains($qCreateTrue[0][0], 'WHERE "bootgly_target"."expires_at" > 0 AND "bootgly_target"."expires_at" <= $7 RETURNING "key_hash"')
-               && $pgSwapTrue === true && $pgSwapFalse === false && count($qSwapTrue) === 1 && str_contains($qSwapTrue[0][0], 'UPDATE "public"."bootgly_cache"') && str_contains($qSwapTrue[0][0], 'RETURNING "key_hash"')
-               && $pgEvictTrue === true && $pgEvictFalse === false && count($qEvictTrue) === 1 && str_contains($qEvictTrue[0][0], 'DELETE FROM "public"."bootgly_cache"') && str_contains($qEvictTrue[0][0], 'RETURNING "key_hash"')
+               && $pgSwapTrue === true && $pgSwapFalse === false && count($qSwapTrue) === 1 && str_contains($qSwapTrue[0][0], 'UPDATE "public"."bootgly_cache"') && str_contains($qSwapTrue[0][0], 'AND "payload" = $2') && str_contains($qSwapTrue[0][0], 'RETURNING "key_hash"')
+               && $pgEvictTrue === true && $pgEvictFalse === false && count($qEvictTrue) === 1 && str_contains($qEvictTrue[0][0], 'DELETE FROM "public"."bootgly_cache"') && str_contains($qEvictTrue[0][0], 'AND "payload" = $2') && str_contains($qEvictTrue[0][0], 'RETURNING "key_hash"')
                && $pgRenewTrue === true && $pgRenewFalse === false && count($qRenewTrue) === 2
                && str_contains($qRenewTrue[0][0], 'SELECT "payload"') && str_contains($qRenewTrue[1][0], 'UPDATE "public"."bootgly_cache"') && str_contains($qRenewTrue[1][0], 'AND "payload" = $2') && str_contains($qRenewTrue[1][0], 'RETURNING "key_hash"')
                && $pgDelete === true && count($qDelete) === 1 && str_contains($qDelete[0][0], 'DELETE FROM "public"."bootgly_cache" WHERE "key_hash" = $1')
                && $pgClear === true && count($qClear) === 1 && str_contains($qClear[0][0], 'DELETE FROM "public"."bootgly_cache" WHERE "prefix" = $1')
                && $pgCheck === true && count($qCheck) === 1 && str_contains($qCheck[0][0], 'SELECT "payload" FROM "public"."bootgly_cache"')
-               && $pgInc1 === 11 && count($qInc1) === 2 && str_contains($qInc1[1][0], 'UPDATE "public"."bootgly_cache"') && str_contains($qInc1[1][0], 'RETURNING "key_hash"')
+               && $pgInc1 === 11 && count($qInc1) === 2 && str_contains($qInc1[1][0], 'UPDATE "public"."bootgly_cache"') && str_contains($qInc1[1][0], 'AND "payload" = $2') && str_contains($qInc1[1][0], 'RETURNING "key_hash"')
                && $pgInc0 === 10 && count($qInc0) === 1 && str_contains($qInc0[0][0], 'SELECT "payload"')
                && $pgRemain === 50 && count($qRemain) === 1 && str_contains($qRemain[0][0], 'SELECT "payload", "expires_at"')
                && $pgInvalidate === true && count($qInvalidate) === 1 && str_contains($qInvalidate[0][0], 'position($2 in "tags") > 0')
@@ -739,12 +740,16 @@ return new Test(
          $casRetriedVal = $CasRetryCache->increment('c', 5);
 
          $casExhausted = false;
+         $casFailSelects = 0;
+         $casStartNS = hrtime(true);
          $CasFailCache = new Cache([
             'driver' => 'database',
             'dialect' => 'sqlite',
             'clock' => $Clock,
-            'runner' => static function (string $SQL, array $parameters = []) use ($pgEncodedInt): array {
+            'runner' => static function (string $SQL, array $parameters = []) use ($pgEncodedInt, &$casFailSelects): array {
                if (str_starts_with($SQL, 'SELECT ')) {
+                  $casFailSelects++;
+
                   return ['rows' => [['payload' => $pgEncodedInt]], 'affected' => 1];
                }
 
@@ -757,6 +762,38 @@ return new Test(
          catch (RuntimeException $Exception) {
             $casExhausted = str_contains($Exception->getMessage(), 'counter increment contended.');
          }
+         $casElapsedMs = (hrtime(true) - $casStartNS) / 1_000_000.0;
+
+         // L3-T2 + L4-LOW2: Periodic sweep shares the caller's 50 ms backoff budget
+         // (after 5 locked write attempts, a locked sweep cannot take all 6 fresh attempts)
+         $sweepWriteAttempts = 0;
+         $sweepPurgeAttempts = 0;
+         $sweepNow = 1_700_000_000;
+         $SweepBudgetCache = new Cache([
+            'driver' => 'database',
+            'dialect' => 'sqlite',
+            'clock' => static function () use (&$sweepNow): int {
+               return $sweepNow;
+            },
+            'runner' => static function (string $SQL, array $parameters = []) use (&$sweepWriteAttempts, &$sweepPurgeAttempts): array {
+               if (str_starts_with($SQL, 'DELETE ')) {
+                  $sweepPurgeAttempts++;
+                  throw new RuntimeException('database is locked', 5);
+               }
+               if ($sweepWriteAttempts > 0 && $sweepWriteAttempts < 6) {
+                  $sweepWriteAttempts++;
+                  throw new RuntimeException('database is locked', 5);
+               }
+               $sweepWriteAttempts++;
+
+               return ['rows' => [], 'affected' => 1];
+            },
+         ]);
+         // First store initializes `$swept = $sweepNow`; second store +400s later hits 5 locked attempts then succeeds & triggers sweep
+         $SweepBudgetCache->store('seed', 'ok');
+         $sweepNow += 400;
+         $sweepWriteAttempts = 1;
+         $SweepBudgetCache->store('contended', 'ok');
 
          yield assert(
             assertion: $c1 === 1 && $c2 === 5 && $c3 === 3 && $cZero === 3
@@ -769,8 +806,11 @@ return new Test(
                && array_filter($directNeg) === $directNeg
                && $directHuge === [Cache::HORIZON, Cache::HORIZON, Cache::HORIZON]
                && $casRetriedVal === 15 && $casUpdates === 3
-               && $casExhausted === true,
-            description: 'increment/decrement keep fixed-window expiry and tags, refuse non-int types/overflow, handle CAS retry & exhaustion, and enforce direct-driver TTL bounds'
+               && $casExhausted === true
+               && $casFailSelects < 32
+               && $casElapsedMs < 250.0
+               && $sweepPurgeAttempts >= 1 && $sweepPurgeAttempts < 6,
+            description: 'increment/decrement keep fixed-window expiry and tags, refuse non-int types/overflow, handle CAS retry & shared 50 ms backoff cap across sweep (<32 CAS & <6 purge attempts, PERF-L5/L3-L2/L3-T2), and enforce direct-driver TTL bounds'
          );
 
          // # 3d. Tags (incl. empty tag '', pipes, NUL, wildcards, case-sensitivity, substrings), prefix isolation, resolve(), delete(), purge(), zero SQLite RETURNING

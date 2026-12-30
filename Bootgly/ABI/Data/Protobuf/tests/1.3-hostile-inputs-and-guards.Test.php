@@ -921,6 +921,25 @@ return new Test(
          $mapCumRejected = $Error->Kind === Kinds::ElementsExceeded;
       }
 
+      // T3: exact 100/101 maxElements boundaries for repeated string (#10, tag 0x52) and repeated message (#11, tag 0x5a)
+      $repStr100Ok = count(Protobuf::decode(str_repeat("\x52\x01a", 100), HostileTarget_1_3::class, maxElements: 100)->strings) === 100;
+      $repStr101Rejected = false;
+      try {
+         Protobuf::decode(str_repeat("\x52\x01a", 101), HostileTarget_1_3::class, maxElements: 100);
+      }
+      catch (Failure $Error) {
+         $repStr101Rejected = $Error->Kind === Kinds::ElementsExceeded;
+      }
+
+      $repMsg100Ok = count(Protobuf::decode(str_repeat("\x5a\x00", 100), HostileTarget_1_3::class, maxElements: 100)->Children) === 100;
+      $repMsg101Rejected = false;
+      try {
+         Protobuf::decode(str_repeat("\x5a\x00", 101), HostileTarget_1_3::class, maxElements: 100);
+      }
+      catch (Failure $Error) {
+         $repMsg101Rejected = $Error->Kind === Kinds::ElementsExceeded;
+      }
+
       yield assert(
          assertion: count($Ok100->bools) === 100
             && $pack101Rejected === true
@@ -933,8 +952,12 @@ return new Test(
             && $twoPackRejected === true
             && $nestedCumRejected === true
             && $mapCumOk === true
-            && $mapCumRejected === true,
-         description: 'maxElements enforces exact cumulative budget across packed bool/fixed32/fixed64, multi-pack, nested and map entries'
+            && $mapCumRejected === true
+            && $repStr100Ok === true
+            && $repStr101Rejected === true
+            && $repMsg100Ok === true
+            && $repMsg101Rejected === true,
+         description: 'maxElements enforces exact cumulative budget across packed bool/fixed32/fixed64, multi-pack, nested, map, repeated string and repeated message entries (T3)'
       );
 
       // # Linear O(N) decode & O(1) encode DoS regression pins + UTF-8 batching error precedence (R1-01, R1-05, R2-L1-02..04)

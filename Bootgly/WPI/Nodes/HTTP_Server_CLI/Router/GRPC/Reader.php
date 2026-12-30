@@ -11,14 +11,28 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC;
 
 
+use const PHP_INT_MAX;
+use function array_is_list;
+use function count;
+use function enum_exists;
+use function intdiv;
+use function is_array;
+use function is_bool;
+use function is_float;
+use function is_int;
+use function is_string;
+use function spl_object_id;
 use function strlen;
 use function substr;
 use InvalidArgumentException;
+use ReflectionClass;
+use ReflectionNamedType;
 
 use Bootgly\ABI\Data\Protobuf;
 use Bootgly\ABI\Data\Protobuf\Failure as ProtobufFailure;
 use Bootgly\ABI\Data\Protobuf\Failure\Kinds as ProtobufKinds;
 use Bootgly\ABI\Data\Protobuf\Message;
+use Bootgly\ABI\Data\Protobuf\Message\Unknown;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\API\RPC\GRPC\Codes;
@@ -64,8 +78,16 @@ final class Reader
    private Request $Request;
    private Context $Context;
    private Buffers $Buffers;
+   private Buffers $Retained;
 
    // * Metadata
+   /**
+    * Cached per-class property layout: `[objectBytes, measurablePublicProperties]`,
+    * avoiding `get_object_vars()` HashTable materialization on every weighed message.
+    *
+    * @var array<class-string<Message>,array{0:int,1:list<string>}>
+    */
+   private static array $layouts = [];
    /** Whether clean EOF or a terminal read failure has been reached. */
    public private(set) bool $ended = false;
    /** Total decoded request messages delivered so far. */
@@ -111,15 +133,18 @@ final class Reader
       $this->Request = $Request;
       $this->Context = $Context;
       $this->Buffers = new Buffers(Shares::Inbound);
+      $this->Retained = new Buffers(Shares::Inbound);
    }
    public function __destruct ()
    {
       $this->Buffers->release();
+      $this->Retained->release();
    }
 
    /**
-    * Release any retained inbound LPM byte buffer and worker `Shares::Inbound`
-    * ledger reservation. Idempotent.
+    * Release any retained inbound LPM wire byte buffer and its `Shares::Inbound`
+    * reservation without dropping the delivered decoded-message reservation
+    * (which stays charged until `release()` at RPC teardown). Idempotent.
     */
    public function close (): void
    {
@@ -127,6 +152,26 @@ final class Reader
       $this->offset = 0;
       $this->ended = true;
       $this->Buffers->release();
+   }
+
+   /**
+    * Release the worker `Shares::Inbound` reservation held for the most
+    * recently delivered decoded message. Idempotent.
+    */
+   public function release (): void
+   {
+      $this->Retained->release();
+   }
+
+   /**
+    * Re-weigh `$Message` and update the retained decoded-message `Shares::Inbound`
+    * reservation (for example, shrinking after a subscription handler strips
+    * captured `$Unknowns` before parking).
+    */
+   public function retain (Message $Message): bool
+   {
+      // :
+      return $this->Retained->reserve(self::weigh($Message));
    }
 
    /**
@@ -195,6 +240,21 @@ final class Reader
             }
             catch (ProtobufFailure $Failure) {
                $this->abort(self::convert($Failure));
+            }
+
+            // @ Charge the decoded message footprint (properties, strings, arrays,
+            //   submessages, and captured `$Unknowns`) against worker `Shares::Inbound`
+            //   BEFORE returning it so Unary, ServerStream, ClientStream, and BidiStream
+            //   calls cannot park uncompressed gzip bombs uncharged. Stop walking as
+            //   soon as the footprint exceeds the remaining share capacity.
+            $available = $this->Retained->available;
+            $ceiling = $available < PHP_INT_MAX ? $available + 1 : PHP_INT_MAX;
+            if ($this->Retained->reserve(self::weigh($Message, $ceiling)) === false) {
+               $Message = null;
+               $this->abort(new Status(
+                  Codes::ResourceExhausted,
+                  'gRPC decoded message exceeds worker inbound memory budget.'
+               ));
             }
 
             $this->received++;
@@ -336,8 +396,11 @@ final class Reader
    }
 
    /**
-    * Record a terminal read failure, drop buffered bytes and worker budget
-    * reservation, and throw the failure.
+    * Record a terminal read failure, drop buffered inbound wire bytes, and
+    * throw the failure. Any previously delivered message's `$Retained`
+    * reservation stays charged until `release()` at RPC teardown (or
+    * `__destruct()`) so suspending `catch`/`finally` cleanup cannot park
+    * already-delivered messages uncharged.
     *
     * @throws Status
     */
@@ -347,6 +410,201 @@ final class Reader
       $this->close();
 
       throw $Status;
+   }
+
+   /**
+    * Estimate the in-memory Zend MM footprint (in bytes) retained by a decoded
+    * Protobuf `Message` (object header + property slots, strings, arrays, nested
+    * submessages, and captured `$Unknowns`) for `Shares::Inbound` accounting,
+    * stopping early once `$ceiling` is reached.
+    */
+   private static function weigh (Message $Message, int $ceiling = PHP_INT_MAX): int
+   {
+      $class = $Message::class;
+      if (isSet(self::$layouts[$class]) === false) {
+         if (count(self::$layouts) >= 1_024) {
+            self::$layouts = [];
+         }
+         self::$layouts[$class] = self::inspect($class);
+      }
+      [$objectBytes, $properties] = self::$layouts[$class];
+      if ($properties === [] && $Message->Unknowns === []) {
+         // : Fast path for scalar-only messages without unknowns (zero `$seen` allocation)
+         return $objectBytes;
+      }
+
+      /** @var array<int,true> $seen */
+      $seen = [];
+
+      // :
+      return self::measure($Message, $seen, $ceiling);
+   }
+
+   /**
+    * Recursively measure a decoded Protobuf value with object-cycle protection,
+    * Zend MM bin rounding on object property tables & HashTables, inline scalar
+    * fast-skip, `$ceiling` early exit, and `PHP_INT_MAX` saturation.
+    *
+    * @param array<int,true> $seen
+    */
+   private static function measure (mixed $value, array &$seen, int $ceiling = PHP_INT_MAX): int
+   {
+      if (is_string($value)) {
+         return $value === '' ? 0 : Buffers::weigh(strlen($value));
+      }
+
+      if (is_array($value)) {
+         $count = count($value);
+         if ($count === 0) {
+            return 0;
+         }
+
+         // ! PHP allocates power-of-two HashTable capacity >= 8 slots:
+         //   16 B/slot for packed lists, 40 B/slot for associative maps, plus 56 B header.
+         $slots = 8;
+         while ($slots < $count && $slots < 0x4000_0000) {
+            $slots <<= 1;
+         }
+         $slotBytes = array_is_list($value) ? 16 : 40;
+         $tableBytes = $slots > intdiv(PHP_INT_MAX - 56, $slotBytes)
+            ? PHP_INT_MAX - 56
+            : Buffers::weigh($slots * $slotBytes);
+         $bytes = $tableBytes > PHP_INT_MAX - 56 ? PHP_INT_MAX : 56 + $tableBytes;
+         if ($bytes >= $ceiling) {
+            return $bytes;
+         }
+
+         foreach ($value as $key => $item) {
+            if (is_string($key) && $key !== '') {
+               $add = Buffers::weigh(strlen($key));
+               $bytes = $add > PHP_INT_MAX - $bytes ? PHP_INT_MAX : $bytes + $add;
+               if ($bytes >= $ceiling) {
+                  return $bytes;
+               }
+            }
+            if ($item === '' || $item === [] || is_int($item) || is_bool($item) || is_float($item) || $item === null) {
+               continue;
+            }
+            $add = self::measure($item, $seen, $ceiling - $bytes);
+            $bytes = $add > PHP_INT_MAX - $bytes ? PHP_INT_MAX : $bytes + $add;
+            if ($bytes >= $ceiling) {
+               return $bytes;
+            }
+         }
+
+         return $bytes;
+      }
+
+      if ($value instanceof Unknown) {
+         $bytes = 112;
+         if (is_string($value->value) && $value->value !== '') {
+            $add = Buffers::weigh(strlen($value->value));
+            $bytes = $add > PHP_INT_MAX - $bytes ? PHP_INT_MAX : $bytes + $add;
+         }
+
+         return $bytes;
+      }
+
+      if ($value instanceof Message) {
+         $id = spl_object_id($value);
+         if (isSet($seen[$id])) {
+            return 0;
+         }
+         $seen[$id] = true;
+
+         // ! Use cached class layout instead of `get_object_vars()` so Zend Engine
+         //   never materializes a permanent `zobj->properties` HashTable on the message.
+         $class = $value::class;
+         if (isSet(self::$layouts[$class]) === false) {
+            if (count(self::$layouts) >= 1_024) {
+               self::$layouts = [];
+            }
+            self::$layouts[$class] = self::inspect($class);
+         }
+         [$bytes, $properties] = self::$layouts[$class];
+         if ($bytes >= $ceiling) {
+            return $bytes;
+         }
+
+         if ($value->Unknowns !== []) {
+            $add = self::measure($value->Unknowns, $seen, $ceiling - $bytes);
+            $bytes = $add > PHP_INT_MAX - $bytes ? PHP_INT_MAX : $bytes + $add;
+            if ($bytes >= $ceiling) {
+               return $bytes;
+            }
+         }
+
+         foreach ($properties as $name) {
+            $property = $value->{$name} ?? null;
+            if (
+               $property === null
+               || $property === ''
+               || $property === []
+               || is_int($property)
+               || is_bool($property)
+               || is_float($property)
+            ) {
+               continue;
+            }
+            $add = self::measure($property, $seen, $ceiling - $bytes);
+            $bytes = $add > PHP_INT_MAX - $bytes ? PHP_INT_MAX : $bytes + $add;
+            if ($bytes >= $ceiling) {
+               return $bytes;
+            }
+         }
+
+         return $bytes;
+      }
+
+      // : Scalar (`int`, `float`, `bool`, `null`, enum)
+      return 0;
+   }
+
+   /**
+    * Inspect a `Message` subclass once to cache its Zend MM object footprint
+    * (`zend_object` header + 16 B per instance property slot) and the subset of
+    * public instance properties that can retain variable-size heap allocations.
+    *
+    * @param class-string<Message> $class
+    *
+    * @return array{0:int,1:list<string>}
+    */
+   private static function inspect (string $class): array
+   {
+      $Reflection = new ReflectionClass($class);
+      $slots = 0;
+      $properties = [];
+
+      foreach ($Reflection->getProperties() as $Property) {
+         if ($Property->isStatic()) {
+            continue;
+         }
+         $slots++;
+
+         $name = $Property->getName();
+         if ($name === 'Unknowns' || $Property->isPublic() === false) {
+            continue;
+         }
+
+         $Type = $Property->getType();
+         if ($Type instanceof ReflectionNamedType) {
+            $typeName = $Type->getName();
+            if (
+               $typeName === 'int'
+               || $typeName === 'float'
+               || $typeName === 'bool'
+               || $typeName === 'null'
+               || enum_exists($typeName)
+            ) {
+               continue;
+            }
+         }
+
+         $properties[] = $name;
+      }
+
+      // : `zend_object` header (~40 B) + 16 B per slot (`Buffers::weigh(n)` adds 24 B + bin rounding)
+      return [Buffers::weigh(16 + $slots * 16), $properties];
    }
 
    /**

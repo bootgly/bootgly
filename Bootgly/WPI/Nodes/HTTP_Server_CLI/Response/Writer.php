@@ -16,15 +16,11 @@ use function count;
 use function dechex;
 use function hrtime;
 use function intdiv;
-use function is_array;
 use function is_finite;
 use function is_resource;
-use function is_string;
 use function max;
 use function pack;
-use function preg_match;
 use function strlen;
-use function strspn;
 use function substr;
 use function time;
 use Closure;
@@ -76,31 +72,6 @@ final class Writer implements Disconnecting, Resuming
 {
    /** Minimum confirmed drained bytes required to refresh the stall clock (H-HSC-22). */
    private const int PROGRESS_QUANTUM = 16_384;
-   /** Lowercase RFC 9110 token characters valid in HTTP/2 and HTTP/1.1 trailer names. */
-   private const string LOWER_TCHAR = "!#\$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz";
-   /**
-    * Header field names forbidden in HTTP/2 & HTTP/1.1 trailers (RFC 9113 §8.2.2
-    * connection-specific fields + RFC 9110 §6.5.1 framing/routing/trailer fields).
-    *
-    * @var array<string, true>
-    */
-   private const array FORBIDDEN_TRAILERS = [
-      'authorization' => true,
-      'connection' => true,
-      'content-length' => true,
-      'cookie' => true,
-      'host' => true,
-      'keep-alive' => true,
-      'proxy-authenticate' => true,
-      'proxy-authorization' => true,
-      'proxy-connection' => true,
-      'set-cookie' => true,
-      'te' => true,
-      'trailer' => true,
-      'transfer-encoding' => true,
-      'upgrade' => true,
-      'www-authenticate' => true,
-   ];
 
    // * Config
    /** Per-stream pending-output watermark in bytes before `write()` parks the Fiber. */
@@ -367,66 +338,8 @@ final class Writer implements Disconnecting, Resuming
       array $trailers
    ): array
    {
-      $pairs = [];
-
-      foreach ($trailers as $rawName => $rawValue) {
-         // ! PHP coerces all-decimal string keys (`'123'`) to `int`; restore string form
-         $name = (string) $rawName;
-         if ($name === '') {
-            throw new InvalidArgumentException('Trailer field name must be a non-empty string.');
-         }
-         if ($name[0] === ':') {
-            throw new InvalidArgumentException("Pseudo-header '{$name}' is forbidden in HTTP trailers.");
-         }
-         if (strspn($name, self::LOWER_TCHAR) !== strlen($name)) {
-            throw new InvalidArgumentException(
-               "Trailer field name '{$name}' must be a lowercase RFC 9110 token."
-            );
-         }
-         if (isSet(self::FORBIDDEN_TRAILERS[$name])) {
-            throw new InvalidArgumentException(
-               "Header field '{$name}' is forbidden in HTTP trailers."
-            );
-         }
-
-         $values = is_array($rawValue) ? $rawValue : [$rawValue];
-         if ($values === []) {
-            throw new InvalidArgumentException(
-               "Trailer field '{$name}' must provide at least one string value."
-            );
-         }
-
-         foreach ($values as $value) {
-            if (is_string($value) === false) {
-               throw new InvalidArgumentException(
-                  "Trailer field '{$name}' value must be a string."
-               );
-            }
-            if (
-               $value !== ''
-               && (
-                  $value[0] === ' '
-                  || $value[0] === "\t"
-                  || $value[-1] === ' '
-                  || $value[-1] === "\t"
-               )
-            ) {
-               throw new InvalidArgumentException(
-                  "Trailer field '{$name}' value must not have leading or trailing whitespace."
-               );
-            }
-            if (preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $value) === 1) {
-               throw new InvalidArgumentException(
-                  "Trailer field '{$name}' value contains forbidden control characters."
-               );
-            }
-
-            $pairs[] = [$name, $value];
-         }
-      }
-
       // :
-      return $pairs;
+      return Header::verify($trailers);
    }
 
    /**

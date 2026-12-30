@@ -26,7 +26,6 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Body;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 
 
 trait Raw
@@ -283,6 +282,7 @@ trait Raw
       //   transfer modes (`stream`/`chunked`/`encoded`, R2-05) fail-closed;
       //   otherwise validate and emit chunked transfer coding with trailing header section.
       if ($this->trailers !== [] && $Request->method !== 'HEAD') {
+         $trailerPairs = Header::verify($this->trailers);
          if ($Request->protocol === 'HTTP/1.0') {
             throw new LogicException('HTTP/1.0 responses do not support trailing header fields.');
          }
@@ -294,7 +294,6 @@ trait Raw
                'Buffered Response::$trailers cannot be combined with file uploads, chunked, or pre-encoded HTTP/1.1 responses.'
             );
          }
-         $trailerPairs = Writer::validate($this->trailers);
          $Header->own('Content-Length');
          $Header->own('Transfer-Encoding', 'chunked');
          $Header->build();

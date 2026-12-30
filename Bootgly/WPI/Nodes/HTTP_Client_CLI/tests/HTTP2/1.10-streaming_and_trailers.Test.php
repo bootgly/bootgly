@@ -622,7 +622,9 @@ return new Test(
          $PadActive->outbox = '';
       }
 
-      // (d) Legitimate padded DATA frames (80 × 1024B payload + 128B padding) with normal acknowledge() succeed 100%
+      // (d) T5 + L3-L1: Legitimate long heavily-padded DATA stream with interleaved empty frames
+      //     (400 × 1024B payload + 255B padding = 102 KiB padding > 64 KiB, plus 80 empty DATA frames > 64)
+      //     with normal acknowledge() succeeds 100%, pinning BOTH flat padding-byte and flat empty-frame caps
       $Legit = new Session;
       $Legit->limit = 0;
       $Legit->wireLimit = 0;
@@ -631,12 +633,15 @@ return new Test(
       $Legit->feed(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $lgId, HPACK::encode([[':status', '200']])), 0);
       $Legit->outbox = '';
       $lgChunk = str_repeat('L', 1024);
-      $lgPad = str_repeat("\x00", 128);
+      $lgPad = str_repeat("\x00", 255);
       $lgAssembled = '';
       $lgStreamWU = 0;
-      for ($i = 0; $i < 80; $i++) {
-         $flags = HTTP2::FLAG_PADDED | ($i === 79 ? HTTP2::FLAG_END_STREAM : 0);
-         $Legit->feed(Frame::pack(HTTP2::FRAME_DATA, $flags, $lgId, "\x80" . $lgChunk . $lgPad), 0);
+      for ($i = 0; $i < 400; $i++) {
+         if ($i % 5 === 0) {
+            $Legit->feed(Frame::pack(HTTP2::FRAME_DATA, 0, $lgId, ''), 0);
+         }
+         $flags = HTTP2::FLAG_PADDED | ($i === 399 ? HTTP2::FLAG_END_STREAM : 0);
+         $Legit->feed(Frame::pack(HTTP2::FRAME_DATA, $flags, $lgId, "\xFF" . $lgChunk . $lgPad), 0);
          if (isSet($Legit->Streams[$lgId])) {
             $LgStream = $Legit->Streams[$lgId];
             foreach ($LgStream->chunks as $piece) {
@@ -658,6 +663,33 @@ return new Test(
          }
       }
 
+      // (e) L2-L1 / L3-M1: Client response header list > 8× `$list` resets ONLY that stream
+      //     (RST_STREAM(CANCEL), 'Response Headers Too Large') while sibling stream B survives 200 OK
+      $ClientOv = new Session;
+      $settle($ClientOv);
+      $ovA = $ClientOv->open('GET', 'https', 'example.com', '/huge-headers', []);
+      $ovB = $ClientOv->open('GET', 'https', 'example.com', '/sibling', []);
+      $ClientOv->outbox = '';
+      // 4,044 B block of 1-byte static `:status 200` (0x88) expands to ~182 KB (> 8× default 16 KiB `$list`)
+      $ClientOv->feed(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $ovA, str_repeat("\x88", 4_044)), 0);
+      $ovOut = $parse($ClientOv->outbox);
+      $ClientOv->outbox = '';
+      $ClientOv->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $ovB, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $ovB, 'sib-survived'),
+         0
+      );
+      $ovHasGoaway = false;
+      $ovResetA = false;
+      foreach ($ovOut as $f) {
+         if ($f['type'] === HTTP2::FRAME_GOAWAY) {
+            $ovHasGoaway = true;
+         }
+         if ($f['type'] === HTTP2::FRAME_RST_STREAM && $f['stream'] === $ovA) {
+            $ovResetA = true;
+         }
+      }
+
       yield assert(
          assertion: $ampPausedWU === 0
             && $ampWireFed < 1_048_576
@@ -673,9 +705,14 @@ return new Test(
             && ($PadActive->done[$paId]['error'] ?? null) === Errors::EnhanceYourCalm
             && ($PadActive->done[$paId]['status'] ?? null) === 'Control Flood'
             && ($Legit->done[$lgId]['error'] ?? null) === null
-            && strlen($lgAssembled) === 81_920
-            && $lgStreamWU >= 2,
-         description: 'H2: paused streaming Session emits zero stream WINDOW_UPDATEs on padded floods, aborts non-consecutive empty/padding amplification fail-closed well below 1 MiB, and delivers legitimate padded streams cleanly'
+            && strlen($lgAssembled) === 409_600
+            && $lgStreamWU >= 8
+            && $ovHasGoaway === false
+            && $ovResetA === true
+            && ($ClientOv->done[$ovA]['status'] ?? null) === 'Response Headers Too Large'
+            && ($ClientOv->done[$ovB]['code'] ?? 0) === 200
+            && ($ClientOv->done[$ovB]['body'] ?? '') === 'sib-survived',
+         description: 'H2 + T5 + L2-L1/L3-M1: paused streaming Session stops padded floods, delivers 400-frame/102KiB-padded + 80-empty-frame legitimate streams, and isolates >8x response header overflows per stream so sibling streams survive'
       );
    }
 );

@@ -113,7 +113,10 @@ final class Merge
     * @param int $depth Maximum container nesting depth (must be `>= 1`).
     *
     * @return mixed Minimal RFC 7396 merge patch (`stdClass` or `array` matching
-    *               `$result`'s shape when both inputs are objects).
+    *               `$result`'s shape when both inputs are objects; in array mode,
+    *               a non-empty map patch whose changed/removed keys form a
+    *               sequential `0..n-1` list is wrapped as `stdClass` so
+    *               `apply()` and `json_encode()` keep object semantics).
     *
     * @throws ValueError On `$depth < 1`, exceeded depth, circular `stdClass`
     *                    references or leading-NUL property names on `stdClass`.
@@ -359,8 +362,12 @@ final class Merge
          }
       }
 
-      // : Preserve result's object shape (`stdClass` vs array)
-      return $resultIsObject === true ? self::wrap($patch) : $patch;
+      // : Preserve result's object shape (`stdClass` vs array), wrapping
+      //   sequential integer-keyed map patches (`0..n-1`) as `stdClass` so
+      //   `apply()` and `json_encode()` never misread them as JSON arrays.
+      return ($resultIsObject === true || ($patch !== [] && array_is_list($patch) === true))
+         ? self::wrap($patch)
+         : $patch;
    }
 
    /**

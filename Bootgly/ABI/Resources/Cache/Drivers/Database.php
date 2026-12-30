@@ -31,6 +31,7 @@ use function is_nan;
 use function is_scalar;
 use function is_string;
 use function max;
+use function min;
 use function preg_match;
 use function random_int;
 use function serialize;
@@ -80,6 +81,9 @@ use Bootgly\ABI\Resources\Cache\Driver;
  * - `Config::$Runner` accepts either a canonical statement runner (such as `SQL::pin()`)
  *   or a zero-argument per-process runner factory `Closure(): Closure`; a forked child
  *   keeps any inherited factory runner unused so it never closes the parent's socket.
+ * - Retries cap cumulative backoff sleep at `50 ms` per call so synchronous event-loop
+ *   workers stay responsive under contention; high-contention hot counters belong in
+ *   Redis or shared memory (`APCu` / `Shared`).
  */
 class Database extends Driver implements Atomic
 {
@@ -104,6 +108,8 @@ class Database extends Driver implements Atomic
    private const int RETRIES = 6;
    /** Compare-and-swap attempts for `increment()`, `renew()`, `swap()` and `evict()`. */
    private const int ATTEMPTS = 32;
+   /** Maximum cumulative backoff sleep in microseconds per public call (`50 ms`). */
+   private const int BACKOFF_CAP = 50_000;
 
    // * Metadata
    private string $dialect;
@@ -239,8 +245,9 @@ class Database extends Driver implements Atomic
             . ' "updated_at" = excluded."updated_at"';
       }
 
-      $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now]);
-      $this->sweep($now);
+      $slept = 0;
+      $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now], $slept);
+      $this->sweep($now, $slept);
 
       // :
       return true;
@@ -250,6 +257,17 @@ class Database extends Driver implements Atomic
     * @param array<int,string> $tags
     */
    public function create (string $key, #[SensitiveParameter] mixed $value, int $TTL = 0, array $tags = []): bool
+   {
+      $slept = 0;
+
+      // :
+      return $this->insert($key, $value, $TTL, $tags, $slept);
+   }
+
+   /**
+    * @param array<int,string> $tags
+    */
+   private function insert (string $key, #[SensitiveParameter] mixed $value, int $TTL, array $tags, int &$slept): bool
    {
       $now = $this->now;
       $expires = self::expire($now, $TTL);
@@ -270,12 +288,12 @@ class Database extends Driver implements Atomic
             . ' "updated_at" = EXCLUDED."updated_at"'
             . ' WHERE "bootgly_target"."expires_at" > 0 AND "bootgly_target"."expires_at" <= $7'
             . ' RETURNING "key_hash"';
-         $result = $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now, $now]);
+         $result = $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now, $now], $slept);
          if ($result['rows'] === []) {
             return false;
          }
 
-         $this->sweep($now);
+         $this->sweep($now, $slept);
 
          // :
          return true;
@@ -284,12 +302,12 @@ class Database extends Driver implements Atomic
       if ($this->dialect === 'mysql') {
          // @ Evict only an expired occupant first, then rely on PK uniqueness for atomicity
          $evict = "DELETE FROM {$table} WHERE `key_hash` = ? AND `expires_at` > 0 AND `expires_at` <= ?";
-         $this->execute($evict, [$hash, $now]);
+         $this->execute($evict, [$hash, $now], $slept);
 
          $insert = "INSERT INTO {$table} (`key_hash`, `prefix`, `payload`, `tags`, `expires_at`, `updated_at`)"
             . ' VALUES (?, ?, ?, ?, ?, ?)';
          try {
-            $result = $this->execute($insert, [$hash, $prefix, $payload, $encodedTags, $expires, $now]);
+            $result = $this->execute($insert, [$hash, $prefix, $payload, $encodedTags, $expires, $now], $slept);
          }
          catch (Throwable $Throwable) {
             if ($this->collide($Throwable) === true) {
@@ -303,7 +321,7 @@ class Database extends Driver implements Atomic
             return false;
          }
 
-         $this->sweep($now);
+         $this->sweep($now, $slept);
 
          // :
          return true;
@@ -319,12 +337,12 @@ class Database extends Driver implements Atomic
          . ' "expires_at" = excluded."expires_at",'
          . ' "updated_at" = excluded."updated_at"'
          . ' WHERE "bootgly_target"."expires_at" > 0 AND "bootgly_target"."expires_at" <= ?';
-      $result = $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now, $now]);
+      $result = $this->execute($SQL, [$hash, $prefix, $payload, $encodedTags, $expires, $now, $now], $slept);
       if ($result['affected'] <= 0) {
          return false;
       }
 
-      $this->sweep($now);
+      $this->sweep($now, $slept);
 
       // :
       return true;
@@ -361,10 +379,11 @@ class Database extends Driver implements Atomic
 
       // @@ Decoded CAS for floats (`-0.0 === 0.0`, nested `NAN`), objects, enums and deep arrays
       $select = $this->select();
+      $slept = 0;
       for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
          $now = $this->now;
          $expires = self::expire($now, $TTL);
-         $selected = $this->execute($select, [$hash, $now]);
+         $selected = $this->execute($select, [$hash, $now], $slept);
          $row = $selected['rows'][0] ?? null;
          if ($row === null) {
             return false;
@@ -376,11 +395,13 @@ class Database extends Driver implements Atomic
             return false;
          }
 
-         if ($this->replace($hash, $stored, $prefix, $newPayload, $encodedTags, $expires, $now)) {
+         if ($this->replace($hash, $stored, $prefix, $newPayload, $encodedTags, $expires, $now, $slept)) {
             return true;
          }
 
-         usleep(random_int(250, 2_000) * ($attempt + 1));
+         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+            break;
+         }
       }
 
       // :
@@ -403,9 +424,10 @@ class Database extends Driver implements Atomic
 
       // @@ Decoded CAS for floats (`-0.0 === 0.0`, nested `NAN`), objects, enums and deep arrays
       $select = $this->select();
+      $slept = 0;
       for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
          $now = $this->now;
-         $selected = $this->execute($select, [$hash, $now]);
+         $selected = $this->execute($select, [$hash, $now], $slept);
          $row = $selected['rows'][0] ?? null;
          if ($row === null) {
             return false;
@@ -417,11 +439,13 @@ class Database extends Driver implements Atomic
             return false;
          }
 
-         if ($this->remove($hash, $stored, $now)) {
+         if ($this->remove($hash, $stored, $now, $slept)) {
             return true;
          }
 
-         usleep(random_int(250, 2_000) * ($attempt + 1));
+         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+            break;
+         }
       }
 
       // :
@@ -464,10 +488,11 @@ class Database extends Driver implements Atomic
       }
 
       // @@ Verify decodability under `Config::$classes`, then CAS-renew against those exact bytes
+      $slept = 0;
       for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
          $now = $this->now;
          $expires = self::expire($now, $TTL);
-         $selected = $this->execute($select, [$hash, $now]);
+         $selected = $this->execute($select, [$hash, $now], $slept);
          $row = $selected['rows'][0] ?? null;
          if ($row === null) {
             return false;
@@ -479,31 +504,33 @@ class Database extends Driver implements Atomic
          }
 
          if ($this->dialect === 'pgsql') {
-            $updated = $this->execute($update, [$hash, $stored, $expires, $now, $now]);
+            $updated = $this->execute($update, [$hash, $stored, $expires, $now, $now], $slept);
             if ($updated['rows'] !== []) {
                return true;
             }
          }
          else if ($this->dialect === 'mysql') {
-            $updated = $this->execute($update, [$expires, $now, $hash, $stored, $now]);
+            $updated = $this->execute($update, [$expires, $now, $hash, $stored, $now], $slept);
             if ($updated['affected'] > 0) {
                return true;
             }
 
             // ? MySQL counts changed rows only (not matched rows): confirm same-second renewal
-            $check = $this->execute($probe, [$hash, $stored, $expires, $now]);
+            $check = $this->execute($probe, [$hash, $stored, $expires, $now], $slept);
             if ($check['rows'] !== []) {
                return true;
             }
          }
          else {
-            $updated = $this->execute($update, [$expires, $now, $hash, $stored, $now]);
+            $updated = $this->execute($update, [$expires, $now, $hash, $stored, $now], $slept);
             if ($updated['affected'] > 0) {
                return true;
             }
          }
 
-         usleep(random_int(250, 2_000) * ($attempt + 1));
+         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+            break;
+         }
       }
 
       // :
@@ -598,18 +625,21 @@ class Database extends Driver implements Atomic
       }
 
       // @@ Atomic compare-and-swap (keeps existing `expires_at` and `tags` untouched on live counters)
+      $slept = 0;
       for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
          $now = $this->now;
-         $selected = $this->execute($select, [$hash, $now]);
+         $selected = $this->execute($select, [$hash, $now], $slept);
          $row = $selected['rows'][0] ?? null;
 
          // ?: Absent or expired — create atomically at `$by`
          if ($row === null) {
-            if ($this->create($key, $by, $TTL) === true) {
+            if ($this->insert($key, $by, $TTL, [], $slept) === true) {
                return $by;
             }
 
-            usleep(random_int(250, 2_000) * ($attempt + 1));
+            if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+               break;
+            }
 
             continue;
          }
@@ -633,19 +663,21 @@ class Database extends Driver implements Atomic
          $nextPayload = self::encode($next);
 
          if ($this->dialect === 'pgsql') {
-            $updated = $this->execute($update, [$hash, $stored, $nextPayload, $now, $now]);
+            $updated = $this->execute($update, [$hash, $stored, $nextPayload, $now, $now], $slept);
             if ($updated['rows'] !== []) {
                return $next;
             }
          }
          else {
-            $updated = $this->execute($update, [$nextPayload, $now, $hash, $stored, $now]);
+            $updated = $this->execute($update, [$nextPayload, $now, $hash, $stored, $now], $slept);
             if ($updated['affected'] > 0) {
                return $next;
             }
          }
 
-         usleep(random_int(250, 2_000) * ($attempt + 1));
+         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+            break;
+         }
       }
 
       throw new RuntimeException('Cache Database driver: counter increment contended.');
@@ -722,6 +754,18 @@ class Database extends Driver implements Atomic
 
    public function purge (): int
    {
+      $slept = 0;
+
+      // :
+      return $this->reclaim($slept);
+   }
+
+   /**
+    * Reclaim expired rows of this prefix while sharing the caller's `$slept`
+    * backoff budget.
+    */
+   private function reclaim (int &$slept): int
+   {
       $prefix = $this->Config->prefix;
       $now = $this->now;
       $table = $this->table;
@@ -742,7 +786,7 @@ class Database extends Driver implements Atomic
          $parameters = [$prefix, $now];
       }
 
-      $result = $this->execute($SQL, $parameters);
+      $result = $this->execute($SQL, $parameters, $slept);
 
       // :
       return max(0, $result['affected']);
@@ -780,6 +824,7 @@ class Database extends Driver implements Atomic
       string $encodedTags,
       int $expires,
       int $now,
+      int &$slept = 0,
    ): bool
    {
       $table = $this->table;
@@ -789,7 +834,7 @@ class Database extends Driver implements Atomic
             . ' SET "prefix" = $3, "payload" = $4, "tags" = $5, "expires_at" = $6, "updated_at" = $7'
             . ' WHERE "key_hash" = $1 AND "payload" = $2 AND ("expires_at" = 0 OR "expires_at" > $8)'
             . ' RETURNING "key_hash"';
-         $result = $this->execute($SQL, [$hash, $expectedPayload, $prefix, $newPayload, $encodedTags, $expires, $now, $now]);
+         $result = $this->execute($SQL, [$hash, $expectedPayload, $prefix, $newPayload, $encodedTags, $expires, $now, $now], $slept);
 
          // :
          return $result['rows'] !== [];
@@ -801,7 +846,7 @@ class Database extends Driver implements Atomic
             . ' WHERE `key_hash` = ?'
             . ' AND CAST(CONVERT(`payload` USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)'
             . ' AND (`expires_at` = 0 OR `expires_at` > ?)';
-         $result = $this->execute($SQL, [$prefix, $newPayload, $encodedTags, $expires, $now, $hash, $expectedPayload, $now]);
+         $result = $this->execute($SQL, [$prefix, $newPayload, $encodedTags, $expires, $now, $hash, $expectedPayload, $now], $slept);
          if ($result['affected'] > 0) {
             return true;
          }
@@ -817,7 +862,7 @@ class Database extends Driver implements Atomic
                . ' AND `expires_at` = ?'
                . ' AND (`expires_at` = 0 OR `expires_at` > ?)'
                . ' LIMIT 1';
-            $check = $this->execute($probe, [$hash, $prefix, $prefix, $newPayload, $encodedTags, $expires, $now]);
+            $check = $this->execute($probe, [$hash, $prefix, $prefix, $newPayload, $encodedTags, $expires, $now], $slept);
 
             // :
             return $check['rows'] !== [];
@@ -831,7 +876,7 @@ class Database extends Driver implements Atomic
       $SQL = "UPDATE {$table}"
          . ' SET "prefix" = ?, "payload" = ?, "tags" = ?, "expires_at" = ?, "updated_at" = ?'
          . ' WHERE "key_hash" = ? AND "payload" = ? AND ("expires_at" = 0 OR "expires_at" > ?)';
-      $result = $this->execute($SQL, [$prefix, $newPayload, $encodedTags, $expires, $now, $hash, $expectedPayload, $now]);
+      $result = $this->execute($SQL, [$prefix, $newPayload, $encodedTags, $expires, $now, $hash, $expectedPayload, $now], $slept);
 
       // :
       return $result['affected'] > 0;
@@ -840,7 +885,7 @@ class Database extends Driver implements Atomic
    /**
     * Atomically delete one live row matching `$expectedPayload`.
     */
-   private function remove (string $hash, #[SensitiveParameter] string $expectedPayload, int $now): bool
+   private function remove (string $hash, #[SensitiveParameter] string $expectedPayload, int $now, int &$slept = 0): bool
    {
       $table = $this->table;
 
@@ -848,7 +893,7 @@ class Database extends Driver implements Atomic
          $SQL = "DELETE FROM {$table}"
             . ' WHERE "key_hash" = $1 AND "payload" = $2 AND ("expires_at" = 0 OR "expires_at" > $3)'
             . ' RETURNING "key_hash"';
-         $result = $this->execute($SQL, [$hash, $expectedPayload, $now]);
+         $result = $this->execute($SQL, [$hash, $expectedPayload, $now], $slept);
 
          // :
          return $result['rows'] !== [];
@@ -859,7 +904,7 @@ class Database extends Driver implements Atomic
             . ' WHERE `key_hash` = ?'
             . ' AND CAST(CONVERT(`payload` USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)'
             . ' AND (`expires_at` = 0 OR `expires_at` > ?)';
-         $result = $this->execute($SQL, [$hash, $expectedPayload, $now]);
+         $result = $this->execute($SQL, [$hash, $expectedPayload, $now], $slept);
 
          // :
          return $result['affected'] > 0;
@@ -868,7 +913,7 @@ class Database extends Driver implements Atomic
       // # SQLite
       $SQL = "DELETE FROM {$table}"
          . ' WHERE "key_hash" = ? AND "payload" = ? AND ("expires_at" = 0 OR "expires_at" > ?)';
-      $result = $this->execute($SQL, [$hash, $expectedPayload, $now]);
+      $result = $this->execute($SQL, [$hash, $expectedPayload, $now], $slept);
 
       // :
       return $result['affected'] > 0;
@@ -916,7 +961,7 @@ class Database extends Driver implements Atomic
     *
     * @return array{rows:array<int,array<string,mixed>>,affected:int}
     */
-   private function execute (string $SQL, #[SensitiveParameter] array $parameters = []): array
+   private function execute (string $SQL, #[SensitiveParameter] array $parameters = [], int &$slept = 0): array
    {
       $Runner = $this->resolve();
 
@@ -947,7 +992,14 @@ class Database extends Driver implements Atomic
                throw new RuntimeException($Throwable->getMessage(), is_int($code) ? $code : 0, $Throwable);
             }
 
-            usleep(random_int(1_000, 10_000) * $attempt);
+            if ($this->backoff(random_int(2_000, 3_300) * $attempt, $slept) === false) {
+               if ($Throwable instanceof RuntimeException) {
+                  throw $Throwable;
+               }
+
+               $code = $Throwable->getCode();
+               throw new RuntimeException($Throwable->getMessage(), is_int($code) ? $code : 0, $Throwable);
+            }
          }
       }
 
@@ -956,10 +1008,31 @@ class Database extends Driver implements Atomic
    }
 
    /**
-    * Opportunistically reclaim expired rows of this prefix once per `SWEEP`
-    * seconds per process; best effort (never fails a write).
+    * Sleep up to the remaining `BACKOFF_CAP` (`50 ms`) budget for this call;
+    * returns `false` once the per-call sleep budget is exhausted.
     */
-   private function sweep (int $now): void
+   private function backoff (int $microseconds, int &$slept): bool
+   {
+      if ($slept >= self::BACKOFF_CAP) {
+         return false;
+      }
+
+      $wait = min($microseconds, self::BACKOFF_CAP - $slept);
+      if ($wait > 0) {
+         usleep($wait);
+         $slept += $wait;
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Opportunistically reclaim expired rows of this prefix once per `SWEEP`
+    * seconds per process; best effort (never fails a write and never exceeds
+    * the caller's remaining `BACKOFF_CAP` budget).
+    */
+   private function sweep (int $now, int &$slept): void
    {
       if ($this->swept === null) {
          $this->swept = $now;
@@ -967,14 +1040,14 @@ class Database extends Driver implements Atomic
          return;
       }
 
-      if ($now - $this->swept < self::SWEEP) {
+      if ($now - $this->swept < self::SWEEP || $slept >= self::BACKOFF_CAP) {
          return;
       }
 
       $this->swept = $now;
 
       try {
-         $this->purge();
+         $this->reclaim($slept);
       }
       catch (Throwable) {
          // ! Best effort: expired rows are already invisible to reads

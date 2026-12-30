@@ -69,6 +69,7 @@ use InvalidArgumentException;
 use LogicException;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionProperty;
 use Throwable;
 
 use const Bootgly\WPI;
@@ -286,6 +287,10 @@ PHP);
          $defer204H11Wire = '';
          $deferH11Wire = '';
          $badH11Wire = '';
+         $badH11EofPrompt = false;
+         $h10EofPrompt = false;
+         $badH10Wire = '';
+         $badH10EofPrompt = false;
          $controlH11Wire = '';
          $h2Streams = [];
 
@@ -297,11 +302,14 @@ PHP);
             $pidBefore = (int) trim($parts1[1] ?? '0');
 
             // Attacker #1: unauthenticated HTTP/1.0 request hitting a legitimate trailer route (/timing)
+            // T7: verify server closes socket promptly (not via client read timeout)
             $Attacker1 = @stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 2.0);
             if (is_resource($Attacker1)) {
-               stream_set_timeout($Attacker1, 3);
-               fwrite($Attacker1, "GET /timing HTTP/1.0\r\nHost: localhost\r\n\r\n");
+               stream_set_timeout($Attacker1, 2);
+               $tStart = hrtime(true);
+               fwrite($Attacker1, "GET /timing HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
                $h10Wire = (string) stream_get_contents($Attacker1);
+               $h10EofPrompt = feof($Attacker1) && (hrtime(true) - $tStart) < 1_000_000_000;
                fclose($Attacker1);
             }
 
@@ -312,6 +320,17 @@ PHP);
                fwrite($Attacker1b, "GET /defer-timing HTTP/1.0\r\nHost: localhost\r\n\r\n");
                $deferH10Wire = (string) stream_get_contents($Attacker1b);
                fclose($Attacker1b);
+            }
+
+            // Attacker #1e (T7): HTTP/1.0 request hitting an invalid-trailer route (/bad-trailer) returns HTTP/1.0 500 + close + notify
+            $Attacker1e = @stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 2.0);
+            if (is_resource($Attacker1e)) {
+               stream_set_timeout($Attacker1e, 2);
+               $tStart = hrtime(true);
+               fwrite($Attacker1e, "GET /bad-trailer HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+               $badH10Wire = (string) stream_get_contents($Attacker1e);
+               $badH10EofPrompt = feof($Attacker1e) && (hrtime(true) - $tStart) < 1_000_000_000;
+               fclose($Attacker1e);
             }
 
             // Negative #1c: deferred HTTP/1.0 user-thrown LogicException with trailers set must return 500 + notify (never 505)
@@ -332,12 +351,15 @@ PHP);
                fclose($Neg204);
             }
 
-            // Attacker #2: HTTP/1.1 request hitting an invalid-trailer route (/bad-trailer)
+            // Attacker #2: HTTP/1.1 keep-alive request hitting an invalid-trailer route (/bad-trailer)
+            // T7: server MUST close the keep-alive connection promptly after 500 (`closeAfterWrite = true`)
             $Attacker2 = @stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 2.0);
             if (is_resource($Attacker2)) {
-               stream_set_timeout($Attacker2, 3);
-               fwrite($Attacker2, "GET /bad-trailer HTTP/1.1\r\nHost: localhost\r\n\r\n");
+               stream_set_timeout($Attacker2, 2);
+               $tStart = hrtime(true);
+               fwrite($Attacker2, "GET /bad-trailer HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
                $badH11Wire = (string) stream_get_contents($Attacker2);
+               $badH11EofPrompt = feof($Attacker2) && (hrtime(true) - $tStart) < 1_000_000_000;
                fclose($Attacker2);
             }
 
@@ -450,12 +472,17 @@ PHP);
                && $pidAfter === $pidBefore
                && str_starts_with($h10Wire, "HTTP/1.0 505 HTTP Version Not Supported\r\n")
                && str_contains($h10Wire, "Connection: close\r\n")
+               && $h10EofPrompt === true
+               && str_starts_with($badH10Wire, "HTTP/1.0 500 Internal Server Error\r\n")
+               && str_contains($badH10Wire, "Connection: close\r\n")
+               && $badH10EofPrompt === true
                && str_starts_with($deferH10Wire, "HTTP/1.0 505 HTTP Version Not Supported\r\n")
                && str_contains($deferH10Wire, "Connection: close\r\n")
                && str_starts_with($deferUserLogicH10Wire, "HTTP/1.0 500 Internal Server Error\r\n")
                && str_starts_with($defer204H11Wire, "HTTP/1.1 500 Internal Server Error\r\n")
                && str_starts_with($badH11Wire, "HTTP/1.1 500 Internal Server Error\r\n")
                && str_contains($badH11Wire, "Connection: close\r\n")
+               && $badH11EofPrompt === true
                && str_starts_with($controlH11Wire, "HTTP/1.1 200 OK\r\n")
                && str_contains($controlH11Wire, "Transfer-Encoding: chunked\r\n")
                && str_contains($controlH11Wire, "server-timing: db;dur=4.2\r\n")
@@ -466,13 +493,13 @@ PHP);
                && ($h2Streams[3]['headers'][':status'] ?? '') === '200'
                && ($h2Streams[3]['body'] ?? '') === 'timed'
                && ($h2Streams[3]['trailers']['server-timing'] ?? '') === 'db;dur=4.2'
-               && count($notifyLines) === 4
+               && count($notifyLines) === 5
                && str_contains($notified, '/timing') === false
                && str_contains($notified, '/defer-timing') === false
                && str_contains($notified, '|/defer-user-logic|' . LogicException::class)
                && str_contains($notified, '|/defer-204-trailer|' . LogicException::class)
                && str_contains($notified, 'Encode|/bad-trailer|' . InvalidArgumentException::class),
-            description: 'H1 + LOW-4: HTTP/1.0 trailer probes (sync & defer) return 505 without error-log amplification, deferred user LogicException & 204+trailers return 500 + notify, invalid trailers return 500, worker PID never changes, keep-alive and HTTP/2 sibling streams survive cleanly'
+            description: 'H1 + LOW-4 + T7: HTTP/1.0 trailer probes return 505 + prompt EOF, HTTP/1.0 & HTTP/1.1 invalid trailers return 500 + prompt EOF + notify, deferred user LogicException & 204+trailers return 500 + notify, worker PID never changes, keep-alive and HTTP/2 sibling streams survive cleanly'
          );
       }
       finally {
@@ -694,6 +721,27 @@ PHP);
          $replayWire = Encoder_::encode($ReplayConn, $replayLen);
          $hitsAfterReplay = $cacheHits;
 
+         // T6: Reach Encoder_.php:2181 (`$Response->trailers === self::$admittedTrailers`) directly with
+         // non-null `self::$wire`, NO middleware, and NO Handled listener: Session::save() mutates ONLY
+         // `$Response->trailers` on the replayed response so ONLY line 2181 can trigger adopt()+re-encode!
+         $SessionConn = $MakeConn();
+         $SessionReq = new Request;
+         $SessionReq->decode($SessionConn, $primeRaw, strlen($primeRaw));
+         $SessionStub = new class extends Request\Session {
+            public function __construct () {}
+
+            public function save (): void
+            {
+               HTTP_Server_CLI::$Response->trailers = ['server-timing' => 'session-replay'];
+            }
+         };
+         (new ReflectionProperty(Request::class, 'sessioned'))->setValue($SessionReq, true);
+         (new ReflectionProperty(Request::class, 'Session'))->setValue($SessionReq, $SessionStub);
+         HTTP_Server_CLI::$Request = $SessionReq;
+         $sessionLen = null;
+         $sessionReplayWire = Encoder_::encode($SessionConn, $sessionLen);
+         $hitsAfterSessionReplay = $cacheHits;
+
          // Now attach a Handled listener that appends trailers onto the admitted response
          $HandledEmitter = new Emitter;
          $HandledEmitter->listen(
@@ -748,6 +796,11 @@ PHP);
                && str_contains($primeWire, 'cached-body')
                && str_contains($replayWire, 'cached-body')
                && $hitsAfterReplay === 1
+               && $hitsAfterSessionReplay === 1
+               && str_starts_with($sessionReplayWire, "HTTP/1.1 200 OK\r\n")
+               && str_contains($sessionReplayWire, 'cached-body')
+               && str_contains($sessionReplayWire, "Transfer-Encoding: chunked\r\n")
+               && str_contains($sessionReplayWire, "server-timing: session-replay\r\n")
                && str_starts_with($hitWire, "HTTP/1.1 200 OK\r\n")
                && str_contains($hitWire, 'cached-body')
                && str_contains($hitWire, "server-timing: post-handled\r\n")

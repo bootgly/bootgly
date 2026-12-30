@@ -24,6 +24,7 @@ use function fseek;
 use function fstat;
 use function fwrite;
 use function hrtime;
+use function implode;
 use function ini_get;
 use function intdiv;
 use function is_array;
@@ -441,7 +442,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    // # Per-connection 1-slot HPACK header-block memo (evicted on HPACK table
    //   mutation/swap, cleared in `disconnect()` and `fail()`):
    //   `$memoBlock` holds the exact compressed block bytes; `$memo` holds
-   //   `[$generation, $encrypted, $method, $scheme, $target, $authority, $map, $size, $head, $list, $HPACK, $URICache]`.
+   //   `[$generation, $encrypted, $method, $scheme, $target, $authority, $map, $size, $head, $list, $HPACK, $URICache, $Streamed]`.
    //   Security boundary: regular headers are strictly allowlisted via
    //   `HPACK::MEMOIZABLE` (no custom headers, `Referer`, `Authorization`,
    //   `Cookie`, or `Proxy-Authorization`); RFC 7541 §7.1.3 never-indexed
@@ -454,7 +455,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    //   invoking PHP's nested query parser).
    #[Secret]
    private string $memoBlock = '';
-   /** @var null|array{0: int, 1: bool, 2: string, 3: string, 4: string, 5: string, 6: array<string, string|array<int, string>>, 7: null|int, 8: int, 9: int, 10: HPACK, 11: null|array{0: string, 1: string, 2: null|array<string, string|string[]>}} */
+   /** @var null|array{0: int, 1: bool, 2: string, 3: string, 4: string, 5: string, 6: array<string, string|array<int, string>>, 7: null|int, 8: int, 9: int, 10: HPACK, 11: null|array{0: string, 1: string, 2: null|array<string, string|string[]>}, 12: null|Matcher} */
    #[Secret]
    private null|array $memo = null;
    // # Zero-copy pipeline cursor, peer-rebind, pending-responses, and Buffers aliases (H-HSC-27)
@@ -2250,7 +2251,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                && (self::$deferredTotal === 0 || self::$Deferred === null ? $this->opened : ($this->opened + (self::$Deferred[$this] ?? 0))) < static::$streams
                && $memo[1] === $Connection->encrypted
                && ($list = $memo[9]) <= static::$list
-               && (self::$Streamed === null || self::$Streamed->match($memo[2], $memo[4]) === false)
+               && $memo[12] === self::$Streamed
             ) {
                $hit = true;
                $method = $memo[2];
@@ -2337,6 +2338,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             }
          }
          if ($fields === null) {
+            if ($HPACK->overflow) {
+               return $this->fail($Package, Errors::EnhanceYourCalm, 'header list size overflow');
+            }
+
             return $this->fail($Package, Errors::Compression, 'header block decode failed');
          }
          // ! The list's octets, summed by the decode itself (for `price()`)
@@ -2629,6 +2634,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   $list,
                   $HPACK,
                   $URICache,
+                  self::$Streamed,
                ];
                $memoCt = $map['content-type'] ?? null;
                if (
@@ -2973,7 +2979,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                && (self::$deferredTotal === 0 || self::$Deferred === null ? $this->opened : ($this->opened + (self::$Deferred[$this] ?? 0))) < static::$streams
                && $memo[1] === $Connection->encrypted
                && ($list = $memo[9]) <= static::$list
-               && (self::$Streamed === null || self::$Streamed->match($memo[2], $memo[4]) === false)
+               && $memo[12] === self::$Streamed
             ) {
                $hit = true;
                $method = $memo[2];
@@ -3056,6 +3062,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             }
          }
          if ($fields === null) {
+            if ($HPACK->overflow) {
+               return $this->fail($Package, Errors::EnhanceYourCalm, 'header list size overflow');
+            }
+
             return $this->fail($Package, Errors::Compression, 'header block decode failed');
          }
          $list = $HPACK->total;
@@ -3284,6 +3294,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   $list,
                   $HPACK,
                   $URICache,
+                  self::$Streamed,
                ];
                $memoCt = $map['content-type'] ?? null;
                if (
@@ -4235,7 +4246,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          || $memo[0] !== $HPACKGen($this->HPACK)
          || $memo[1] !== $Connection->encrypted
          || $memo[9] > static::$list
-         || (self::$Streamed !== null && self::$Streamed->match($memo[2], $memo[4]))
+         || $memo[12] !== self::$Streamed
          || (Request::$allowedHosts !== [] && Request::allow($memo[5]) === false)
          || ($memo[7] !== null && $memo[7] > Request::$maxBodySize)
          || (self::$deferredTotal === 0 || self::$Deferred === null ? $this->opened : ($this->opened + (self::$Deferred[$this] ?? 0))) >= static::$streams
@@ -5281,7 +5292,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    ): array
    {
       // !
-      $frames = '';
+      /** @var list<string> $parts */
+      $parts = [];
       $limit = max(1, $this->Remote->frame);
       $budget = min(self::DATA_BATCH, max(0, $budget ?? self::DATA_BATCH));
       // ! Ephemeral file ownership: one handler may be reused while this
@@ -5364,16 +5376,17 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                $done = $Stream->backlog === '' && $Stream->chunk >= count($Stream->chunks)
                   && $Stream->sustained === false;
                $hasTrailers = $done && $Stream->trailers !== null;
-               $frames .= Frame::pack(
-                  self::FRAME_DATA,
+               $parts[] = pack(
+                  'NCN',
+                  ($send << 8) | self::FRAME_DATA,
                   ($done && $hasTrailers === false) ? self::FLAG_END_STREAM : 0,
-                  $stream,
-                  $payload
+                  $stream & 0x7fffffff
                );
+               $parts[] = $payload;
                if ($hasTrailers) {
                   $trailersBlock = $Stream->trailers;
                   $Stream->trailers = null;
-                  $frames .= self::trail($stream, $trailersBlock, $limit);
+                  $parts[] = self::trail($stream, $trailersBlock, $limit);
                }
                continue;
             }
@@ -5434,16 +5447,17 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   && $Stream->sustained === false;
                $hasTrailers = $done && $Stream->trailers !== null;
 
-               $frames .= Frame::pack(
-                  self::FRAME_DATA,
+               $parts[] = pack(
+                  'NCN',
+                  ($send << 8) | self::FRAME_DATA,
                   ($done && $hasTrailers === false) ? self::FLAG_END_STREAM : 0,
-                  $stream,
-                  $payload
+                  $stream & 0x7fffffff
                );
+               $parts[] = $payload;
                if ($hasTrailers) {
                   $trailersBlock = $Stream->trailers;
                   $Stream->trailers = null;
-                  $frames .= self::trail($stream, $trailersBlock, $limit);
+                  $parts[] = self::trail($stream, $trailersBlock, $limit);
                }
                continue;
             }
@@ -5533,10 +5547,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   }
                   $this->counters |= self::FLAG_DRAIN_FAILED;
                   $Stream->close();
-                  $frames .= Frame::pack(
+                  $parts[] = Frame::pack(
                      self::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::Internal->value)
                   );
-                  return [$frames, true, $budget];
+                  return [implode('', $parts), true, $budget];
                }
             }
 
@@ -5570,10 +5584,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
                $this->counters |= self::FLAG_DRAIN_FAILED;
                $Stream->close();
-               $frames .= Frame::pack(
+               $parts[] = Frame::pack(
                   self::FRAME_RST_STREAM, 0, $stream, pack('N', Errors::Internal->value)
                );
-               return [$frames, true, $budget];
+               return [implode('', $parts), true, $budget];
             }
 
             $read = strlen($payload);
@@ -5607,16 +5621,17 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                $this->streamDrainProgress[$stream] = $progress;
             }
             $hasTrailers = $done && $Stream->trailers !== null;
-            $frames .= Frame::pack(
-               self::FRAME_DATA,
+            $parts[] = pack(
+               'NCN',
+               ($read << 8) | self::FRAME_DATA,
                ($done && $hasTrailers === false) ? self::FLAG_END_STREAM : 0,
-               $stream,
-               $payload
+               $stream & 0x7fffffff
             );
+            $parts[] = $payload;
             if ($hasTrailers) {
                $trailersBlock = $Stream->trailers;
                $Stream->trailers = null;
-               $frames .= self::trail($stream, $trailersBlock, $limit);
+               $parts[] = self::trail($stream, $trailersBlock, $limit);
             }
          }
       }
@@ -5635,7 +5650,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       ) {
          $trailersBlock = $Stream->trailers;
          $Stream->trailers = null;
-         $frames .= self::trail($stream, $trailersBlock, $limit);
+         $parts[] = self::trail($stream, $trailersBlock, $limit);
       }
 
       // @ Compact consumed backlog prefix once per drain() once it crosses
@@ -5737,7 +5752,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       }
 
       return [
-         $frames,
+         $parts === [] ? '' : implode('', $parts),
          $done,
          $budget
       ];

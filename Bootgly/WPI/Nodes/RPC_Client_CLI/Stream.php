@@ -1189,6 +1189,7 @@ final class Stream
       $this->unacked = 0;
       $this->outbound = '';
       $this->outboundOffset = 0;
+      $this->Ready = null;
 
       if ($this->timerId !== 0) {
          $this->Client->Event->cancel($this->timerId);
@@ -1407,6 +1408,7 @@ final class Stream
     */
    private function release (): void
    {
+      $this->Ready = null;
       if ($this->released) {
          return;
       }

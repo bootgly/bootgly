@@ -353,11 +353,8 @@ final class Formats
          return false;
       }
 
+      // @ RFC 3986 §3.3 allows `path-empty` (e.g. `about:` or `http:`)
       $rest = substr($URI, $colon + 1);
-      // ? Bare `scheme:` with nothing after `:`
-      if ($rest === '') {
-         return false;
-      }
 
       // @ Fragment (`#...`, no second raw `#` per §3.5 and no stray `[`/`]`)
       $hash = strpos($rest, '#');

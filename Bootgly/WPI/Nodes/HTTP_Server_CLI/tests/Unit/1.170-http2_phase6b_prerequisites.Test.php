@@ -36,6 +36,7 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Reader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header as ResponseRawHeader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources\Stream as ResponseStream;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Writer;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router;
@@ -2026,6 +2027,234 @@ return new Test(
                   'chunked' => LogicException::class,
                   'encoded' => LogicException::class,
                ],
+            ])
+            ->assert();
+
+         // ==================================================================
+         // (11) PERF-L3 (8x HPACK overflow hard abort -> ENHANCE_YOUR_CALM),
+         //      PERF-L4 ($memo[12] === self::$Streamed swap invalidation),
+         //      and COR-L7 (Response\Raw\Header::verify() canonical trailer validator)
+         // ==================================================================
+         $savedListCap = Decoder_HTTP2::$list;
+         $perfL3Goaway = false;
+         $perfL3Error = -1;
+         $perfL3InlineGoaway = false;
+         $perfL3InlineError = -1;
+         $perfL3Mod431 = false;
+         $perfL4MemoInvalidated = false;
+         $perfL4InlineInvalidated = false;
+         $corL7Ok = false;
+         try {
+            // PERF-L3a: Extreme > 8x header-list bomb (list = 256 B; 60 x 1-byte indexed `:method GET` = 2580 B > 2048 B)
+            //           aborts decoding early and emits GOAWAY(ENHANCE_YOUR_CALM) in BOTH resolve() and absorb() (inline DATA)
+            $p11Preface = HTTP2::PREFACE . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, '');
+            Decoder_HTTP2::$list = 256;
+            [$ConnExt, , $PeerExt] = $open();
+            $H2Ext = new Decoder_HTTP2;
+            $ConnExt->Decoder = $H2Ext;
+            $ConnExt->decoded = $H2Ext;
+            $H2Ext->decode($ConnExt, $p11Preface, strlen($p11Preface));
+            $drain($PeerExt);
+            $H2Ext->outbox = '';
+            $extremeBlock = str_repeat("\x82", 60);
+            $extFrame = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, 1, $extremeBlock);
+            $H2Ext->decode($ConnExt, $extFrame, strlen($extFrame));
+            $extWire = $drain($PeerExt) . $H2Ext->outbox;
+            foreach ($parseFrames($extWire) as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_GOAWAY && strlen($fr['payload']) >= 8) {
+                  $perfL3Goaway = true;
+                  /** @var array{1:int} $code */
+                  $code = unpack('N', substr($fr['payload'], 4, 4));
+                  $perfL3Error = $code[1];
+               }
+            }
+            $H2Ext->disconnect();
+            $ConnExt->close();
+
+            // PERF-L3a2 (L3-L4): Same extreme > 8x bomb paired with inline DATA(END_STREAM) -> hits absorb()
+            [$ConnExt2, , $PeerExt2] = $open();
+            $H2Ext2 = new Decoder_HTTP2;
+            $ConnExt2->Decoder = $H2Ext2;
+            $ConnExt2->decoded = $H2Ext2;
+            $H2Ext2->decode($ConnExt2, $p11Preface, strlen($p11Preface));
+            $drain($PeerExt2);
+            $H2Ext2->outbox = '';
+            $extInline = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 1, $extremeBlock)
+               . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 1, 'hi');
+            $H2Ext2->decode($ConnExt2, $extInline, strlen($extInline));
+            $extWire2 = $drain($PeerExt2) . $H2Ext2->outbox;
+            foreach ($parseFrames($extWire2) as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_GOAWAY && strlen($fr['payload']) >= 8) {
+                  $perfL3InlineGoaway = true;
+                  /** @var array{1:int} $code */
+                  $code = unpack('N', substr($fr['payload'], 4, 4));
+                  $perfL3InlineError = $code[1];
+               }
+            }
+            $H2Ext2->disconnect();
+            $ConnExt2->close();
+
+            // PERF-L3b: Moderate overflow (list = 256 B; 10 x 1-byte indexed `:method GET` = 430 B <= 2048 B)
+            //           still answers 431 and keeps the connection alive (no GOAWAY)
+            [$ConnMod, , $PeerMod] = $open();
+            $H2Mod = new Decoder_HTTP2;
+            $ConnMod->Decoder = $H2Mod;
+            $ConnMod->decoded = $H2Mod;
+            $H2Mod->decode($ConnMod, $p11Preface, strlen($p11Preface));
+            $drain($PeerMod);
+            $H2Mod->outbox = '';
+            $modBlock = str_repeat("\x82", 10);
+            $modFrame = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM, 1, $modBlock);
+            $H2Mod->decode($ConnMod, $modFrame, strlen($modFrame));
+            $modWire = $drain($PeerMod) . $H2Mod->outbox;
+            $modHas431 = false;
+            $modHasGoaway = false;
+            foreach ($parseFrames($modWire) as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                  $m = $decodeMap($fr['payload']);
+                  if (($m[':status'] ?? '') === '431') {
+                     $modHas431 = true;
+                  }
+               }
+               if ($fr['type'] === HTTP2::FRAME_GOAWAY) {
+                  $modHasGoaway = true;
+               }
+            }
+            $perfL3Mod431 = $modHas431 && $modHasGoaway === false;
+            $H2Mod->disconnect();
+            $ConnMod->close();
+
+            // PERF-L4: Swapping Decoder_HTTP2::$Streamed invalidates the memoized streamed-route decision ($memo[12])
+            //          across BOTH resolve() (HEADERS-only) AND absorb() (HEADERS + inline DATA in same read, L3-L3)
+            Decoder_HTTP2::$list = $savedListCap;
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /stream-only']);
+            [$ConnM] = $open();
+            $H2M = new Decoder_HTTP2;
+            $ConnM->Decoder = $H2M;
+            $ConnM->decoded = $H2M;
+            $H2M->decode($ConnM, $p11Preface, strlen($p11Preface));
+            $H2M->outbox = '';
+            $postBlock = HPACK::encode([
+               [':method', 'POST'],
+               [':scheme', 'http'],
+               [':path', '/memo-target'],
+               [':authority', 'localhost'],
+            ]);
+            // 2 sightings prime `$this->memo` with `$memo[12] === $Streamed1`
+            foreach ([1, 3] as $sid) {
+               $f = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $postBlock)
+                  . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, 'ok');
+               $H2M->decode($ConnM, $f, strlen($f));
+               $H2M->outbox = '';
+            }
+            $MemoProp = new ReflectionProperty(Decoder_HTTP2::class, 'memo');
+            $primedMemo = $MemoProp->getValue($H2M);
+            $hadMemo = is_array($primedMemo) && ($primedMemo[12] ?? null) === Decoder_HTTP2::$Streamed;
+
+            // Now swap `$Streamed` so `POST /memo-target` becomes streamed — HEADERS-only hits resolve()
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /memo-target']);
+            $f5 = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 5, $postBlock);
+            $H2M->decode($ConnM, $f5, strlen($f5));
+            $Stream5 = $H2M->Streams[5] ?? null;
+            $perfL4MemoInvalidated = $hadMemo && $Stream5 !== null && $Stream5->Reader !== null;
+            $H2M->disconnect();
+            $ConnM->close();
+
+            // L3-L3: Inline HEADERS+DATA in same read hits absorb() -> swap $Streamed -> must open streamed Reader!
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /stream-only']);
+            [$ConnM2] = $open();
+            $H2M2 = new Decoder_HTTP2;
+            $ConnM2->Decoder = $H2M2;
+            $ConnM2->decoded = $H2M2;
+            $H2M2->decode($ConnM2, $p11Preface, strlen($p11Preface));
+            $H2M2->outbox = '';
+            foreach ([1, 3] as $sid) {
+               $f = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $postBlock)
+                  . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, 'ok');
+               $H2M2->decode($ConnM2, $f, strlen($f));
+               $H2M2->outbox = '';
+            }
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /memo-target']);
+            $f5Inline = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 5, $postBlock)
+               . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, 5, 'ok');
+            $H2M2->decode($ConnM2, $f5Inline, strlen($f5Inline));
+            $Stream5Inline = $H2M2->Streams[5] ?? null;
+            $perfL4InlineInvalidated = $Stream5Inline !== null && $Stream5Inline->Reader !== null;
+            $H2M2->disconnect();
+            $ConnM2->close();
+
+            // L3-T3: Batched HEADERS+HEADERS in same read hits enqueue() -> swap $Streamed -> must open streamed Reader!
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /stream-only']);
+            [$ConnM3] = $open();
+            $H2M3 = new Decoder_HTTP2;
+            $ConnM3->Decoder = $H2M3;
+            $ConnM3->decoded = $H2M3;
+            $H2M3->decode($ConnM3, $p11Preface, strlen($p11Preface));
+            $H2M3->outbox = '';
+            foreach ([1, 3] as $sid) {
+               $f = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $postBlock)
+                  . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, 'ok');
+               $H2M3->decode($ConnM3, $f, strlen($f));
+               $H2M3->outbox = '';
+            }
+            (new ReflectionProperty(Decoder_HTTP2::class, 'RawStreams'))->setValue($H2M3, []);
+            (new ReflectionProperty(Decoder_HTTP2::class, 'opened'))->setValue($H2M3, 0);
+            (new ReflectionProperty(Decoder_HTTP2::class, 'syncStream'))->setValue($H2M3, 0);
+            Decoder_HTTP2::$Streamed = new Matcher(['POST /memo-target']);
+            $f5Batch = Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 5, $postBlock)
+               . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 7, $postBlock);
+            $H2M3->decode($ConnM3, $f5Batch, strlen($f5Batch));
+            $Stream5Batch = $H2M3->Streams[5] ?? null;
+            /** @var array<int,mixed> $syncHeads3 */
+            $syncHeads3 = (new ReflectionProperty(Decoder_HTTP2::class, 'syncHeads'))->getValue($H2M3);
+            $perfL4EnqueueInvalidated = $Stream5Batch !== null
+               && $Stream5Batch->Reader !== null
+               && isSet($syncHeads3[5]) === false;
+            $H2M3->disconnect();
+            $ConnM3->close();
+
+            // COR-L7: Header::verify() validates directly & Writer::validate() delegates identically
+            $v1 = ResponseRawHeader::verify(['grpc-status' => '0', 'x-meta' => ['a', 'b']]);
+            $v2 = Writer::validate(['grpc-status' => '0', 'x-meta' => ['a', 'b']]);
+            $rejectedUpper = false;
+            try {
+               ResponseRawHeader::verify(['Bad-Upper' => '1']);
+            }
+            catch (InvalidArgumentException) {
+               $rejectedUpper = true;
+            }
+            $corL7Ok = $v1 === [['grpc-status', '0'], ['x-meta', 'a'], ['x-meta', 'b']]
+               && $v2 === $v1
+               && $rejectedUpper === true;
+         }
+         finally {
+            Decoder_HTTP2::$list = $savedListCap;
+         }
+
+         yield new Assertion(
+            description: '11: PERF-L3 8x HPACK overflow aborts with ENHANCE_YOUR_CALM in resolve() & absorb() while moderate stays 431, PERF-L4 $Streamed swap invalidates $memo[12] in resolve(), absorb() & enqueue(), and COR-L7 Header::verify() matches Writer::validate()'
+         )
+            ->expect([
+               'perfL3Goaway' => $perfL3Goaway,
+               'perfL3Error' => $perfL3Error,
+               'perfL3InlineGoaway' => $perfL3InlineGoaway,
+               'perfL3InlineError' => $perfL3InlineError,
+               'perfL3Mod431' => $perfL3Mod431,
+               'perfL4MemoInvalidated' => $perfL4MemoInvalidated,
+               'perfL4InlineInvalidated' => $perfL4InlineInvalidated,
+               'perfL4EnqueueInvalidated' => $perfL4EnqueueInvalidated,
+               'corL7Ok' => $corL7Ok,
+            ])
+            ->to->be([
+               'perfL3Goaway' => true,
+               'perfL3Error' => Errors::EnhanceYourCalm->value,
+               'perfL3InlineGoaway' => true,
+               'perfL3InlineError' => Errors::EnhanceYourCalm->value,
+               'perfL3Mod431' => true,
+               'perfL4MemoInvalidated' => true,
+               'perfL4InlineInvalidated' => true,
+               'perfL4EnqueueInvalidated' => true,
+               'corL7Ok' => true,
             ])
             ->assert();
       }

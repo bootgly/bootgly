@@ -134,6 +134,32 @@ return new Test(
          ->to->be([5, 1, HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM])
          ->assert();
 
+      // @ COR-L1: Outer SP/HTAB on request header values is trimmed (HTTP/1.x Header::apply() parity, RFC 9113 §8.2.1)
+      $Session->outbox = '';
+      $owsId = $Session->open(
+         'POST', 'https', 'example.com', '/ows',
+         ['x-a' => '  v  ', 'x-multi' => ["\tfirst ", " second\t"]]
+      );
+      $owsFrames = $parse($Session->outbox);
+      $owsFields = (new HPACK)->decode($owsFrames[0]['payload'], PHP_INT_MAX);
+      yield new Assertion(
+         description: 'COR-L1: outer SP/HTAB on HTTP/2 request header values is trimmed cleanly instead of throwing',
+      )
+         ->expect([$owsId, $owsFields])
+         ->to->be([
+            7,
+            [
+               [':method', 'POST'],
+               [':scheme', 'https'],
+               [':authority', 'example.com'],
+               [':path', '/ows'],
+               ['x-a', 'v'],
+               ['x-multi', 'first'],
+               ['x-multi', 'second'],
+            ]
+         ])
+         ->assert();
+
       // @ Header list larger than the peer SETTINGS_MAX_HEADER_LIST_SIZE:
       //   local pre-check — nothing is sent, no stream id is spent
       $Capped = new Session;

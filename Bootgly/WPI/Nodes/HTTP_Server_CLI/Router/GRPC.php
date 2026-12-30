@@ -19,6 +19,7 @@ use function is_array;
 use function is_object;
 use function is_string;
 use function strlen;
+use function strpos;
 use function strtolower;
 use function substr;
 use function trim;
@@ -39,11 +40,13 @@ use Bootgly\ABI\Data\Protobuf\Failure as ProtobufFailure;
 use Bootgly\ABI\Data\Protobuf\Failure\Kinds as ProtobufKinds;
 use Bootgly\ABI\Data\Protobuf\Message;
 use Bootgly\ABI\Data\Protobuf\Wire as ProtobufWire;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Events\Delay;
 use Bootgly\API\RPC\GRPC as CoreGRPC;
 use Bootgly\API\RPC\GRPC\Calls;
 use Bootgly\API\RPC\GRPC\Codes;
 use Bootgly\API\RPC\GRPC\Health;
+use Bootgly\API\RPC\GRPC\Health\CheckRequest;
 use Bootgly\API\RPC\GRPC\Metadata;
 use Bootgly\API\RPC\GRPC\Method;
 use Bootgly\API\RPC\GRPC\Service;
@@ -431,12 +434,15 @@ final class GRPC
 
       // @ 5. Ultra-hot zero-Fiber 1-arg uncompressed buffered Unary fast path (HttpArena D6)
       //      Handles both untimed calls and inline `grpc-timeout` checks without Fiber overhead.
+      //      Skipped when already inside a deferred Fiber so suspending handlers go through `Reader`
+      //      and account decoded messages against `Shares::Inbound`.
       $path = $Request->URI;
       if (
          $requestEncoding === null
          && $this->compress === false
          && isSet($this->fastUnary[$path])
          && ($Request->Body->streaming === false || $Request->Body->streamed === false)
+         && Fiber::getCurrent() === null
       ) {
          $fastDeadline = null;
          if (isSet($headers['grpc-timeout'])) {
@@ -527,7 +533,9 @@ final class GRPC
          catch (ProtobufFailure $Failure) {
             return $this->fail($Response, self::map($Failure));
          }
-         catch (Throwable) {
+         catch (Throwable $Throwable) {
+            self::report($Throwable, $Request);
+
             return $this->fail(
                $Response,
                new Status(Codes::Internal, 'Internal server error.')
@@ -583,6 +591,7 @@ final class GRPC
          $Method->Call === Calls::Unary
          && ($Request->Body->streaming === false || $Request->Body->streamed === false)
          && $timeout === null
+         && Fiber::getCurrent() === null
       ) {
          return $this->execute($Request, $Response, $Method, $path, $headers, $requestEncoding);
       }
@@ -695,7 +704,9 @@ final class GRPC
       catch (ProtobufFailure $Failure) {
          return $this->fail($Response, $this->merge(self::map($Failure), $Context), $Context?->Headers);
       }
-      catch (Throwable) {
+      catch (Throwable $Throwable) {
+         self::report($Throwable, $Request);
+
          // ! Sanitize unexpected exceptions so internal messages/traces never reach the wire
          return $this->fail(
             $Response,
@@ -852,12 +863,21 @@ final class GRPC
                   if ($RequestMessage === null) {
                      throw new Status(Codes::Internal, 'Server-streaming gRPC request received no message.');
                   }
+                  if (
+                     $this->subscriptions[$path]
+                     && $RequestMessage instanceof CheckRequest
+                     && $RequestMessage->Unknowns !== []
+                  ) {
+                     $RequestMessage->Unknowns = [];
+                     $Reader->retain($RequestMessage);
+                  }
                   if ($Reader->receive() !== null) {
                      throw new Status(Codes::Internal, 'Server-streaming gRPC request received multiple messages.');
                   }
+                  $Reader->close();
 
                   if ($this->subscriptions[$path]) {
-                     $this->subscribe($Method, $RequestMessage, $Writer, $Context, $Cancellation);
+                     $this->subscribe($Method, $RequestMessage, $Reader, $Writer, $Context, $Cancellation);
                   }
                   else if ($needsContext) {
                      ($Method->Handler)($RequestMessage, $Writer, $Context);
@@ -962,7 +982,9 @@ final class GRPC
          catch (Eviction $Eviction) {
             throw $Eviction;
          }
-         catch (Throwable) {
+         catch (Throwable $Throwable) {
+            self::report($Throwable, $Snapshot);
+
             // ! Never leak raw internal exception details or traces over the wire
             if (self::halt($Cancellation) === false) {
                $Mapped = new Status(Codes::Internal, 'Internal server error.');
@@ -974,6 +996,7 @@ final class GRPC
                $Event->cancel($timerId);
             }
             $Reader?->close();
+            $Reader?->release();
             if ($Snapshot->Body->streamed) {
                $Snapshot->Body->close();
             }
@@ -1015,11 +1038,13 @@ final class GRPC
     * stream Fiber without polling or spinning, and guarantees `$Unsubscribe()`
     * runs in `finally` on client `RST_STREAM`, disconnect or `grpc-timeout`.
     *
+    * @param Reader<Message> $Reader
     * @param Writer<Message> $Writer
     */
    private function subscribe (
       Method $Method,
       Message $RequestMessage,
+      Reader $Reader,
       Writer $Writer,
       Context $Context,
       null|Cancellation $Cancellation,
@@ -1125,6 +1150,16 @@ final class GRPC
       $Unsubscribe = ($Method->Handler)($RequestMessage, $Emit);
 
       try {
+         // @ Re-weigh `$RequestMessage` after subscription setup so handlers that
+         //   discard transient fields (e.g. `Health/Watch` clearing `$Unknowns`)
+         //   release freed `Shares::Inbound` budget immediately before parking.
+         if ($Reader->retain($RequestMessage) === false) {
+            throw new Status(
+               Codes::ResourceExhausted,
+               'gRPC server-stream request exceeds worker inbound memory budget.'
+            );
+         }
+
          // @@ Drain queued updates and park between transitions
          while (true) {
             if ($State->fail()) {
@@ -1432,6 +1467,28 @@ final class GRPC
 
       // :
       return false;
+   }
+
+   /**
+    * Forward unexpected handler throwables to `Throwables::notify()` with
+    * sanitized request context without letting reporter faults leak on the wire.
+    */
+   private static function report (Throwable $Throwable, Request $Request): void
+   {
+      $URI = $Request->URI;
+      $query = strpos($URI, '?');
+
+      try {
+         Throwables::notify($Throwable, [
+            'interface' => 'WPI',
+            'method' => $Request->method,
+            'URI' => $query === false ? $URI : substr($URI, 0, $query),
+            'peer' => $Request->peer,
+         ]);
+      }
+      catch (Throwable) {
+         // ! Never let an operator reporter exception replace or leak into the gRPC status
+      }
    }
 
    /**

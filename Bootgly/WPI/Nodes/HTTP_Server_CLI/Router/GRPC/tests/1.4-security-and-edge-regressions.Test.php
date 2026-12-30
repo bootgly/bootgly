@@ -13,46 +13,81 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Tests;
 
 use const BOOTGLY_ROOT_DIR;
 use const PHP_BINARY;
+use const SIGKILL;
 use const STREAM_IPPROTO_IP;
 use const STREAM_PF_UNIX;
 use const STREAM_SOCK_STREAM;
 use function base64_decode;
+use function bin2hex;
 use function count;
 use function escapeshellarg;
 use function fclose;
+use function file_get_contents;
+use function file_put_contents;
 use function fread;
 use function function_exists;
+use function getmypid;
 use function gzencode;
+use function in_array;
 use function is_array;
+use function is_dir;
+use function is_file;
 use function is_resource;
 use function json_decode;
 use function microtime;
+use function mkdir;
 use function ord;
 use function pack;
+use function proc_close;
+use function proc_open;
+use function proc_terminate;
+use function random_bytes;
+use function rmdir;
 use function shell_exec;
 use function str_contains;
 use function str_repeat;
 use function str_replace;
 use function stream_set_blocking;
+use function stream_socket_client;
+use function stream_socket_get_name;
 use function stream_socket_pair;
+use function stream_socket_server;
 use function strlen;
+use function strrpos;
 use function substr;
+use function sys_get_temp_dir;
+use function unlink;
 use function usleep;
+use function var_export;
+use Closure;
+use FilesystemIterator;
 use Generator;
 use LogicException;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use ReflectionMethod;
 use ReflectionProperty;
+use RuntimeException;
 use SensitiveParameter;
+use SplFileInfo;
+use Throwable;
 
 use const Bootgly\WPI;
 use Bootgly\ABI\Data\Protobuf;
+use Bootgly\ABI\Data\Protobuf\Message;
+use Bootgly\ABI\Data\Protobuf\Message\Unknown;
 use Bootgly\ABI\Data\Protobuf\Wire as ProtobufWire;
+use Bootgly\ABI\Debugging\Data\Throwables;
 use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\API\RPC\GRPC as CoreGRPC;
 use Bootgly\API\RPC\GRPC\Calls;
 use Bootgly\API\RPC\GRPC\Codes;
+use Bootgly\API\RPC\GRPC\Health;
+use Bootgly\API\RPC\GRPC\Health\CheckRequest;
+use Bootgly\API\RPC\GRPC\Health\CheckResponse;
 use Bootgly\API\RPC\GRPC\Service;
 use Bootgly\API\RPC\GRPC\Status;
 use Bootgly\API\RPC\GRPC\Wire;
@@ -1179,6 +1214,821 @@ PHP;
             true,
             false,
             [HTTP2::FRAME_RST_STREAM],
+         ])
+         ->assert();
+
+      // # 9. `SEC-H1`, `COR-L8` & `T4`:
+      //   (a) Built-in Health/Check & Health/Watch enforce 4 KiB maxReceiveSize (blocking gzipped >4 KiB payloads
+      //       with RESOURCE_EXHAUSTED) and Health/Watch drops captured $Request->Unknowns before subscribing;
+      //   (b) Custom ServerStream with default 4 MiB cap charges decoded message memory (incl. Unknowns) against
+      //       Shares::Inbound and rejects gzipped 4 MiB bombs with RESOURCE_EXHAUSTED instead of exhausting memory;
+      //   (c) Unexpected handler Throwables across all 3 GRPC execution paths (fastUnary, contextful execute, and
+      //       deferred stream) notify Throwables::$reporters (COR-L8) and keep raw error text off the wire (T4).
+      $HClient = Harness::connect(Harness::PORT_AUTO, false);
+      $BigHealthReq = new CheckRequest;
+      $BigHealthReq->service = str_repeat('h', 5_000);
+      $bigHealthWire = Protobuf::encode($BigHealthReq);
+      $healthCheck5k = Harness::call(
+         $HClient,
+         1,
+         '/grpc.health.v1.Health/Check',
+         Wire::pack($bigHealthWire),
+      );
+      $healthWatch5k = Harness::call(
+         $HClient,
+         3,
+         '/grpc.health.v1.Health/Watch',
+         Wire::pack($bigHealthWire),
+      );
+      $healthGzipWatch5kOk = true;
+      if (function_exists('gzencode') && function_exists('inflate_init')) {
+         $gz5k = (string) gzencode($bigHealthWire, 9);
+         $healthWatchGz = Harness::call(
+            $HClient,
+            5,
+            '/grpc.health.v1.Health/Watch',
+            "\x01" . pack('N', strlen($gz5k)) . $gz5k,
+            extraHeaders: [['grpc-encoding', 'gzip']],
+         );
+         $healthGzipWatch5kOk = ($healthWatchGz['headers']['grpc-status'] ?? '') === '8';
+      }
+      $HClient->close();
+
+      // Health/Watch handler clears $Request->Unknowns before subscribing
+      $TestHealth = new Health;
+      $TestHealth->set('app', CheckResponse\Statuses::Serving);
+      $HealthSvc = CoreGRPC::serve($TestHealth);
+      $WatchReq = new CheckRequest;
+      $WatchReq->service = 'app';
+      $WatchReq->Unknowns = [new Unknown(99, 0, 1), new Unknown(100, 2, 'noise')];
+      $WatchMethod = $HealthSvc->Methods['Watch'];
+      $watchEmitted = 0;
+      $Unsub = ($WatchMethod->Handler)($WatchReq, static function (CheckResponse $Update) use (&$watchEmitted): void {
+         $watchEmitted++;
+      });
+      $watchUnknownsCleared = $WatchReq->Unknowns === [] && $watchEmitted === 1;
+      if ($Unsub instanceof Closure) {
+         $Unsub();
+      }
+
+      // SEC-H1 + R2-S3 + R3-S3 + L3-L6 + L3-T5 + L3-T6: Reader::weigh() accounts for payload strings,
+      // Unknown entries & string payloads, declared property table width (60-field Message), exact HashTable
+      // sizing for small maps & packed lists, and string map keys; Reader::retain() keeps non-empty holds > 0
+      $WeighMethod = new ReflectionMethod(Reader::class, 'weigh');
+      $HeavyMsg = new EchoRequest;
+      $HeavyMsg->text = str_repeat('Z', 1_048_576);
+      $heavyWeight = (int) $WeighMethod->invoke(null, $HeavyMsg);
+      $UnknownsMsg = new CheckRequest;
+      for ($u = 0; $u < 1_000; $u++) {
+         $UnknownsMsg->Unknowns[] = new Unknown(50 + $u, 0, $u);
+      }
+      $unknownsWeight = (int) $WeighMethod->invoke(null, $UnknownsMsg);
+      $UnknownPayloadMsg = new CheckRequest;
+      $UnknownPayloadMsg->Unknowns[] = new Unknown(77, 2, str_repeat('U', 65_536));
+      $unknownPayloadWeight = (int) $WeighMethod->invoke(null, $UnknownPayloadMsg);
+      $WideMsg = new class extends Message {
+         public int $f01 = 0; public int $f02 = 0; public int $f03 = 0; public int $f04 = 0; public int $f05 = 0;
+         public int $f06 = 0; public int $f07 = 0; public int $f08 = 0; public int $f09 = 0; public int $f10 = 0;
+         public int $f11 = 0; public int $f12 = 0; public int $f13 = 0; public int $f14 = 0; public int $f15 = 0;
+         public int $f16 = 0; public int $f17 = 0; public int $f18 = 0; public int $f19 = 0; public int $f20 = 0;
+         public int $f21 = 0; public int $f22 = 0; public int $f23 = 0; public int $f24 = 0; public int $f25 = 0;
+         public int $f26 = 0; public int $f27 = 0; public int $f28 = 0; public int $f29 = 0; public int $f30 = 0;
+         public int $f31 = 0; public int $f32 = 0; public int $f33 = 0; public int $f34 = 0; public int $f35 = 0;
+         public int $f36 = 0; public int $f37 = 0; public int $f38 = 0; public int $f39 = 0; public int $f40 = 0;
+         public int $f41 = 0; public int $f42 = 0; public int $f43 = 0; public int $f44 = 0; public int $f45 = 0;
+         public int $f46 = 0; public int $f47 = 0; public int $f48 = 0; public int $f49 = 0; public int $f50 = 0;
+         public int $f51 = 0; public int $f52 = 0; public int $f53 = 0; public int $f54 = 0; public int $f55 = 0;
+         public int $f56 = 0; public int $f57 = 0; public int $f58 = 0; public int $f59 = 0; public int $f60 = 0;
+      };
+      $wideWeight = (int) $WeighMethod->invoke(null, $WideMsg);
+      $PackedIntsMsg = new class extends Message {
+         /** @var array<int,int> */
+         public array $nums = [];
+      };
+      for ($n = 0; $n < 2_000; $n++) {
+         $PackedIntsMsg->nums[] = $n;
+      }
+      $packedIntsWeight = (int) $WeighMethod->invoke(null, $PackedIntsMsg);
+      // R3-S3 + L3-T6: 1-entry map charges 8-slot HashTable (>= 320 B) and string map keys are weighed
+      $SmallMapMsg = new class extends Message {
+         /** @var array<string,int> */
+         public array $map = ['k' => 1];
+      };
+      $smallMapWeight = (int) $WeighMethod->invoke(null, $SmallMapMsg);
+      $BigKeyMapMsg = new class extends Message {
+         /** @var array<string,int> */
+         public array $map = [];
+      };
+      $BigKeyMapMsg->map[str_repeat('K', 65_536)] = 1;
+      $bigKeyMapWeight = (int) $WeighMethod->invoke(null, $BigKeyMapMsg);
+      // L3-T5: Reader::retain() keeps non-empty message charged on Shares::Inbound
+      $RetainReq = new Request;
+      $RetainReader = new Reader($RetainReq, new Context($RetainReq), EchoRequest::class, 4096);
+      $RetainMsg = new EchoRequest;
+      $RetainMsg->text = str_repeat('R', 4096);
+      $inBeforeRetain = Buffers::measure(Shares::Inbound);
+      $retainAccepted = $RetainReader->retain($RetainMsg);
+      $inDuringRetain = Buffers::measure(Shares::Inbound);
+      $RetainReader->release();
+      $inAfterRetainRelease = Buffers::measure(Shares::Inbound);
+      $retainStaysCharged = $retainAccepted
+         && ($inDuringRetain - $inBeforeRetain) >= 4096
+         && $inAfterRetainRelease === $inBeforeRetain;
+
+      // COR-L8 + T4 + L3-L7: All 3 unexpected Throwable sites (fastUnary, contextful execute, deferred stream)
+      // notify Throwables::$reporters, contain throwing reporters, AND strip internal secret markers from grpc-message!
+      $savedReporters = Throwables::$reporters;
+      $reported = [];
+      $marker = 'SECRET_INTERNAL_MARKER_T4_CORL8';
+      try {
+         Throwables::$reporters = [
+            static function (Throwable $T, array $ctx): void {
+               throw new RuntimeException('REPORTER_CRASH_L7');
+            },
+            static function (Throwable $T, array $ctx) use (&$reported): void {
+               $reported[] = [
+                  'msg' => $T->getMessage(),
+                  'interface' => $ctx['interface'] ?? '',
+                  'URI' => $ctx['URI'] ?? '',
+               ];
+            },
+         ];
+
+         $ErrSvc = new Service('err.Test');
+         $ErrSvc->bind(
+            name: 'FastBoom',
+            Call: Calls::Unary,
+            request: EchoRequest::class,
+            response: EchoReply::class,
+            Handler: static function (EchoRequest $Req) use ($marker): EchoReply {
+               throw new RuntimeException($marker);
+            },
+         );
+         $ErrSvc->bind(
+            name: 'CtxBoom',
+            Call: Calls::Unary,
+            request: EchoRequest::class,
+            response: EchoReply::class,
+            Handler: static function (EchoRequest $Req, GRPC\Context $Ctx) use ($marker): EchoReply {
+               throw new RuntimeException($marker);
+            },
+         );
+         $ErrSvc->bind(
+            name: 'StreamBoom',
+            Call: Calls::ServerStream,
+            request: EchoRequest::class,
+            response: EchoReply::class,
+            Handler: static function (EchoRequest $Req, GRPC\Writer $W) use ($marker): void {
+               throw new RuntimeException($marker);
+            },
+         );
+         $ErrRouter = new GRPC($ErrSvc);
+         $echoPayload = Wire::pack(Protobuf::encode(new EchoRequest));
+
+         $URIProp = new ReflectionProperty(Request::class, 'URI');
+         $makeReq = static function (string $URI) use ($echoPayload, $URIProp): Request {
+            $Req = new Request;
+            $Req->stream = 1;
+            $Req->method = 'POST';
+            $URIProp->setValue($Req, $URI);
+            $Req->Header->adopt(['content-type' => 'application/grpc']);
+            $Req->Body->raw = $echoPayload;
+
+            return $Req;
+         };
+
+         $ResFast = $ErrRouter($makeReq('/err.Test/FastBoom'), new Response);
+         $ResCtx = $ErrRouter($makeReq('/err.Test/CtxBoom'), new Response);
+
+         // Live 1-worker subprocess proves:
+         //  - R2-S2: 25 idle Health/Watch streams with 1,800 Unknowns each shrink Shares::Inbound via retain()
+         //           so a subsequent 256 KiB HTTP upload succeeds with 200 (never 413);
+         //  - R2-S1: gzipped 1 MiB ClientStream (no END_STREAM), timed Unary, and ServerStream are ALL bounded
+         //           by Shares::Inbound (grpc-status: 8) without killing the 64M worker;
+         //  - T4/COR-L8: deferred stream Throwable notification + wire sanitization;
+         //  - L3-L8: recursive cleanup leaves no temp directory behind.
+         $secH1SubCode = <<<'PHP'
+$port = (int) $argv[1];
+$log = $argv[2];
+$storage = $argv[3];
+$_SERVER['SCRIPT_FILENAME'] = '';
+define('BOOTGLY_STORAGE_BASE', $storage);
+require __AUTOBOOT__;
+require __FIXTURES__;
+use Bootgly\ABI\Debugging\Data\Throwables;
+use Bootgly\ACI\Events\Delay;
+use Bootgly\API\Endpoints\Server\Modes;
+use Bootgly\API\Projects\Project;
+use Bootgly\API\RPC\GRPC as CoreGRPC;
+use Bootgly\API\RPC\GRPC\Calls;
+use Bootgly\API\RPC\GRPC\Health;
+use Bootgly\API\RPC\GRPC\Health\CheckResponse\Statuses;
+use Bootgly\API\RPC\GRPC\Service;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
+use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers\Shares;
+use Bootgly\WPI\Modules\HTTP\Protocols;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Configs;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Events;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Context;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Reader;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Tests\EchoReply;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Tests\EchoRequest;
+
+define('BOOTGLY_PROJECT', new Project(name: 'SecH1Test', boot: static function (): void {}, exportable: false));
+
+Throwables::$reporters = [
+   static function (Throwable $T, array $ctx) use ($log): void {
+      file_put_contents($log, ($ctx['URI'] ?? '') . '|' . $T->getMessage() . "\n", FILE_APPEND);
+   },
+];
+
+TCP_Server_CLI::$maxWorkerPendingBytes = 8_388_608; // 8 MiB worker budget -> 4 MiB Shares::Inbound
+
+$Health = new Health;
+$Health->set('app', Statuses::Serving);
+
+$Svc = new Service('sech1.Test');
+$Svc->bind('Hold', Calls::ServerStream, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req, GRPC\Writer $W): void {
+   $R = new EchoReply;
+   $R->text = (string) strlen($Req->text);
+   $W->send($R);
+   Response::pause(new Delay(6));
+});
+$Svc->bind('HoldClient', Calls::ClientStream, EchoRequest::class, EchoReply::class, static function (Reader $Reader): EchoReply {
+   $total = 0;
+   while (($Msg = $Reader->receive()) !== null) {
+      $total += strlen($Msg->text);
+   }
+   $R = new EchoReply;
+   $R->text = (string) $total;
+   return $R;
+});
+$Svc->bind('HoldAbortClient', Calls::ClientStream, EchoRequest::class, EchoReply::class, static function (Reader $Reader): EchoReply {
+   $Msg = null;
+   try {
+      while (($Next = $Reader->receive()) !== null) {
+         $Msg = $Next;
+      }
+   }
+   finally {
+      if ($Msg !== null) {
+         Response::pause(new Delay(6));
+      }
+   }
+   $R = new EchoReply;
+   $R->text = (string) strlen($Msg?->text ?? '');
+   return $R;
+});
+$Svc->bind('HoldUnary', Calls::Unary, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req, Context $Ctx): EchoReply {
+   Response::pause(new Delay(6));
+   $R = new EchoReply;
+   $R->text = (string) strlen($Req->text);
+   return $R;
+});
+$Svc->bind('HoldDeferUnary', Calls::Unary, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req): EchoReply {
+   Response::pause(new Delay(6));
+   $R = new EchoReply;
+   $R->text = (string) strlen($Req->text);
+   return $R;
+});
+$Svc->bind('ProbeDeferUnary', Calls::Unary, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req): EchoReply {
+   $R = new EchoReply;
+   $R->text = (string) Buffers::measure(Shares::Inbound);
+   return $R;
+});
+$Svc->bind('Boom', Calls::ServerStream, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req, GRPC\Writer $W): void {
+   throw new RuntimeException('SECRET_STREAM_MARKER_999');
+});
+$Svc->bind('Ping', Calls::Unary, EchoRequest::class, EchoReply::class, static function (EchoRequest $Req): EchoReply {
+   $R = new EchoReply;
+   $R->text = 'pong:' . getmypid();
+   return $R;
+});
+$Grpc = new GRPC([$Svc, CoreGRPC::serve($Health)]);
+$Server = new HTTP_Server_CLI(Mode: Modes::Foreground);
+$Server->configure(new Configs(host: '127.0.0.1', port: $port, workers: 1, protocols: Protocols::HTTP2));
+$Server->on(Events::RequestReceived, static function ($Req, $Res, $Router) use ($Grpc): Generator {
+   yield $Router->route('/upload', static function ($Request, $Response) {
+      return $Response(code: 200, body: (string) strlen($Request->Body->raw));
+   }, 'POST');
+   foreach ($Grpc->export() as $entry) {
+      if ($entry['route'] === '/sech1.Test/HoldDeferUnary' || $entry['route'] === '/sech1.Test/ProbeDeferUnary') {
+         $entry['handler'] = static function ($Request, $Response) use ($Grpc) {
+            return $Response->defer(static function ($Response, $Request) use ($Grpc): void {
+               $Grpc($Request, $Response);
+            });
+         };
+      }
+      if ($entry['route'] === '/grpc.health.v1.Health/Watch') {
+         $entry['stream'] = true;
+      }
+      yield $Router->route(...$entry);
+   }
+});
+$Server->start();
+PHP;
+         $secH1Root = sys_get_temp_dir() . '/bootgly-sech1-' . getmypid() . '-' . bin2hex(random_bytes(4));
+         mkdir("{$secH1Root}/storage", 0700, true);
+         $secH1Script = "{$secH1Root}/srv.php";
+         $secH1Log = "{$secH1Root}/notify.log";
+         file_put_contents(
+            $secH1Script,
+            "<?php\n" . str_replace(
+               ['__AUTOBOOT__', '__FIXTURES__'],
+               [var_export(BOOTGLY_ROOT_DIR . 'autoboot.php', true), var_export(__DIR__ . '/fixtures.php', true)],
+               $secH1SubCode
+            )
+         );
+
+         $tmpSock = @stream_socket_server('tcp://127.0.0.1:0');
+         $secPort = 0;
+         if (is_resource($tmpSock)) {
+            $sn = (string) stream_socket_get_name($tmpSock, false);
+            fclose($tmpSock);
+            $secPort = (int) substr($sn, (int) strrpos($sn, ':') + 1);
+         }
+
+         $secH1WatchNoStarve = false;
+         $secH1WatchStreamNoEndNoStarve = false;
+         $secH1ClientStreamBounded = false;
+         $secH1AbortFinallyBounded = false;
+         $secH1TimedUnaryBounded = false;
+         $secH1DeferUnaryBounded = false;
+         $secH1BudgetBounded = false;
+         $secH1StreamBoomSanitized = false;
+         $secH1StreamBoomNotified = false;
+         $secH1WorkerAlive = false;
+         $secProc = null;
+         $secPipes = [];
+         try {
+            if ($secPort > 0) {
+               $secProc = proc_open(
+                  [PHP_BINARY, '-d', 'memory_limit=64M', '-d', 'opcache.jit=0', $secH1Script, (string) $secPort, $secH1Log, "{$secH1Root}/storage"],
+                  [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                  $secPipes,
+                  BOOTGLY_ROOT_DIR
+               );
+               if (is_resource($secProc)) {
+                  $dl = microtime(true) + 6.0;
+                  while (microtime(true) < $dl) {
+                     $p = @stream_socket_client("tcp://127.0.0.1:{$secPort}", $e1, $e2, 0.2);
+                     if (is_resource($p)) {
+                        fclose($p);
+                        break;
+                     }
+                     usleep(30_000);
+                  }
+
+                  $C = Harness::connect($secPort, false);
+                  // First check stream Boom (T4 + COR-L8 deferred stream path)
+                  $rBoom = Harness::call($C, 1, '/sech1.Test/Boom', $echoPayload);
+                  $boomMsg = (string) ($rBoom['headers']['grpc-message'] ?? '');
+                  $secH1StreamBoomSanitized = ($rBoom['headers']['grpc-status'] ?? '') === '13'
+                     && str_contains($boomMsg, 'SECRET_STREAM_MARKER_999') === false
+                     && str_contains($boomMsg, '.php') === false;
+
+                  // R2-S2: 25 idle Health/Watch streams with 1,800 2-byte Unknowns each (~3.6 KiB wire, ~207 KiB pre-retain
+                  // -> 5.17 MiB > 4 MiB Shares::Inbound before fix!) MUST shrink immediately via retain() so a 256 KiB
+                  // POST /upload returns 200 instead of 413!
+                  $watchUnknownBytes = "\x0a\x03app" . str_repeat("\x10\x01", 1_800);
+                  $watchUnknownFrame = Wire::pack($watchUnknownBytes);
+                  $hWatch = HPACK::encode([
+                     [':method', 'POST'],
+                     [':scheme', 'http'],
+                     [':path', '/grpc.health.v1.Health/Watch'],
+                     [':authority', "127.0.0.1:{$secPort}"],
+                     ['content-type', 'application/grpc'],
+                  ]);
+                  $watchSids = [];
+                  $watchDataCount = 0;
+                  for ($w = 0; $w < 25; $w++) {
+                     $sid = 3 + ($w * 2);
+                     $watchSids[] = $sid;
+                     $C->send(
+                        Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hWatch)
+                        . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $watchUnknownFrame)
+                     );
+                     $wDl = microtime(true) + 2.0;
+                     while (microtime(true) < $wDl) {
+                        $fr = $C->frame($wDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        if ($fr['stream'] === $sid && $fr['type'] === HTTP2::FRAME_DATA) {
+                           $watchDataCount++;
+                           break;
+                        }
+                     }
+                  }
+
+                  // Upload 256 KiB while all 25 watchers remain parked open
+                  $uploadSid = 55;
+                  $uploadBody = str_repeat('U', 262_144);
+                  $hUpload = HPACK::encode([
+                     [':method', 'POST'],
+                     [':scheme', 'http'],
+                     [':path', '/upload'],
+                     [':authority', "127.0.0.1:{$secPort}"],
+                     ['content-type', 'application/octet-stream'],
+                     ['content-length', '262144'],
+                  ]);
+                  $C->send(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $uploadSid, $hUpload));
+                  for ($uOff = 0; $uOff < 262_144; $uOff += 16_384) {
+                     $isLast = ($uOff + 16_384) >= 262_144;
+                     $C->send(Frame::pack(
+                        HTTP2::FRAME_DATA,
+                        $isLast ? HTTP2::FLAG_END_STREAM : 0,
+                        $uploadSid,
+                        substr($uploadBody, $uOff, 16_384)
+                     ));
+                  }
+                  $rUpload = Harness::collect($C, $uploadSid, 3.0);
+                  $secH1WatchNoStarve = $watchDataCount === 25
+                     && ($rUpload['headers'][':status'] ?? '') === '200'
+                     && $rUpload['data'] === '262144';
+
+                  // Reset all 25 parked Watch streams cleanly
+                  $watchRsts = '';
+                  foreach ($watchSids as $wsid) {
+                     $watchRsts .= Frame::pack(HTTP2::FRAME_RST_STREAM, 0, $wsid, pack('N', Errors::Cancel->value));
+                  }
+                  $C->send($watchRsts);
+                  usleep(30_000);
+
+                  // R3-S4: 25 stream:true Health/Watch streams with 1,800 Unknowns each and NO END_STREAM
+                  // MUST drop Unknowns and shrink reservation before blocking on the 2nd receive()
+                  $watchNoEndSids = [];
+                  $watchNoEndBatch = '';
+                  for ($w = 0; $w < 25; $w++) {
+                     $sid = 161 + ($w * 2);
+                     $watchNoEndSids[] = $sid;
+                     $watchNoEndBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hWatch)
+                        . Frame::pack(HTTP2::FRAME_DATA, 0, $sid, $watchUnknownFrame);
+                  }
+                  $C->send($watchNoEndBatch);
+                  usleep(40_000);
+                  $uploadSid2 = 215;
+                  $C->send(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $uploadSid2, $hUpload));
+                  for ($uOff = 0; $uOff < 262_144; $uOff += 16_384) {
+                     $isLast = ($uOff + 16_384) >= 262_144;
+                     $C->send(Frame::pack(
+                        HTTP2::FRAME_DATA,
+                        $isLast ? HTTP2::FLAG_END_STREAM : 0,
+                        $uploadSid2,
+                        substr($uploadBody, $uOff, 16_384)
+                     ));
+                  }
+                  $rUpload2 = Harness::collect($C, $uploadSid2, 3.0);
+                  $secH1WatchStreamNoEndNoStarve = ($rUpload2['headers'][':status'] ?? '') === '200'
+                     && $rUpload2['data'] === '262144';
+                  $C->close();
+                  usleep(40_000);
+
+                  // R2-S1, R3-S1, R3-S2 & SEC-H1/L3-T4: gzipped 1.4 MiB bombs (~1.5 KiB wire each) across
+                  // ClientStream (no END_STREAM), ClientStream abort + suspending finally (R3-S2),
+                  // timed Unary, deferred-middleware buffered Unary without grpc-timeout (R3-S1),
+                  // AND ServerStream (L3-T4: exactly <= 2 fit in 4 MiB Shares::Inbound, >= 8 rejected)!
+                  // Use a fresh connection per burst so closing idle streams never trips HTTP/2 Rapid-Reset limits.
+                  if (function_exists('gzencode') && function_exists('inflate_init')) {
+                     $HoldReq = new EchoRequest;
+                     $HoldReq->text = str_repeat('A', 1_400_000);
+                     $gz1M = (string) gzencode(Protobuf::encode($HoldReq), 9);
+                     $holdFrame = "\x01" . pack('N', strlen($gz1M)) . $gz1M;
+
+                     // (a) R2-S1: ClientStream WITHOUT END_STREAM
+                     $CBomb = Harness::connect($secPort, false);
+                     $hHoldClient = HPACK::encode([
+                        [':method', 'POST'],
+                        [':scheme', 'http'],
+                        [':path', '/sech1.Test/HoldClient'],
+                        [':authority', "127.0.0.1:{$secPort}"],
+                        ['content-type', 'application/grpc'],
+                        ['grpc-encoding', 'gzip'],
+                     ]);
+                     $csBatch = '';
+                     $csSids = [];
+                     for ($k = 0; $k < 10; $k++) {
+                        $sid = 1 + ($k * 2);
+                        $csSids[] = $sid;
+                        $csBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hHoldClient)
+                           . Frame::pack(HTTP2::FRAME_DATA, 0, $sid, $holdFrame);
+                     }
+                     $CBomb->send($csBatch);
+                     $csExhausted = 0;
+                     $csDl = microtime(true) + 3.0;
+                     while ($csExhausted < 8 && microtime(true) < $csDl) {
+                        $fr = $CBomb->frame($csDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        if ($fr['type'] === HTTP2::FRAME_HEADERS && in_array($fr['stream'], $csSids, true)) {
+                           $hm = Harness::decode($fr['payload']);
+                           if (($hm['grpc-status'] ?? '') === '8') {
+                              $csExhausted++;
+                           }
+                        }
+                     }
+                     $secH1ClientStreamBounded = $csExhausted >= 8;
+                     $CBomb->close();
+                     usleep(40_000);
+
+                     // (a2) R3-S2: ClientStream 1.4 MiB gzip frame + malformed 2nd frame while handler suspends in finally
+                     $CBomb = Harness::connect($secPort, false);
+                     $hHoldAbort = HPACK::encode([
+                        [':method', 'POST'],
+                        [':scheme', 'http'],
+                        [':path', '/sech1.Test/HoldAbortClient'],
+                        [':authority', "127.0.0.1:{$secPort}"],
+                        ['content-type', 'application/grpc'],
+                        ['grpc-encoding', 'gzip'],
+                     ]);
+                     $badSecondFrame = "\x00\x00\x00\x00\x04\xFF\xFF"; // incomplete frame at END_STREAM -> abort()
+                     $abBatch = '';
+                     $abSids = [];
+                     for ($k = 0; $k < 10; $k++) {
+                        $sid = 1 + ($k * 2);
+                        $abSids[] = $sid;
+                        $abBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hHoldAbort)
+                           . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $holdFrame . $badSecondFrame);
+                     }
+                     $CBomb->send($abBatch);
+                     $abExhausted = 0;
+                     $abDl = microtime(true) + 3.0;
+                     while ($abExhausted < 8 && microtime(true) < $abDl) {
+                        $fr = $CBomb->frame($abDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        if ($fr['type'] === HTTP2::FRAME_HEADERS && in_array($fr['stream'], $abSids, true)) {
+                           $hm = Harness::decode($fr['payload']);
+                           if (($hm['grpc-status'] ?? '') === '8') {
+                              $abExhausted++;
+                           }
+                        }
+                     }
+                     $secH1AbortFinallyBounded = $abExhausted >= 8;
+                     $CBomb->close();
+                     usleep(40_000);
+
+                     // (b) R2-S1: Timed Unary (grpc-timeout: 10S + suspending handler)
+                     $CBomb = Harness::connect($secPort, false);
+                     $hHoldUnary = HPACK::encode([
+                        [':method', 'POST'],
+                        [':scheme', 'http'],
+                        [':path', '/sech1.Test/HoldUnary'],
+                        [':authority', "127.0.0.1:{$secPort}"],
+                        ['content-type', 'application/grpc'],
+                        ['grpc-encoding', 'gzip'],
+                        ['grpc-timeout', '10S'],
+                     ]);
+                     $unBatch = '';
+                     $unSids = [];
+                     for ($k = 0; $k < 10; $k++) {
+                        $sid = 1 + ($k * 2);
+                        $unSids[] = $sid;
+                        $unBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hHoldUnary)
+                           . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $holdFrame);
+                     }
+                     $CBomb->send($unBatch);
+                     $unExhausted = 0;
+                     $unDl = microtime(true) + 3.0;
+                     while ($unExhausted < 8 && microtime(true) < $unDl) {
+                        $fr = $CBomb->frame($unDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        if ($fr['type'] === HTTP2::FRAME_HEADERS && in_array($fr['stream'], $unSids, true)) {
+                           $hm = Harness::decode($fr['payload']);
+                           if (($hm['grpc-status'] ?? '') === '8') {
+                              $unExhausted++;
+                           }
+                        }
+                     }
+                     $secH1TimedUnaryBounded = $unExhausted >= 8;
+                     $CBomb->close();
+                     usleep(40_000);
+
+                     // (b2) R3-S1: Buffered Unary without grpc-timeout invoked inside deferred middleware ($Response->defer)
+                     $CBomb = Harness::connect($secPort, false);
+                     $hHoldDefer = HPACK::encode([
+                        [':method', 'POST'],
+                        [':scheme', 'http'],
+                        [':path', '/sech1.Test/HoldDeferUnary'],
+                        [':authority', "127.0.0.1:{$secPort}"],
+                        ['content-type', 'application/grpc'],
+                        ['grpc-encoding', 'gzip'],
+                     ]);
+                     $dfBatch = '';
+                     $dfSids = [];
+                     for ($k = 0; $k < 10; $k++) {
+                        $sid = 1 + ($k * 2);
+                        $dfSids[] = $sid;
+                        $dfBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hHoldDefer)
+                           . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $holdFrame);
+                     }
+                     $CBomb->send($dfBatch);
+                     $dfExhausted = 0;
+                     $dfDl = microtime(true) + 3.0;
+                     while ($dfExhausted < 8 && microtime(true) < $dfDl) {
+                        $fr = $CBomb->frame($dfDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        if ($fr['type'] === HTTP2::FRAME_HEADERS && in_array($fr['stream'], $dfSids, true)) {
+                           $hm = Harness::decode($fr['payload']);
+                           if (($hm['grpc-status'] ?? '') === '8') {
+                              $dfExhausted++;
+                           }
+                        }
+                     }
+                     $secH1DeferUnaryBounded = $dfExhausted >= 8;
+                     $CBomb->close();
+                     usleep(40_000);
+
+                     // Pin step 5 (uncompressed fastUnary) Fiber guard inside $Response->defer():
+                     // 500 2-byte Unknowns = ~1 KiB wire vs ~56 KiB decoded in Reader::$Retained
+                     $CProbe = Harness::connect($secPort, false);
+                     $rProbeBase = Harness::call($CProbe, 1, '/sech1.Test/ProbeDeferUnary', $echoPayload);
+                     $rProbeUnk = Harness::call($CProbe, 3, '/sech1.Test/ProbeDeferUnary', Wire::pack(str_repeat("\x98\x06\x01", 500)));
+                     $probeBaseBytes = (int) Protobuf::decode(Wire::unpack($rProbeBase['data']), EchoReply::class)->text;
+                     $probeUnkBytes = (int) Protobuf::decode(Wire::unpack($rProbeUnk['data']), EchoReply::class)->text;
+                     $secH1DeferUnaryBounded = $secH1DeferUnaryBounded
+                        && ($probeUnkBytes - $probeBaseBytes) >= 50_000;
+                     $CProbe->close();
+                     usleep(20_000);
+
+                     // (c) SEC-H1 + L3-T4: ServerStream (10 gzipped 1.4 MiB Hold requests -> <= 2 fit in 4 MiB Shares::Inbound, >= 8 rejected)
+                     $CBomb = Harness::connect($secPort, false);
+                     $openedHold = 0;
+                     $exhaustedHold = 0;
+                     $hHold = HPACK::encode([
+                        [':method', 'POST'],
+                        [':scheme', 'http'],
+                        [':path', '/sech1.Test/Hold'],
+                        [':authority', "127.0.0.1:{$secPort}"],
+                        ['content-type', 'application/grpc'],
+                        ['grpc-encoding', 'gzip'],
+                     ]);
+                     $holdBatch = '';
+                     $holdSids = [];
+                     for ($k = 0; $k < 10; $k++) {
+                        $sid = 1 + ($k * 2);
+                        $holdSids[] = $sid;
+                        $holdBatch .= Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sid, $hHold)
+                           . Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sid, $holdFrame);
+                     }
+                     $CBomb->send($holdBatch);
+                     $holdSeen = [];
+                     $waitDl = microtime(true) + 3.0;
+                     while (count($holdSeen) < 10 && microtime(true) < $waitDl) {
+                        $fr = $CBomb->frame($waitDl - microtime(true));
+                        if ($fr === null) {
+                           break;
+                        }
+                        $fsid = $fr['stream'];
+                        if (in_array($fsid, $holdSids, true) === false || isSet($holdSeen[$fsid])) {
+                           continue;
+                        }
+                        if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                           $hm = Harness::decode($fr['payload']);
+                           if (($hm['grpc-status'] ?? '') === '8') {
+                              $holdSeen[$fsid] = true;
+                              $exhaustedHold++;
+                           }
+                        }
+                        else if ($fr['type'] === HTTP2::FRAME_DATA) {
+                           $holdSeen[$fsid] = true;
+                           $openedHold++;
+                        }
+                     }
+                     $secH1BudgetBounded = $openedHold >= 1 && $openedHold <= 2 && $exhaustedHold >= 8;
+                     $CBomb->close();
+                     usleep(40_000);
+                  }
+                  else {
+                     $secH1ClientStreamBounded = true;
+                     $secH1AbortFinallyBounded = true;
+                     $secH1TimedUnaryBounded = true;
+                     $secH1DeferUnaryBounded = true;
+                     $secH1BudgetBounded = true;
+                  }
+
+                  // Worker must still be alive and answer Ping
+                  $CPing = Harness::connect($secPort, false);
+                  $rPing = Harness::call($CPing, 1, '/sech1.Test/Ping', $echoPayload);
+                  $secH1WorkerAlive = ($rPing['trailers']['grpc-status'] ?? '') === '0';
+                  $CPing->close();
+
+                  usleep(30_000);
+                  $logText = is_file($secH1Log) ? (string) file_get_contents($secH1Log) : '';
+                  $secH1StreamBoomNotified = str_contains($logText, '/sech1.Test/Boom|SECRET_STREAM_MARKER_999');
+               }
+            }
+         }
+         finally {
+            if (is_resource($secProc)) {
+               @proc_terminate($secProc, SIGKILL);
+               foreach ($secPipes as $p) {
+                  if (is_resource($p)) {
+                     @fclose($p);
+                  }
+               }
+               @proc_close($secProc);
+            }
+            if (is_dir($secH1Root)) {
+               $Iterator = new RecursiveIteratorIterator(
+                  new RecursiveDirectoryIterator($secH1Root, FilesystemIterator::SKIP_DOTS),
+                  RecursiveIteratorIterator::CHILD_FIRST
+               );
+               foreach ($Iterator as $Entry) {
+                  if ($Entry instanceof SplFileInfo) {
+                     if ($Entry->isDir()) {
+                        @rmdir($Entry->getPathname());
+                     }
+                     else {
+                        @unlink($Entry->getPathname());
+                     }
+                  }
+               }
+               @rmdir($secH1Root);
+            }
+         }
+         $secH1Cleaned = is_dir($secH1Root) === false;
+      }
+      finally {
+         Throwables::$reporters = $savedReporters;
+      }
+
+      yield new Assertion(
+         description: 'SEC-H1 + R2/R3-S1..S4 + COR-L8 + T4 + L3-T4..T6 + L3-L6..L8: Health 4 KiB cap & Watch retain() no-starve (incl. stream:true no-END_STREAM), Reader::weigh() property/HashTable/map-key/Unknown bytes, ClientStream/abort-finally/Unary/deferred-Unary/ServerStream Shares::Inbound bounds, throwing reporter containment & clean temp teardown'
+      )
+         ->expect([
+            ($healthCheck5k['headers']['grpc-status'] ?? '') === '8',
+            ($healthWatch5k['headers']['grpc-status'] ?? '') === '8',
+            $healthGzipWatch5kOk,
+            $watchUnknownsCleared,
+            $heavyWeight >= 1_048_576,
+            $unknownsWeight >= 100_000,
+            $unknownPayloadWeight >= 65_536,
+            $wideWeight >= 1_000,
+            $packedIntsWeight >= 32_000 && $packedIntsWeight <= 45_000,
+            $smallMapWeight >= 500,
+            $bigKeyMapWeight >= 65_536,
+            $retainStaysCharged,
+            $secH1WatchNoStarve,
+            $secH1WatchStreamNoEndNoStarve,
+            $secH1ClientStreamBounded,
+            $secH1AbortFinallyBounded,
+            $secH1TimedUnaryBounded,
+            $secH1DeferUnaryBounded,
+            $secH1BudgetBounded,
+            $secH1WorkerAlive,
+            $secH1Cleaned,
+            ($ResFast->trailers['grpc-status'] ?? '') === '13'
+               && str_contains((string) ($ResFast->trailers['grpc-message'] ?? ''), $marker) === false
+               && str_contains((string) ($ResFast->trailers['grpc-message'] ?? ''), 'REPORTER_CRASH_L7') === false
+               && str_contains((string) ($ResFast->trailers['grpc-message'] ?? ''), '.php') === false,
+            ($ResCtx->trailers['grpc-status'] ?? '') === '13'
+               && str_contains((string) ($ResCtx->trailers['grpc-message'] ?? ''), $marker) === false
+               && str_contains((string) ($ResCtx->trailers['grpc-message'] ?? ''), 'REPORTER_CRASH_L7') === false
+               && str_contains((string) ($ResCtx->trailers['grpc-message'] ?? ''), '.php') === false,
+            $secH1StreamBoomSanitized,
+            count($reported) === 2
+               && $reported[0] === ['msg' => $marker, 'interface' => 'WPI', 'URI' => '/err.Test/FastBoom']
+               && $reported[1] === ['msg' => $marker, 'interface' => 'WPI', 'URI' => '/err.Test/CtxBoom'],
+            $secH1StreamBoomNotified,
+         ])
+         ->to->be([
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
          ])
          ->assert();
    })

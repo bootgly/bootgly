@@ -27,6 +27,7 @@ use function max;
 use function ord;
 use function preg_match;
 use function spl_object_id;
+use function str_contains;
 use function str_starts_with;
 use function strlen;
 use function substr;
@@ -135,6 +136,116 @@ final class Specification
       'deprecated' => true,
    ];
 
+   // * Config
+   /** Compiled maximum schema/container/`$ref` nesting depth. */
+   public private(set) int $depth;
+   /** Compiled maximum visited schema×value node limit. */
+   public private(set) int $limit;
+
+   // * Metadata
+   /**
+    * Normalized root JSON Schema node.
+    *
+    * @var array<string,mixed>|bool
+    */
+   public private(set) array|bool $root;
+   /**
+    * Pre-encoded canonical `const`/`enum` lookup tables for `$root`.
+    *
+    * @var array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>}
+    */
+   public private(set) array $compiled;
+   /**
+    * Normalized Stage-2 discriminator schemas paired with their compiled lookup tables.
+    *
+    * @var array<string,array<int|string,array{0:array<string,mixed>|bool,1:array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>}}>>
+    */
+   public private(set) array $stages;
+
+
+   /**
+    * @param array<string,mixed>|bool $root
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
+    * @param array<string,array<int|string,array{0:array<string,mixed>|bool,1:array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>}}>> $stages
+    */
+   private function __construct (
+      array|bool $root,
+      array $compiled,
+      array $stages,
+      int $depth,
+      int $limit
+   )
+   {
+      // * Config
+      $this->depth = $depth;
+      $this->limit = $limit;
+
+      // * Metadata
+      $this->root = $root;
+      $this->compiled = $compiled;
+      $this->stages = $stages;
+   }
+
+   /**
+    * Normalize, verify, and precompile a JSON Schema document (and optional
+    * Stage-2 discriminator schemas) once into an immutable `Specification`
+    * reusable across repeated `Schema::check()` and `Schema::extract()` calls.
+    *
+    * @param array<string,mixed>|bool|stdClass $schema Root JSON Schema.
+    * @param array<string,array<int|string,array<string,mixed>|bool|stdClass>> $stages
+    *        Optional two-stage discriminator schemas.
+    * @param int $depth Maximum container/schema/`$ref` nesting depth (must be `>= 1`).
+    * @param int $limit Maximum visited schema nodes during compilation and default runtime limit (must be `>= 1`).
+    *
+    * @throws InvalidArgumentException On invalid `$depth`/`$limit`, unsupported keywords,
+    *                                  invalid schema/stages or `$ref` errors.
+    */
+   public static function compile (
+      array|bool|stdClass $schema,
+      array $stages = [],
+      int $depth = 64,
+      int $limit = 10_000
+   ): self
+   {
+      // ?
+      if ($depth < 1) {
+         throw new InvalidArgumentException("Validation depth must be at least 1, got {$depth}.");
+      }
+      if ($limit < 1) {
+         throw new InvalidArgumentException("Validation limit must be at least 1, got {$limit}.");
+      }
+
+      // ! Upfront fail-closed root and Stage-2 compilation under a shared `$nodes` budget
+      $compiled = [];
+      $nodes = 0;
+      $root = self::prepare($schema, $depth, $limit, $compiled, $nodes);
+
+      $preparedStages = [];
+      foreach ($stages as $field => $map) {
+         if (is_string($field) === false || $field === '') { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse
+            throw new InvalidArgumentException('Stage discriminator field name must be a non-empty string.');
+         }
+         if (is_array($map) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse
+            throw new InvalidArgumentException("Stage map for discriminator '{$field}' must be an array.");
+         }
+
+         $preparedMap = [];
+         foreach ($map as $key => $stageSchema) {
+            if (is_array($stageSchema) === false && is_bool($stageSchema) === false && ($stageSchema instanceof stdClass && $stageSchema::class === stdClass::class) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse, instanceof.alwaysTrue, booleanAnd.alwaysFalse
+               throw new InvalidArgumentException("Stage schema for '{$field}={$key}' must be a boolean, array or stdClass.");
+            }
+            $stageCompiled = [];
+            $normalized = self::prepare($stageSchema, $depth, $limit, $stageCompiled, $nodes);
+            $preparedMap[$key] = [$normalized, $stageCompiled];
+         }
+
+         $preparedStages[$field] = $preparedMap;
+      }
+
+      // :
+      return new self($root, $compiled, $preparedStages, $depth, $limit);
+   }
+
 
    /**
     * Normalize and statically verify a JSON Schema document fail-closed.
@@ -142,7 +253,7 @@ final class Specification
     * @param array<string,mixed>|bool|stdClass $schema
     * @param int $depth Maximum schema nesting and `$ref` chain depth (must be `>= 1`).
     * @param int $limit Maximum visited schema nodes during preparation (must be `>= 1`).
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     *        Populated with pre-encoded canonical `const`/`enum` lookup tables keyed by schema pointer.
     * @param int $nodes Optional shared node counter across root and Stage-2 discriminator schemas.
     *
@@ -261,7 +372,7 @@ final class Specification
     * @param array<int,true> $visiting
     * @param array<string,true> $positions
     * @param list<array{0:string,1:string}> $refs
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     *
     * @return array<string,mixed>|bool
     */
@@ -344,7 +455,7 @@ final class Specification
     * @param array<int,true> $visiting
     * @param array<string,true> $positions
     * @param list<array{0:string,1:string}> $refs
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     *
     * @return array<string,mixed>
     */
@@ -466,6 +577,10 @@ final class Specification
                }
                /** @var array<string,true> $lookup */
                $lookup = [];
+               /** @var list<mixed> $reconcilable */
+               $reconcilable = [];
+               /** @var list<mixed> $snapshot */
+               $snapshot = [];
                $preview = '';
                $truncated = false;
                foreach ($value as $index => $candidate) {
@@ -478,7 +593,12 @@ final class Specification
                         previous: $Exception
                      );
                   }
+                  $copied = self::snapshot($candidate);
+                  $snapshot[] = $copied;
                   $lookup[$canonical] = true;
+                  if (str_contains($canonical, '{}')) {
+                     $reconcilable[] = $copied;
+                  }
                   if ($truncated === false) {
                      $piece = $preview === '' ? $canonical : ",{$canonical}";
                      if (strlen($preview) + strlen($piece) > self::PREVIEW_MAX_BYTES) {
@@ -490,8 +610,8 @@ final class Specification
                      }
                   }
                }
-               $compiled['enum'][$pointer] = [$lookup, $preview];
-               $result[$keyword] = $value;
+               $compiled['enum'][$pointer] = [$lookup, $preview, $reconcilable];
+               $result[$keyword] = $snapshot;
                break;
 
             case 'const':
@@ -505,7 +625,7 @@ final class Specification
                   );
                }
                $compiled['const'][$pointer] = [$canonical, self::truncate($canonical, self::PREVIEW_MAX_BYTES)];
-               $result[$keyword] = $value;
+               $result[$keyword] = self::snapshot($value);
                break;
 
             case 'minLength':
@@ -516,6 +636,15 @@ final class Specification
             case 'maxContains':
             case 'minProperties':
             case 'maxProperties':
+               if (
+                  is_float($value)
+                  && is_finite($value)
+                  && floor($value) === $value
+                  && $value >= 0.0
+                  && $value < self::TWO_POW_63
+               ) {
+                  $value = (int) $value;
+               }
                if (is_int($value) === false || $value < 0) {
                   throw new InvalidArgumentException("Keyword '{$keyword}' at '{$pointer}' must be a non-negative integer.");
                }
@@ -1049,6 +1178,36 @@ final class Specification
 
          if ($changed === false) {
             return $value;
+         }
+
+         return (object) $copy;
+      }
+
+      // :
+      return $value;
+   }
+
+   /**
+    * Deep-copy arrays and `stdClass` containers inside validated `const`/`enum`
+    * values (detaching any PHP references too) so later caller mutations never
+    * desynchronize a compiled `Specification`'s canonical lookup tables from its
+    * stored values.
+    */
+   private static function snapshot (mixed $value): mixed
+   {
+      if (is_array($value)) {
+         $copy = [];
+         foreach ($value as $key => $item) {
+            $copy[$key] = self::snapshot($item);
+         }
+
+         return $copy;
+      }
+
+      if ($value instanceof stdClass && $value::class === stdClass::class) {
+         $copy = [];
+         foreach (get_object_vars($value) as $key => $item) {
+            $copy[$key] = self::snapshot($item);
          }
 
          return (object) $copy;

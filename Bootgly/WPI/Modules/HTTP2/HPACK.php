@@ -205,6 +205,13 @@ class HPACK
    //   the monotonic dynamic-table mutation counter).
    private const int FLAG_OVERFLOW = 1 << 62;
    private const int GENERATION_MASK = (1 << 62) - 1;
+   // @ Hard CPU-amplification ceiling while draining an overflowing header
+   //   block: moderate overflows (`$max < $total <= 8 * $max`) decode to the
+   //   end so the dynamic table stays synced for `431`; extreme overflows abort
+   //   immediately with `FLAG_OVERFLOW` + `null` so the server emits
+   //   `GOAWAY(ENHANCE_YOUR_CALM)`.
+   private const int OVERFLOW_FACTOR = 8;
+   private const int OVERFLOW_CEILING = PHP_INT_MAX >> 3;
    // @ Lowercase HTTP token chars allowed in HTTP/2 regular field names (RFC 9113 §8.2.1)
    private const string FIELD_NAME = "!#$%&'*+-.0123456789^_`abcdefghijklmnopqrstuvwxyz|~";
    // @ RFC field values allow HTAB; every other C0 control and DEL is invalid
@@ -531,7 +538,9 @@ class HPACK
          // ? Enforce the advisory decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE):
          //   once crossed, stop retaining fields (preventing HPACK bomb allocation)
          //   while continuing to decode to the end so incremental indexing keeps the
-         //   dynamic table synchronized with the peer (RFC 9113 §10.5.1).
+         //   dynamic table synchronized with the peer (RFC 9113 §10.5.1) — preserving
+         //   per-stream reset and sibling survival in HTTP/2 client sessions.
+         //   (Server-side `expand()` additionally enforces the 8× CPU-amplification abort.)
          $total += strlen($entry[0]) + strlen($entry[1]) + 32;
          if ($total > $max) {
             $begun = true;
@@ -1159,13 +1168,21 @@ class HPACK
          }
 
          // ? Enforce the advisory decoded header-list cap (SETTINGS_MAX_HEADER_LIST_SIZE):
-         //   stop retaining fields on overflow while decoding to the end so incremental
-         //   indexing keeps the dynamic table synchronized (RFC 9113 §10.5.1).
+         //   stop retaining fields on moderate overflow while decoding to the end so
+         //   incremental indexing stays synchronized (RFC 9113 §10.5.1), and abort
+         //   extreme CPU-amplification overflows (`> 8 × $max`) fail-closed.
          $total += strlen($entry[0]) + strlen($entry[1]) + 32;
          if ($total > $max) {
             $begun = true;
             $cacheable = false;
             $fields = [];
+            if ($max > 0 && $max <= self::OVERFLOW_CEILING && $total > $max * self::OVERFLOW_FACTOR) {
+               $HPACK->total = $total;
+               $HPACK->generation |= self::FLAG_OVERFLOW;
+               $generation = -1;
+
+               return null;
+            }
             if ($total > PHP_INT_MAX - 1_073_741_824 && $max < PHP_INT_MAX) {
                $total = $max + 1;
             }

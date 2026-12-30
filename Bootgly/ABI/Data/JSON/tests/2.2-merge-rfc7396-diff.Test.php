@@ -13,6 +13,7 @@ namespace Bootgly\ABI\Data\JSON\Tests;
 
 use const JSON_THROW_ON_ERROR;
 use function assert;
+use function is_array;
 use function json_decode;
 use stdClass;
 
@@ -184,6 +185,33 @@ return new Test(
             && $nullToValuePatch === ['k' => 'now']
             && $nullToValueApplied === ['k' => 'now'],
          description: 'Explicit null edge cases preserve unchanged nulls and follow RFC 7396 null-means-delete semantics'
+      );
+
+      // # COR-M1: Array-mode objects with sequential integer-like keys ("0", "1", ...) wrap as stdClass so apply()/json_encode() never wipe siblings
+      $intKeyDeletePatch = Merge::diff(['0' => 1, 'a' => 2], ['a' => 2]);
+      $intKeyDeleteApplied = Merge::apply(['0' => 1, 'a' => 2], $intKeyDeletePatch);
+
+      $intKeySeqPatch = Merge::diff(['0' => 1, '1' => 2, 'a' => 3], ['a' => 3]);
+      $intKeySeqApplied = Merge::apply(['0' => 1, '1' => 2, 'a' => 3], $intKeySeqPatch);
+
+      $nestedIntKeyPatch = Merge::diff(
+         ['items' => ['0' => 1, 'a' => 2]],
+         ['items' => ['0' => 9, 'a' => 2]]
+      );
+      $nestedIntKeyApplied = Merge::apply(['items' => ['0' => 1, 'a' => 2]], $nestedIntKeyPatch);
+
+      yield assert(
+         assertion: $intKeyDeletePatch instanceof stdClass
+            && Canonical::encode($intKeyDeletePatch) === '{"0":null}'
+            && $intKeyDeleteApplied === ['a' => 2]
+            && $intKeySeqPatch instanceof stdClass
+            && Canonical::encode($intKeySeqPatch) === '{"0":null,"1":null}'
+            && $intKeySeqApplied === ['a' => 3]
+            && is_array($nestedIntKeyPatch)
+            && ($nestedIntKeyPatch['items'] ?? null) instanceof stdClass
+            && Canonical::encode($nestedIntKeyPatch) === '{"items":{"0":9}}'
+            && $nestedIntKeyApplied === ['items' => ['0' => 9, 'a' => 2]],
+         description: 'COR-M1: Array-mode diff on sequential integer-like object keys emits stdClass patches that preserve sibling keys on apply() and JSON encoding'
       );
    }
 );

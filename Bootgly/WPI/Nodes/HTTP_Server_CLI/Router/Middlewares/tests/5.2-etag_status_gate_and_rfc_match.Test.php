@@ -5,6 +5,7 @@ use Bootgly\ACI\Tests\Assertion;
 use Bootgly\ACI\Tests\Assertion\Auxiliaries\Type;
 use Bootgly\ACI\Tests\Assertions;
 use Bootgly\ACI\Tests\Suite\Test;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares\ETag;
 
 
@@ -85,6 +86,22 @@ return new Test(
       yield new Assertion(description: 'Non-matching request still carries the ETag')
          ->expect($Result->Header->get('ETag'))
          ->to->be($weakETag)
+         ->assert();
+
+      // @ 6 (T8): Non-gRPC real Response with buffered trailers must bypass ETag/304 so trailers are never stripped.
+      [$Request] = $createMocks(requestHeaders: ['If-None-Match' => '*']);
+      $RealResponse = new Response(code: 200, body: $body);
+      $trailerHandler = function (object $Request, object $Response) use ($body): object {
+         /** @var Response $Response */
+         $Response->Header->type = 'text/plain; charset=UTF-8';
+         $Response->Body->raw = $body;
+         $Response->trailers = ['server-timing' => 'db;dur=1.5'];
+         return $Response;
+      };
+      $Result = (new ETag)->process($Request, $RealResponse, $trailerHandler);
+      yield new Assertion(description: 'T8: Non-gRPC response with trailers bypasses ETag and stays 200 without ETag header')
+         ->expect([$Result->code, $Result->Header->get('ETag'), $Result->Body->raw, $Result->trailers])
+         ->to->be([200, '', $body, ['server-timing' => 'db;dur=1.5']])
          ->assert();
    })
 );

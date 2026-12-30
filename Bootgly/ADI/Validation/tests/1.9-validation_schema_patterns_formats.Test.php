@@ -248,6 +248,7 @@ return new Test(
             Schema::check(['format' => 'uri'], 'file:///etc/hosts'),
             Schema::check(['format' => 'uri'], '/relative/path'),
             Schema::check(['format' => 'uri'], 'http:'),
+            Schema::check(['format' => 'uri'], 'about:'),
             Schema::check(['format' => 'uri'], 'https://'),
             Schema::check(['format' => 'uri'], 'http://:80/a'),
             Schema::check(['format' => 'uri'], 'http://user@/a'),
@@ -287,7 +288,8 @@ return new Test(
             [],
             [],
             ['$: expected format uri'],
-            ['$: expected format uri'],
+            [],
+            [],
             ['$: expected format uri'],
             ['$: expected format uri'],
             ['$: expected format uri'],
@@ -400,6 +402,19 @@ return new Test(
             ['$: expected format uri'],
             ['$: expected format uri'],
          ])
+         ->assert();
+
+      // @ T9: Formats::compile() regex cache evicts cleanly at CACHE_LIMIT (512) instead of growing unboundedly
+      for ($i = 0; $i < 530; $i++) {
+         Formats::compile("^t9_cache_eviction_{$i}$");
+      }
+      $compileVars = (new ReflectionMethod(Formats::class, 'compile'))->getStaticVariables();
+      /** @var array<string,string> $patternCache */
+      $patternCache = is_array($compileVars['cache'] ?? null) ? $compileVars['cache'] : [];
+
+      yield new Assertion(description: 'T9: Formats::compile() regex cache enforces its 512-entry bound via eviction')
+         ->expect([count($patternCache) > 0, count($patternCache) <= 512])
+         ->to->be([true, true])
          ->assert();
    })
 );

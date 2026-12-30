@@ -1055,7 +1055,8 @@ final class Encoder_HTTP2
                      }
                      $dataHeader = pack('NCN', ($chunkLen << 8) | self::FRAME_DATA, $flags, $streamId);
                      $chunk = substr($body, $offset, $chunkLen);
-                     $frames = "{$frames}{$dataHeader}{$chunk}";
+                     $frames .= $dataHeader;
+                     $frames .= $chunk;
                   }
                }
             }
@@ -1675,7 +1676,8 @@ final class Encoder_HTTP2
                      }
                      $dataHeader = pack('NCN', ($chunkLen << 8) | self::FRAME_DATA, 0, $streamId);
                      $chunk = substr($body, $offset, $chunkLen);
-                     $frames = "{$frames}{$dataHeader}{$chunk}";
+                     $frames .= $dataHeader;
+                     $frames .= $chunk;
                   }
                }
 

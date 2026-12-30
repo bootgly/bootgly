@@ -330,21 +330,25 @@ final class Session
 
          // @@ Multi-value fields become one entry per value (`cookie` included)
          //    RFC 9113 §8.2.1: HTTP/2 field values must not start or end with SP or HTAB
+         //    and must not contain CTLs; trim outer OWS (matching HTTP/1.x `Header::apply()`
+         //    parity) and reject C0/DEL control bytes fail-closed.
          if (is_array($value)) {
             foreach ($value as $each) {
-               if ($each !== '' && ($each[0] === ' ' || $each[0] === "\t" || $each[-1] === ' ' || $each[-1] === "\t")) {
+               $trimmed = trim($each, " \t");
+               if (strcspn($trimmed, self::CTL) !== strlen($trimmed)) {
                   throw new InvalidArgumentException('Invalid HTTP/2 header field value.');
                }
-               $list[] = [$name, $each];
-               $size += strlen($name) + strlen($each) + 32;
+               $list[] = [$name, $trimmed];
+               $size += strlen($name) + strlen($trimmed) + 32;
             }
          }
          else {
-            if ($value !== '' && ($value[0] === ' ' || $value[0] === "\t" || $value[-1] === ' ' || $value[-1] === "\t")) {
+            $trimmed = trim($value, " \t");
+            if (strcspn($trimmed, self::CTL) !== strlen($trimmed)) {
                throw new InvalidArgumentException('Invalid HTTP/2 header field value.');
             }
-            $list[] = [$name, $value];
-            $size += strlen($name) + strlen($value) + 32;
+            $list[] = [$name, $trimmed];
+            $size += strlen($name) + strlen($trimmed) + 32;
          }
       }
 

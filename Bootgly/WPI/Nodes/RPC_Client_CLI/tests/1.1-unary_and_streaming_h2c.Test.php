@@ -39,6 +39,7 @@ use function strlen;
 use function strrpos;
 use function substr;
 use function unpack;
+use ReflectionProperty;
 
 use Bootgly\ABI\Data\Protobuf\Wire as ProtobufWire;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -54,6 +55,7 @@ use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Nodes\RPC_Client_CLI;
+use Bootgly\WPI\Nodes\RPC_Client_CLI\Stream as RPCStream;
 use Bootgly\WPI\Nodes\RPC_Client_CLI\Tests\ChunkRequest;
 use Bootgly\WPI\Nodes\RPC_Client_CLI\Tests\ChunkSummary;
 use Bootgly\WPI\Nodes\RPC_Client_CLI\Tests\EchoReply;
@@ -333,8 +335,11 @@ return new Test(
 
       $Client->close();
 
-      // # 6b. R1-01: Multiplexed ServerStream HTTP/2 inbound backpressure (> $maxReceiveSize + 64 KiB of valid messages)
-      //       Stream A sends 200 x 1 KiB messages (~201 KiB total, maxReceiveSize = 2048 B) while Stream B drains FIRST!
+      // # 6b. R1-01 + T1 + PERF-L1: Multiplexed ServerStream HTTP/2 inbound backpressure
+      //       Stream A sends 400 x 1 KiB messages (~402 KiB total, well above INBOUND_HIGH_WATER = 64 KiB)
+      //       while Stream B drains FIRST — proving Stream A ACTUALLY PAUSES its HTTP/2 receive window
+      //       (`inboundPaused === true` and `strlen($inbound)` stays bounded) instead of buffering everything,
+      //       and that completed streams clear `$this->Ready` (breaking the `$this` closure cycle).
       $BpClient = new RPC_Client_CLI(
          URL: Harness::URL_H2C,
          timeout: 10,
@@ -343,7 +348,7 @@ return new Test(
       );
       $BpReqA = new EchoRequest;
       $BpReqA->text = str_repeat('M', 1000);
-      $BpReqA->count = 200;
+      $BpReqA->count = 400;
       $BpReqB = new EchoRequest;
       $BpReqB->text = 'sib';
       $BpReqB->count = 3;
@@ -351,13 +356,21 @@ return new Test(
       $StreamA = $BpClient->open('/rpc.TestService/ServerStream', EchoReply::class, $BpReqA);
       $StreamB = $BpClient->open('/rpc.TestService/ServerStream', EchoReply::class, $BpReqB);
 
-      // Drain sibling Stream B completely FIRST while Stream A sits under per-stream flow control
+      // Drain sibling Stream B completely FIRST while Stream A sits unread under per-stream flow control
       $sibItems = [];
       while (($Msg = $StreamB->receive()) !== null) {
          $sibItems[] = $Msg->text;
       }
 
-      // Now drain ALL 200 messages from Stream A — must succeed with Codes::Ok (zero false ResourceExhausted!)
+      // Inspect Stream A BEFORE reading it: per-stream backpressure MUST have paused inbound buffering
+      $PausedProp = new ReflectionProperty(RPCStream::class, 'inboundPaused');
+      $InboundProp = new ReflectionProperty(RPCStream::class, 'inbound');
+      $ReadyProp = new ReflectionProperty(RPCStream::class, 'Ready');
+      $aPausedBeforeDrain = $PausedProp->getValue($StreamA) === true;
+      $aInboundBytesBeforeDrain = strlen((string) $InboundProp->getValue($StreamA));
+      $bReadyCleared = $ReadyProp->getValue($StreamB) === null;
+
+      // Now drain ALL 400 messages from Stream A — must succeed with Codes::Ok (zero false ResourceExhausted!)
       $aCount = 0;
       $aFirst = '';
       $aLast = '';
@@ -368,6 +381,7 @@ return new Test(
          }
          $aLast = $Msg->text;
       }
+      $aReadyCleared = $ReadyProp->getValue($StreamA) === null;
       $BpClient->close();
 
       // Also pin > 64 KiB single-message ServerStream (2 x 128 KiB messages -> `absorb()` `&& $this->peek()` lets
@@ -390,13 +404,18 @@ return new Test(
 
       yield assert(
          assertion: $sibItems === ['sib#1', 'sib#2', 'sib#3']
-            && $aCount === 200
+            && $aPausedBeforeDrain === true
+            && $aInboundBytesBeforeDrain >= 65_536
+            && $aInboundBytesBeforeDrain < 262_144
+            && $bReadyCleared === true
+            && $aReadyCleared === true
+            && $aCount === 400
             && $aFirst === (str_repeat('M', 1000) . '#1')
-            && $aLast === (str_repeat('M', 1000) . '#200')
+            && $aLast === (str_repeat('M', 1000) . '#400')
             && $StreamA->Status?->Code === Codes::Ok
             && $largeItems === [131_074, 131_074]
             && $LargeStream->Status?->Code === Codes::Ok,
-         description: 'Multiplexed ServerStream applies per-stream HTTP/2 backpressure cleanly beyond maxReceiveSize + 64 KiB and receives > 64 KiB single messages cleanly (R1-01)'
+         description: 'Multiplexed ServerStream actually pauses unread stream HTTP/2 receive window (T1), clears $Ready on settle (PERF-L1), and receives > 64 KiB single messages cleanly (R1-01)'
       );
 
       // # 7. Raw h2c wire-inspection & fault responder (R1-T2, R1-T3, R1-T4, R1-02, R1-05, R1-09, R1-17, R1-T8)

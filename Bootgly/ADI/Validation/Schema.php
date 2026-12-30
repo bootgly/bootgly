@@ -24,10 +24,13 @@ use function is_bool;
 use function is_finite;
 use function is_float;
 use function is_int;
+use function is_object;
 use function is_string;
 use function ltrim;
 use function pack;
 use function rtrim;
+use function spl_object_id;
+use function str_contains;
 use function str_starts_with;
 use function stripos;
 use function strlen;
@@ -91,15 +94,49 @@ final class Schema
 
 
    /**
-    * Validate `$value` against a JSON Schema document and optional Stage-2
-    * discriminated schemas, returning `"$.path: message"` issues (`[]` = valid).
+    * Precompile a JSON Schema document and optional Stage-2 discriminator
+    * schemas once into a reusable `Specification` for repeated `Schema::check()`
+    * and `Schema::extract()` calls without re-normalizing or re-verifying the
+    * schema tree on each invocation.
     *
-    * @param array<string,mixed>|bool|stdClass $schema Root JSON Schema (or envelope when `$stages` is used).
+    * Validated `const` and `enum` values are deep-copied during compilation;
+    * opaque `x-*` and metadata annotations (`default`, `examples`, etc.) keep
+    * caller object handles by reference and should not be mutated after compiling.
+    *
+    * @param array<string,mixed>|bool|stdClass $schema Root JSON Schema.
+    * @param array<string,array<int|string,array<string,mixed>|bool|stdClass>> $stages
+    *        Optional two-stage discriminator schemas.
+    * @param int $depth Maximum container/schema/`$ref` nesting depth (must be `>= 1`).
+    * @param int $limit Maximum visited schema nodes during compilation and default runtime limit (must be `>= 1`).
+    *
+    * @return Specification
+    *
+    * @throws InvalidArgumentException On invalid `$depth`/`$limit`, unsupported
+    *                                  keywords, invalid schema/stages or `$ref` errors.
+    */
+   public static function compile (
+      array|bool|stdClass $schema,
+      array $stages = [],
+      int $depth = 64,
+      int $limit = 10_000
+   ): Specification
+   {
+      // :
+      return Specification::compile($schema, $stages, $depth, $limit);
+   }
+
+   /**
+    * Validate `$value` against a JSON Schema document (or precompiled
+    * `Specification`) and optional Stage-2 discriminated schemas, returning
+    * `"$.path: message"` issues (`[]` = valid).
+    *
+    * @param array<string,mixed>|bool|stdClass|Specification $schema Root JSON Schema or precompiled `Specification`.
     * @param mixed $value Value to validate (array mode or `stdClass` mode).
     * @param array<string,array<int|string,array<string,mixed>|bool|stdClass>> $stages
     *        Two-stage discriminator schemas: `['discriminatorField' => ['valueA' => $stageSchemaA, ...]]`.
-    * @param int $depth Maximum container/schema/`$ref` nesting depth (must be `>= 1`).
-    * @param int $limit Maximum visited schema×value nodes (must be `>= 1`).
+    *        Must be empty when `$schema` is a precompiled `Specification`.
+    * @param null|int $depth Maximum container/schema/`$ref` nesting depth (`>= 1`; defaults to `Specification::$depth` or `64`).
+    * @param null|int $limit Maximum visited schema×value nodes (`>= 1`; defaults to `Specification::$limit` or `10_000`).
     * @param string $path Root path prefix for reported issues (defaults to `'$'`).
     *
     * @return list<string>
@@ -108,27 +145,40 @@ final class Schema
     *                                  keywords, invalid schema/stages or `$ref` errors.
     */
    public static function check (
-      array|bool|stdClass $schema,
+      array|bool|stdClass|Specification $schema,
       mixed $value,
       array $stages = [],
-      int $depth = 64,
-      int $limit = 10_000,
+      null|int $depth = null,
+      null|int $limit = null,
       string $path = '$'
    ): array
    {
-      // ?
-      if ($depth < 1) {
-         throw new InvalidArgumentException("Validation depth must be at least 1, got {$depth}.");
+      if ($schema instanceof Specification) {
+         if ($stages !== []) {
+            throw new InvalidArgumentException(
+               'Cannot pass $stages alongside a precompiled Specification; pass $stages to Schema::compile().'
+            );
+         }
+         $depth ??= $schema->depth;
+         $limit ??= $schema->limit;
+         if ($depth < 1) {
+            throw new InvalidArgumentException("Validation depth must be at least 1, got {$depth}.");
+         }
+         if ($limit < 1) {
+            throw new InvalidArgumentException("Validation limit must be at least 1, got {$limit}.");
+         }
+
+         $Specification = $schema;
       }
-      if ($limit < 1) {
-         throw new InvalidArgumentException("Validation limit must be at least 1, got {$limit}.");
+      else {
+         $depth ??= 64;
+         $limit ??= 10_000;
+         $Specification = Specification::compile($schema, $stages, $depth, $limit);
       }
 
-      // ! Upfront fail-closed schema and stages preparation (shared `$nodes` budget)
-      $compiled = [];
-      $nodes = 0;
-      $root = Specification::prepare($schema, $depth, $limit, $compiled, $nodes);
-      $preparedStages = self::prepare($stages, $depth, $limit, $nodes);
+      $root = $Specification->root;
+      $compiled = $Specification->compiled;
+      $preparedStages = $Specification->stages;
 
       $visits = 0;
       $aborted = false;
@@ -194,17 +244,18 @@ final class Schema
    }
 
    /**
-    * Walk `$schema` (resolving `$defs`/`$ref`, `allOf`/`anyOf`/`oneOf`,
-    * `if`/`then`/`else`, `contains` and `$stages`) over `$value` and return
-    * every node whose active schema declares `$annotation` (e.g. `'x-ref'`).
+    * Walk `$schema` (or precompiled `Specification`), resolving `$defs`/`$ref`,
+    * `allOf`/`anyOf`/`oneOf`, `if`/`then`/`else`, `contains` and `$stages` over
+    * `$value`, and return every node whose active schema declares `$annotation`
+    * (e.g. `'x-ref'`).
     *
-    * @param array<string,mixed>|bool|stdClass $schema Root JSON Schema.
+    * @param array<string,mixed>|bool|stdClass|Specification $schema Root JSON Schema or precompiled `Specification`.
     * @param mixed $value Value to traverse.
     * @param string $annotation Annotation keyword to extract (e.g. `'x-ref'`).
     * @param array<string,array<int|string,array<string,mixed>|bool|stdClass>> $stages
-    *        Optional two-stage discriminator schemas.
-    * @param int $depth Maximum nesting depth (must be `>= 1`).
-    * @param int $limit Maximum visited schema×value nodes (must be `>= 1`).
+    *        Optional two-stage discriminator schemas (must be empty when `$schema` is a `Specification`).
+    * @param null|int $depth Maximum nesting depth (`>= 1`; defaults to `Specification::$depth` or `64`).
+    * @param null|int $limit Maximum visited schema×value nodes (`>= 1`; defaults to `Specification::$limit` or `10_000`).
     * @param string $path Root path prefix (defaults to `'$'`).
     *
     * @return list<array{path:string, annotation:mixed, value:mixed}>
@@ -214,12 +265,12 @@ final class Schema
     *                                  errors or depth/visit overflow.
     */
    public static function extract (
-      array|bool|stdClass $schema,
+      array|bool|stdClass|Specification $schema,
       mixed $value,
       string $annotation,
       array $stages = [],
-      int $depth = 64,
-      int $limit = 10_000,
+      null|int $depth = null,
+      null|int $limit = null,
       string $path = '$'
    ): array
    {
@@ -227,18 +278,33 @@ final class Schema
       if ($annotation === '') {
          throw new InvalidArgumentException('Annotation name must not be empty.');
       }
-      if ($depth < 1) {
-         throw new InvalidArgumentException("Validation depth must be at least 1, got {$depth}.");
+
+      if ($schema instanceof Specification) {
+         if ($stages !== []) {
+            throw new InvalidArgumentException(
+               'Cannot pass $stages alongside a precompiled Specification; pass $stages to Schema::compile().'
+            );
+         }
+         $depth ??= $schema->depth;
+         $limit ??= $schema->limit;
+         if ($depth < 1) {
+            throw new InvalidArgumentException("Validation depth must be at least 1, got {$depth}.");
+         }
+         if ($limit < 1) {
+            throw new InvalidArgumentException("Validation limit must be at least 1, got {$limit}.");
+         }
+
+         $Specification = $schema;
       }
-      if ($limit < 1) {
-         throw new InvalidArgumentException("Validation limit must be at least 1, got {$limit}.");
+      else {
+         $depth ??= 64;
+         $limit ??= 10_000;
+         $Specification = Specification::compile($schema, $stages, $depth, $limit);
       }
 
-      // ! Upfront fail-closed preparation (shared `$nodes` budget)
-      $compiled = [];
-      $nodes = 0;
-      $root = Specification::prepare($schema, $depth, $limit, $compiled, $nodes);
-      $preparedStages = self::prepare($stages, $depth, $limit, $nodes);
+      $root = $Specification->root;
+      $compiled = $Specification->compiled;
+      $preparedStages = $Specification->stages;
 
       $visits = 0;
       /** @var list<array{path:string, annotation:mixed, value:mixed}> $found */
@@ -288,43 +354,6 @@ final class Schema
    }
 
    /**
-    * Upfront fail-closed preparation of Stage-2 discriminator schemas.
-    *
-    * @param array<string,array<int|string,array<string,mixed>|bool|stdClass>> $stages
-    *
-    * @return array<string,array<int|string,array{0:array<string,mixed>|bool,1:array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>}}>>
-    */
-   private static function prepare (array $stages, int $depth, int $limit, int &$nodes): array
-   {
-      $prepared = [];
-
-      foreach ($stages as $field => $map) {
-         // ? Runtime guard against non-string/empty discriminator field names
-         if (is_string($field) === false || $field === '') { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse
-            throw new InvalidArgumentException('Stage discriminator field name must be a non-empty string.');
-         }
-         if (is_array($map) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse
-            throw new InvalidArgumentException("Stage map for discriminator '{$field}' must be an array.");
-         }
-
-         $preparedMap = [];
-         foreach ($map as $key => $stageSchema) {
-            if (is_array($stageSchema) === false && is_bool($stageSchema) === false && ($stageSchema instanceof stdClass && $stageSchema::class === stdClass::class) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse, instanceof.alwaysTrue, booleanAnd.alwaysFalse
-               throw new InvalidArgumentException("Stage schema for '{$field}={$key}' must be a boolean, array or stdClass.");
-            }
-            $stageCompiled = [];
-            $normalized = Specification::prepare($stageSchema, $depth, $limit, $stageCompiled, $nodes);
-            $preparedMap[$key] = [$normalized, $stageCompiled];
-         }
-
-         $prepared[$field] = $preparedMap;
-      }
-
-      // :
-      return $prepared;
-   }
-
-   /**
     * Evaluate one normalized schema node against `$value`.
     *
     * When `$value === []` enters an instance node with `$emptyKind === null`,
@@ -337,7 +366,7 @@ final class Schema
     * @param array<string,mixed>|bool $schema
     * @param array<string,true> $refs Active `$ref` pointers at this instance node (passed by ref with `finally` unwind).
     * @param list<string> $issues
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     * @param WeakMap<stdClass,array<int|string,mixed>> $Objects
     */
    private static function evaluate (
@@ -490,7 +519,7 @@ final class Schema
     * @param array<string,mixed> $schema
     * @param array<string,true> $refs
     * @param list<string> $issues
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     * @param WeakMap<stdClass,array<int|string,mixed>> $Objects
     */
    private static function apply (
@@ -582,7 +611,28 @@ final class Schema
          }
 
          if ($actual !== $expected) {
-            $issues[] = "{$path}: must equal {$preview}";
+            $matched = false;
+            if (
+               $actual !== null
+               && is_array($value)
+               && $value !== []
+               && str_contains($actual, '[]')
+               && str_contains($expected, '{}')
+            ) {
+               try {
+                  $matched = self::reconcile($value, $schema['const'], $depth, $level, $visits, $limit, false);
+               }
+               catch (OverflowException $Exception) {
+                  $aborted = true;
+                  $issues[] = "{$path}: {$Exception->getMessage()}";
+
+                  return;
+               }
+            }
+
+            if ($matched === false) {
+               $issues[] = "{$path}: must equal {$preview}";
+            }
          }
       }
 
@@ -604,19 +654,71 @@ final class Schema
          }
 
          if (isset($compiled['enum'][$schemaPointer])) {
-            [$lookup, $preview] = $compiled['enum'][$schemaPointer];
-            if ($actual === null || isset($lookup[$actual]) === false) {
+            [$lookup, $preview, $reconcilable] = $compiled['enum'][$schemaPointer];
+            $matched = $actual !== null && isset($lookup[$actual]);
+            if (
+               $matched === false
+               && $reconcilable !== []
+               && $actual !== null
+               && is_array($value)
+               && $value !== []
+               && str_contains($actual, '[]')
+            ) {
+               try {
+                  foreach ($reconcilable as $candidate) {
+                     if (self::reconcile($value, $candidate, $depth, $level, $visits, $limit, false)) {
+                        $matched = true;
+                        break;
+                     }
+                  }
+               }
+               catch (OverflowException $Exception) {
+                  $aborted = true;
+                  $issues[] = "{$path}: {$Exception->getMessage()}";
+
+                  return;
+               }
+            }
+
+            if ($matched === false) {
                $issues[] = "{$path}: must be one of [{$preview}]";
             }
          }
          else {
             $matched = false;
             $encoded = [];
+            $reconcilable = [];
             foreach ($schema['enum'] as $candidate) {
                $canonical = Specification::encode($candidate, $depth);
                $encoded[] = $canonical;
                if ($actual !== null && $actual === $canonical) {
                   $matched = true;
+               }
+               else if (str_contains($canonical, '{}')) {
+                  $reconcilable[] = $candidate;
+               }
+            }
+            if (
+               $matched === false
+               && $reconcilable !== []
+               && $actual !== null
+               && is_array($value)
+               && $value !== []
+               && str_contains($actual, '[]')
+            ) {
+               try {
+                  foreach ($reconcilable as $candidate) {
+                     if (self::reconcile($value, $candidate, $depth, $level, $visits, $limit, false)) {
+                        $matched = true;
+                        break;
+                     }
+                  }
+               }
+               catch (OverflowException $Exception) {
+                  $aborted = true;
+                  $issues[] = "{$path}: {$Exception->getMessage()}";
+
+                  return;
                }
             }
             if ($matched === false) {
@@ -861,7 +963,7 @@ final class Schema
     * @param array<string,mixed> $schema
     * @param list<mixed> $items
     * @param list<string> $issues
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     * @param WeakMap<stdClass,array<int|string,mixed>> $Objects
     */
    private static function iterate (
@@ -1005,7 +1107,7 @@ final class Schema
     * @param array<string,mixed> $schema
     * @param array<int|string,mixed> $entries
     * @param list<string> $issues
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     * @param WeakMap<stdClass,array<int|string,mixed>> $Objects
     */
    private static function inspect (
@@ -1212,7 +1314,7 @@ final class Schema
     * @param array<string,true> $refs Active `$ref` pointers at this instance node.
     * @param list<array{path:string, annotation:mixed, value:mixed}> $found
     * @param array<string,true> $dedup
-    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string}>} $compiled
+    * @param array{const?:array<string,array{0:string,1:string}>,enum?:array<string,array{0:array<string,true>,1:string,2:list<mixed>}>} $compiled
     * @param WeakMap<stdClass,array<int|string,mixed>> $Objects
     */
    private static function collect (
@@ -1515,6 +1617,8 @@ final class Schema
          }
 
          if ($probe === []) {
+            self::collect($root, $ifSchema, $value, $annotation, $path, $instancePointer, $depth, $level, $frames + 1, $limit, $visits, $refs, $found, $dedup, $compiled, $ifPointer, $emptyKind, $Objects);
+
             if (array_key_exists('then', $schema)) {
                /** @var array<string,mixed>|bool $thenSchema */
                $thenSchema = $schema['then'];
@@ -1529,6 +1633,148 @@ final class Schema
             self::collect($root, $elseSchema, $value, $annotation, $path, $instancePointer, $depth, $level, $frames + 1, $limit, $visits, $refs, $found, $dedup, $compiled, $elsePointer, $emptyKind, $Objects);
          }
       }
+   }
+
+   /**
+    * Structurally reconcile an array-mode `$actual` value containing nested
+    * empty PHP arrays (`[]`) against a `const`/`enum` `$expected` value,
+    * honoring the same empty-container tolerance as root evaluation while
+    * preserving strict `stdClass` separation once `$actual` steps into an
+    * explicit `stdClass`.
+    *
+    * @param array<int,true> $visitingActual
+    * @param array<int,true> $visitingExpected
+    *
+    * @throws OverflowException On `$depth`, `$limit`, or circular `stdClass` overflow.
+    */
+   private static function reconcile (
+      mixed $actual,
+      mixed $expected,
+      int $depth,
+      int $level,
+      int &$visits,
+      int $limit,
+      bool $strict,
+      array &$visitingActual = [],
+      array &$visitingExpected = []
+   ): bool
+   {
+      if ($level > $depth) {
+         throw new OverflowException("maximum depth {$depth} exceeded");
+      }
+
+      if ($limit > 0) {
+         $visits++;
+         if ($visits > $limit) {
+            throw new OverflowException("validation limit {$limit} exceeded");
+         }
+      }
+
+      // ?: Ambiguous empty PHP array in array mode matches both `[]` and `{}`
+      if ($strict === false && $actual === []) {
+         if ($expected === []) {
+            return true;
+         }
+
+         return is_object($expected)
+            && $expected::class === stdClass::class
+            && get_object_vars($expected) === [];
+      }
+
+      $actualIsObject = is_object($actual) && $actual::class === stdClass::class;
+      $expectedIsObject = is_object($expected) && $expected::class === stdClass::class;
+      $actualIsAssoc = is_array($actual) && $actual !== [] && array_is_list($actual) === false;
+      $expectedIsAssoc = is_array($expected) && $expected !== [] && array_is_list($expected) === false;
+
+      // # Object maps (`stdClass` or non-empty associative array)
+      if (($actualIsObject || $actualIsAssoc) && ($expectedIsObject || $expectedIsAssoc)) {
+         $idActual = null;
+         if ($actualIsObject) {
+            /** @var stdClass $actual */
+            $idActual = spl_object_id($actual);
+            if (isset($visitingActual[$idActual])) {
+               throw new OverflowException('circular reference detected');
+            }
+            $visitingActual[$idActual] = true;
+         }
+
+         $idExpected = null;
+         try {
+            if ($expectedIsObject) {
+               /** @var stdClass $expected */
+               $idExpected = spl_object_id($expected);
+               if (isset($visitingExpected[$idExpected])) {
+                  throw new OverflowException('circular reference detected');
+               }
+               $visitingExpected[$idExpected] = true;
+            }
+
+            /** @var array<int|string,mixed> $varsActual */
+            $varsActual = $actualIsObject ? get_object_vars($actual) : $actual;
+            /** @var array<int|string,mixed> $varsExpected */
+            $varsExpected = $expectedIsObject ? get_object_vars($expected) : $expected;
+
+            if (count($varsActual) !== count($varsExpected)) {
+               return false;
+            }
+
+            $childStrict = $strict || $actualIsObject;
+            foreach ($varsActual as $key => $item) {
+               if (array_key_exists($key, $varsExpected) === false) {
+                  return false;
+               }
+               if (self::reconcile($item, $varsExpected[$key], $depth, $level + 1, $visits, $limit, $childStrict, $visitingActual, $visitingExpected) === false) {
+                  return false;
+               }
+            }
+
+            return true;
+         }
+         finally {
+            if ($idActual !== null) {
+               unset($visitingActual[$idActual]);
+            }
+            if ($idExpected !== null) {
+               unset($visitingExpected[$idExpected]);
+            }
+         }
+      }
+
+      // # Lists (including strict-mode `[] === []`)
+      if (is_array($actual) && is_array($expected) && array_is_list($actual) && array_is_list($expected)) {
+         if (count($actual) !== count($expected)) {
+            return false;
+         }
+
+         foreach ($actual as $index => $item) {
+            if (self::reconcile($item, $expected[$index], $depth, $level + 1, $visits, $limit, $strict, $visitingActual, $visitingExpected) === false) {
+               return false;
+            }
+         }
+
+         return true;
+      }
+
+      // # JSON numbers (`1 === 1.0`, `-0.0 === 0`, exact 64-bit integer promotion)
+      if ((is_int($actual) || is_float($actual)) && (is_int($expected) || is_float($expected))) {
+         if (is_float($actual) && is_finite($actual) && floor($actual) === $actual && $actual >= -self::TWO_POW_63 && $actual < self::TWO_POW_63) {
+            $actual = (int) $actual;
+         }
+         if (is_float($expected) && is_finite($expected) && floor($expected) === $expected && $expected >= -self::TWO_POW_63 && $expected < self::TWO_POW_63) {
+            $expected = (int) $expected;
+         }
+         if (is_float($actual) && $actual === 0.0) {
+            $actual = 0;
+         }
+         if (is_float($expected) && $expected === 0.0) {
+            $expected = 0;
+         }
+
+         return $actual === $expected;
+      }
+
+      // : Exact scalar match
+      return $actual === $expected;
    }
 
    /**
