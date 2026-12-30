@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Resources;
 use const JSON_PARTIAL_OUTPUT_ON_ERROR;
 use const JSON_PRETTY_PRINT;
 use const JSON_THROW_ON_ERROR;
+use function is_array;
 use function json_encode;
 use function preg_match;
 use function strcasecmp;
@@ -105,7 +106,7 @@ class Stream extends Resource
     *
     * @param null|string $type Response `Content-Type` (`null` preserves any pre-set `Content-Type` or falls back to `application/octet-stream`).
     * @param null|int $code Final HTTP status (`null` preserves `$Response->code`; must be `>= 200`, excluding `204` and `304`).
-    * @param array<string, string> $headers Extra response headers merged before committing the head.
+    * @param array<string, string|array<int, string>> $headers Extra response headers merged before committing the head.
     * @param null|int|float $idleTimeout Optional producer-idle limit in seconds (`null` or `0` = disabled).
     * @param int $watermark Per-stream pending-output byte threshold before `write()` parks the Fiber.
     *
@@ -118,6 +119,7 @@ class Stream extends Resource
    public function open (
       null|string $type = null,
       null|int $code = null,
+      #[SensitiveParameter]
       array $headers = [],
       null|int|float $idleTimeout = null,
       int $watermark = 65_536
@@ -149,11 +151,19 @@ class Stream extends Resource
             );
          }
          if (strcasecmp($key, 'Content-Type') === 0) {
-            $val = (string) $value;
-            if (trim($val, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $val) === 1) {
+            $values = is_array($value) ? $value : [$value];
+            if ($values === []) {
                throw new InvalidArgumentException(
                   'Stream::open() requires a valid non-empty Content-Type without control characters.'
                );
+            }
+            foreach ($values as $item) {
+               $val = (string) $item;
+               if (trim($val, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $val) === 1) {
+                  throw new InvalidArgumentException(
+                     'Stream::open() requires a valid non-empty Content-Type without control characters.'
+                  );
+               }
             }
             if ($type !== null) {
                unset($openHeaders[$name]);
@@ -198,7 +208,7 @@ class Stream extends Resource
     * @param array<string, string|array<int, string>> $trailers Non-empty RFC-validated trailer fields.
     * @param null|string $type Optional response `Content-Type` (`null` preserves any pre-set `Content-Type`).
     * @param null|int $code Final HTTP status (`null` preserves `$Response->code`; must be `>= 200`, excluding `204` and `304`).
-    * @param array<string, string> $headers Extra response headers merged before committing.
+    * @param array<string, string|array<int, string>> $headers Extra response headers merged before committing.
     *
     * @throws InvalidArgumentException When `$trailers` is empty/malformed/forbidden, or `$type`/`$headers`/`$code` is invalid.
     * @throws LogicException When called outside a live `Response::defer()` Fiber, after `open()`/`end()`/head commitment, with `204`/`304`, or on HTTP/1.0.
@@ -236,11 +246,19 @@ class Stream extends Resource
             );
          }
          if (strcasecmp($key, 'Content-Type') === 0) {
-            $val = (string) $value;
-            if (trim($val, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $val) === 1) {
+            $values = is_array($value) ? $value : [$value];
+            if ($values === []) {
                throw new InvalidArgumentException(
                   'Stream::end() requires a valid non-empty Content-Type without control characters.'
                );
+            }
+            foreach ($values as $item) {
+               $val = (string) $item;
+               if (trim($val, " \t") === '' || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $val) === 1) {
+                  throw new InvalidArgumentException(
+                     'Stream::end() requires a valid non-empty Content-Type without control characters.'
+                  );
+               }
             }
             if ($type !== null) {
                unset($endHeaders[$name]);

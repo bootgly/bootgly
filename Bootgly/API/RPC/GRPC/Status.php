@@ -256,11 +256,12 @@ final class Status extends RuntimeException
 
       // @@ Normalize keys and separate status headers from custom trailing metadata
       foreach ($trailers as $key => $value) {
-         if (is_string($key) === false || $key === '' || $key[0] === ':') {
+         $name = (string) $key;
+         if ($name === '' || $name[0] === ':') {
             continue;
          }
 
-         $lower = strtolower($key);
+         $lower = strtolower($name);
          if ($lower === 'grpc-status') {
             if (is_array($value)) {
                foreach ($value as $item) {

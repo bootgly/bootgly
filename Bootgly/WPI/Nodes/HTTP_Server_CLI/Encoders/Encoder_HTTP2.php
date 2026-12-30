@@ -130,6 +130,8 @@ final class Encoder_HTTP2
    private static null|Closure $Drop = null;
    /** @var null|Closure(Decoder_HTTP2, int, int, bool): mixed */
    private static null|Closure $SyncAdmit = null;
+   /** @var null|Closure(Decoder_HTTP2, int, int): bool */
+   private static null|Closure $AdmitSyncBlock = null;
    // # Reference aliases to `TCP_Packages::$rebound`, `$hasPendingResponses`,
    //   and `$Relaying`, bound once per worker so HTTP/2 framing skips virtual
    //   getters and detects Stream-0 pipelining on this exact Package with zero
@@ -346,10 +348,17 @@ final class Encoder_HTTP2
                   $admitted = $need <= $workerLimit - Decoder_HTTP2::$buffersTotal;
                   if ($admitted) {
                      if ($H2->RawStreams === []) {
+                        $headsSum = ($H2->syncHeads !== [] && $H2->memo !== null)
+                           ? count($H2->syncHeads) * $H2->memo[8]
+                           : 0;
                         $base = $H2->Buffers->retained;
                         $hpack = $H2->HPACKBuffers->retained;
                         $base = $hpack > PHP_INT_MAX - $base ? PHP_INT_MAX : $base + $hpack;
-                        $admitted = $base <= $connLimit && $need <= $connLimit - $base;
+                        $base = $headsSum > PHP_INT_MAX - $base ? PHP_INT_MAX : $base + $headsSum;
+                        $workerNeed = $headsSum > PHP_INT_MAX - $need ? PHP_INT_MAX : $need + $headsSum;
+                        $admitted = $workerNeed <= $workerLimit - Decoder_HTTP2::$buffersTotal
+                           && $base <= $connLimit
+                           && $need <= $connLimit - $base;
                      }
                      else {
                         $retained = $H2->weigh();
@@ -362,8 +371,43 @@ final class Encoder_HTTP2
             }
 
             $H2->materialize();
+            if ($H2->syncHeads !== [] && $H2->hydrate() === false) {
+               return null;
+            }
 
             return $H2->RawStreams[$stream] ?? null;
+         },
+         null,
+         Decoder_HTTP2::class
+      );
+      self::$AdmitSyncBlock = Closure::bind(
+         static function (Decoder_HTTP2 $H2, int $stream, int $blockWeigh): bool {
+            $sync = $H2->syncStream;
+            $syncHead = ($sync !== 0 && ($sync >> 32) === $stream) ? ($sync & 0xFFFF_FFFF) : 0;
+            $need = $syncHead > PHP_INT_MAX - $blockWeigh ? PHP_INT_MAX : $syncHead + $blockWeigh;
+            $connLimit = TCP_Server_CLI::$maxPendingBytes;
+            $connLimit = $connLimit > 0 ? $connLimit : 0;
+            $workerLimit = TCP_Server_CLI::$maxWorkerPendingBytes;
+            $workerLimit = $workerLimit > 0 ? $workerLimit : 0;
+            if ($H2->RawStreams === []) {
+               $headsSum = ($H2->syncHeads !== [] && $H2->memo !== null)
+                  ? count($H2->syncHeads) * $H2->memo[8]
+                  : 0;
+               $base = $H2->Buffers->retained;
+               $hpack = $H2->HPACKBuffers->retained;
+               $base = $hpack > PHP_INT_MAX - $base ? PHP_INT_MAX : $base + $hpack;
+               $base = $headsSum > PHP_INT_MAX - $base ? PHP_INT_MAX : $base + $headsSum;
+               $workerNeed = $headsSum > PHP_INT_MAX - $need ? PHP_INT_MAX : $need + $headsSum;
+
+               return $workerNeed <= $workerLimit - Decoder_HTTP2::$buffersTotal
+                  && $base <= $connLimit
+                  && $need <= $connLimit - $base;
+            }
+            $retained = $H2->weigh();
+
+            return $retained <= $connLimit
+               && $blockWeigh <= $connLimit - $retained
+               && $need <= $workerLimit - Decoder_HTTP2::$buffersTotal;
          },
          null,
          Decoder_HTTP2::class
@@ -483,6 +527,47 @@ final class Encoder_HTTP2
                if ($pipelining === false) {
                   $H2->mark($Package, $now, idle: true, now: $now);
                }
+
+               return true;
+            }
+            else if (
+               $early === false
+               && ($pipelining || ($hasMore && $relaying))
+               && $H2->opened > 0
+               && $H2->incompleteCount === 0
+               && $H2->syncHeads !== []
+               && $H2->opened === count($H2->syncHeads)
+               && $H2->outbox === ''
+               && ($counters & Encoder_HTTP2::FLAG_DRAIN_FAILED) === 0
+               && ($H2->expected | $H2->stalledSince | $H2->incompleteAborts | $H2->abortedAt | $H2->uncompletedAborts) === 0
+               && $H2->stalledAborted === false
+               && $H2->stalledProgressed === false
+               && $H2->guardExpired === false
+               && $H2->guardDeferred === false
+               && $H2->outputDeadlines === []
+               && $H2->backlogOffsets === []
+               && $H2->streamDrainProgress === []
+               && $H2->streamSent === []
+               && $H2->window >= 16_384
+               && $H2->Remote->window >= 16_384
+               && $Package instanceof TCP_Packages
+               && $H2->Package === $Package
+               && $Package->rejected === false
+               && $Package->closeAfterWrite === false
+               && $Connection !== null
+               && $Connection->status <= Encoder_HTTP2::STATUS_ESTABLISHED
+               && $Package->lingering === 0
+            ) {
+               if ($bytes > 0) {
+                  $H2->drainProgress += $bytes;
+                  if ($H2->drainProgress >= 16_384) {
+                     $H2->drainProgress = 0;
+                  }
+               }
+               $H2->dispatched = true;
+               $H2->uploadProgressed = false;
+               $H2->windowProgressed = false;
+               $H2->streamAtSec = time();
 
                return true;
             }
@@ -1195,20 +1280,21 @@ final class Encoder_HTTP2
             $totalChars = 0;
             $flat = [];
             foreach ($trailers as $k => $v) {
+               $key = (string) $k;
                if (
                   is_string($v) === false
-                  || isSet(self::$secretTrailers[$k])
-                  || str_ends_with($k, '-bin')
+                  || isSet(self::$secretTrailers[$key])
+                  || str_ends_with($key, '-bin')
                ) {
                   $cacheableTrailers = false;
                   break;
                }
-               $totalChars += strlen($k) + strlen($v);
+               $totalChars += strlen($key) + strlen($v);
                if ($totalChars > 256) {
                   $cacheableTrailers = false;
                   break;
                }
-               $flat[$k] = $v;
+               $flat[$key] = $v;
             }
             if ($cacheableTrailers) {
                self::$cachedTrailers = $flat;
@@ -1411,6 +1497,48 @@ final class Encoder_HTTP2
       if ($trailersOnly === false) {
          $direct = false;
          if ($syncState === 1) {
+            $trailerLen = strlen($trailerBlock);
+            if ($trailerLen > 256) {
+               $combinedWeigh = Buffers::weigh($bytes) + Buffers::weigh($trailerLen);
+               /** @var Closure(Decoder_HTTP2, int, int): bool $AdmitSyncBlock */
+               $AdmitSyncBlock = self::$AdmitSyncBlock;
+               if ($AdmitSyncBlock($H2, $stream, $combinedWeigh) === false) {
+                  /** @var Closure(Decoder_HTTP2, int, null|Stream): void $Drop */
+                  $Drop = self::$Drop;
+                  $Drop($H2, $stream, null);
+                  self::park($H2, false, 0, true);
+                  if (
+                     $Connection !== null
+                     && (
+                        $Package->rejected
+                        || $Connection->status > self::STATUS_ESTABLISHED
+                        || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
+                     )
+                  ) {
+                     $H2->outbox = '';
+                     $length = 0;
+                     return '';
+                  }
+                  if (self::curb($H2) === false) {
+                     $H2->outbox = '';
+                     $length = 0;
+                     return '';
+                  }
+
+                  $frames = self::pack($stream, $block, $limit, 0);
+                  $frames .= Frame::pack(
+                     HTTP2::FRAME_RST_STREAM,
+                     0,
+                     $stream,
+                     pack('N', Errors::EnhanceYourCalm->value)
+                  );
+
+                  $raw = $outbox === '' ? $frames : "{$outbox}{$frames}";
+                  $length = strlen($raw);
+                  return $raw;
+               }
+            }
+
             $H2->window -= $bytes;
             $sentBytes = $bytes;
             $direct = true;
@@ -1630,20 +1758,76 @@ final class Encoder_HTTP2
             }
          }
       }
-      else if ($singleHeader) {
-         $headersHeader = pack(
-            'NCN',
-            ($blockLen << 8) | self::FRAME_HEADERS,
-            self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
-            $streamId
-         );
-         $frames = $outbox === ''
-            ? "{$headersHeader}{$block}"
-            : "{$outbox}{$headersHeader}{$block}";
-         $outbox = '';
-      }
       else {
-         $frames = self::pack($stream, $block, $limit, self::FLAG_END_STREAM);
+         // ? Charge large Trailers-Only header blocks against connection & worker budgets (`R1-04`)
+         if ($blockLen > 256) {
+            $blockWeigh = Buffers::weigh($blockLen);
+            if ($syncState === 1) {
+               /** @var Closure(Decoder_HTTP2, int, int): bool $AdmitSyncBlock */
+               $AdmitSyncBlock = self::$AdmitSyncBlock;
+               $blockAdmitted = $AdmitSyncBlock($H2, $stream, $blockWeigh);
+            }
+            else {
+               /** @var Stream $Stream */
+               $retained = $blockWeigh > PHP_INT_MAX - $Stream->head
+                  ? PHP_INT_MAX
+                  : $Stream->head + $blockWeigh;
+               /** @var Closure(Decoder_HTTP2, Stream, int): bool $AdmitDirect */
+               $AdmitDirect = self::$AdmitDirect;
+               $blockAdmitted = $AdmitDirect($H2, $Stream, $retained);
+            }
+
+            if ($blockAdmitted === false) {
+               /** @var Closure(Decoder_HTTP2, int, null|Stream): void $Drop */
+               $Drop = self::$Drop;
+               $Drop($H2, $stream, $Stream);
+               $Stream?->close();
+               self::park($H2, false, 0, true);
+               if (
+                  $Connection !== null
+                  && (
+                     $Package->rejected
+                     || $Connection->status > self::STATUS_ESTABLISHED
+                     || $Package->lingering > 0 // @phpstan-ignore property.notFound ($Connection !== null implies $Package instanceof TCP_Packages)
+                  )
+               ) {
+                  $H2->outbox = '';
+                  $length = 0;
+                  return '';
+               }
+               if (self::curb($H2) === false) {
+                  $H2->outbox = '';
+                  $length = 0;
+                  return '';
+               }
+
+               $frames = Frame::pack(
+                  HTTP2::FRAME_RST_STREAM,
+                  0,
+                  $stream,
+                  pack('N', Errors::EnhanceYourCalm->value)
+               );
+               $raw = $outbox === '' ? $frames : "{$outbox}{$frames}";
+               $length = strlen($raw);
+               return $raw;
+            }
+         }
+
+         if ($singleHeader) {
+            $headersHeader = pack(
+               'NCN',
+               ($blockLen << 8) | self::FRAME_HEADERS,
+               self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
+               $streamId
+            );
+            $frames = $outbox === ''
+               ? "{$headersHeader}{$block}"
+               : "{$outbox}{$headersHeader}{$block}";
+            $outbox = '';
+         }
+         else {
+            $frames = self::pack($stream, $block, $limit, self::FLAG_END_STREAM);
+         }
       }
 
       if ($syncState === 1) {

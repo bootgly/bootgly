@@ -11,6 +11,8 @@
 namespace Bootgly\ABI\Data;
 
 
+use SensitiveParameter;
+
 use Bootgly\ABI\Data\Protobuf\Failure;
 use Bootgly\ABI\Data\Protobuf\Message;
 use Bootgly\ABI\Data\Protobuf\Wire;
@@ -49,7 +51,7 @@ final class Protobuf
     * @throws Failure On invalid schema/value, UTF-8 error, overflow or exceeded limits.
     */
    public static function encode (
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       int $maxSize = self::MAX_SIZE,
       int $maxDepth = self::MAX_DEPTH,
    ): string
@@ -74,7 +76,7 @@ final class Protobuf
     * @throws Failure On malformed wire bytes, invalid UTF-8, invalid schema or exceeded limits.
     */
    public static function decode (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       string $class,
       int $maxSize = self::MAX_SIZE,
       int $maxDepth = self::MAX_DEPTH,

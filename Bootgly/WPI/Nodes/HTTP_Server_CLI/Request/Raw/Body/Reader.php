@@ -68,7 +68,7 @@ final class Reader
     *
     * @var array<string, string|array<int, string>>
     */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    public private(set) array $trailers = [];
 
    // * Metadata

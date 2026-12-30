@@ -147,7 +147,7 @@ trait Raw
          //   connection-specific Transfer-Encoding never exists in HTTP/2.
          //   No framing header sourced at all (the ordinary case): both
          //   own() calls would fast-return — skip them, as HTTP/1 does.
-         if ($Header->framing !== 0) {
+         if (($Header->framing & 3) !== 0) {
             $Header->own('Content-Length');
             $Header->own('Transfer-Encoding');
          }
@@ -215,13 +215,13 @@ trait Raw
       if ($this->stream && ! $this->chunked) {
          $Header->own('Content-Length', (string) $this->measure());
       }
-      else if ($Header->framing !== 0) {
+      else if (($Header->framing & 3) !== 0) {
          $Header->own('Content-Length');
       }
       if ($this->chunked) {
          $Header->own('Transfer-Encoding', 'chunked');
       }
-      else if ($Header->framing !== 0) {
+      else if (($Header->framing & 3) !== 0) {
          // ? No framing header was sourced at all — own() would fast-return;
          //   skip its call frame + name classification on the ordinary case.
          $Header->own('Transfer-Encoding', null);

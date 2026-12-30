@@ -38,9 +38,11 @@ return new Test(
          'x-a' => '1',
          'x-b' => ['2', '3'],
          'k-bin' => "\x00\xFF",
+         '123' => 'numeric-key',
       ]);
+      $NumericReimported = Metadata::import($Constructed->export());
       $invalidShapes = [
-         [0 => 'positional'],
+         ['' => 'empty-key'],
          ['x-a' => []],
          ['x-a' => [123]],
          ['x-a' => 123],
@@ -69,9 +71,11 @@ return new Test(
          assertion: $Constructed->get('x-a') === '1'
             && $Constructed->all('x-b') === ['2', '3']
             && $Constructed->get('k-bin') === "\x00\xFF"
+            && $Constructed->get('123') === 'numeric-key'
+            && $NumericReimported->get('123') === 'numeric-key'
             && $ctorShapesOk === true
             && $importShapesOk === true,
-         description: 'Metadata::__construct() accepts valid decoded maps and both __construct()/import() reject malformed shapes'
+         description: 'Metadata::__construct() accepts valid decoded maps (including numeric keys) and both __construct()/import() reject malformed shapes'
       );
 
       // # Metadata multi-value ASCII + binary round-trip & set() validation/replacement

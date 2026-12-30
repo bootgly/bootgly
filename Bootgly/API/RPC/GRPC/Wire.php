@@ -44,6 +44,7 @@ use Closure;
 use InflateContext;
 use InvalidArgumentException;
 use LogicException;
+use SensitiveParameter;
 
 
 /**
@@ -112,7 +113,7 @@ final class Wire
     * @throws Status With `ResourceExhausted`, `Unimplemented` or `Internal` on limit/encoding failures.
     */
    public static function pack (
-      string $payload,
+      #[SensitiveParameter] string $payload,
       bool $compressed = false,
       int $maxSize = self::DEFAULT_MAX_SIZE,
       null|string $encoding = null,
@@ -192,7 +193,7 @@ final class Wire
     * @throws Status With `Internal`, `ResourceExhausted` or `Unimplemented` on framing/codec errors.
     */
    public static function unpack (
-      string $frame,
+      #[SensitiveParameter] string $frame,
       int $maxSize = self::DEFAULT_MAX_SIZE,
       null|string $encoding = null,
    ): string
@@ -290,7 +291,7 @@ final class Wire
     * @throws Status With `Internal`, `ResourceExhausted` or `Unimplemented` on framing/codec errors.
     */
    public static function extract (
-      string &$buffer,
+      #[SensitiveParameter] string &$buffer,
       int $maxSize = self::DEFAULT_MAX_SIZE,
       null|string $encoding = null,
       null|int &$offset = null,
@@ -425,7 +426,7 @@ final class Wire
     *
     * @throws Status With `Unimplemented`, `ResourceExhausted` or `Internal`.
     */
-   private static function inflate (string $payload, int $maxSize): string
+   private static function inflate (#[SensitiveParameter] string $payload, int $maxSize): string
    {
       if (self::$probed === false) {
          self::probe();

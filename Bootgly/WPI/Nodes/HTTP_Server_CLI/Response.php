@@ -2579,7 +2579,7 @@ class Response extends Server\Response
     * disconnects cancel or evict the handler cleanly.
     *
     * @param null|int $code Final HTTP status (`>= 200`, excluding `204` and `304`), or `null` to keep `$this->code`.
-    * @param array<string, string> $headers Extra response headers merged before committing the head.
+    * @param array<string, string|array<int, string>> $headers Extra response headers merged before committing the head.
     * @param int $watermark Per-stream pending-output byte threshold before `Writer::write()` parks the Fiber.
     * @param null|int|float $idleTimeout Optional producer-idle limit in seconds after head commit (`null` or `0` = disabled).
     *
@@ -2589,6 +2589,7 @@ class Response extends Server\Response
     */
    public function open (
       null|int $code = null,
+      #[SensitiveParameter]
       array $headers = [],
       int $watermark = 65_536,
       null|int|float $idleTimeout = null
@@ -2687,7 +2688,13 @@ class Response extends Server\Response
          foreach ($headers as $name => $value) {
             $fieldName = str_replace(["\r", "\n"], '', (string) $name);
             if (strcasecmp($fieldName, 'Content-Type') === 0) {
-               $this->Header->own('Content-Type', (string) $value);
+               $this->Header->own('Content-Type', is_array($value) ? (string) ($value[0] ?? '') : (string) $value);
+            }
+            else if (is_array($value)) {
+               $this->Header->remove($fieldName);
+               foreach ($value as $item) {
+                  $this->Header->queue($fieldName, (string) $item, repeatable: true);
+               }
             }
             else {
                $this->Header->set($fieldName, (string) $value);
@@ -2920,7 +2927,7 @@ class Response extends Server\Response
     *
     * @param array<string, string|array<int, string>> $trailers Non-empty RFC-validated trailer fields.
     * @param null|int $code Final HTTP status (`>= 200`, excluding `204` and `304`), or `null` to keep `$this->code`.
-    * @param array<string, string> $headers Extra response headers merged before committing.
+    * @param array<string, string|array<int, string>> $headers Extra response headers merged before committing.
     *
     * @throws InvalidArgumentException When `$trailers` is empty/malformed/forbidden or `$code` is informational/invalid.
     * @throws LogicException When called outside a live `Response::defer()` Fiber, after head commitment/upgrade/send/upload, with `204`/`304`, or on HTTP/1.0.
@@ -3010,7 +3017,13 @@ class Response extends Server\Response
          foreach ($headers as $name => $value) {
             $fieldName = str_replace(["\r", "\n"], '', (string) $name);
             if (strcasecmp($fieldName, 'Content-Type') === 0) {
-               $this->Header->own('Content-Type', (string) $value);
+               $this->Header->own('Content-Type', is_array($value) ? (string) ($value[0] ?? '') : (string) $value);
+            }
+            else if (is_array($value)) {
+               $this->Header->remove($fieldName);
+               foreach ($value as $item) {
+                  $this->Header->queue($fieldName, (string) $item, repeatable: true);
+               }
             }
             else {
                $this->Header->set($fieldName, (string) $value);

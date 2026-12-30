@@ -90,25 +90,24 @@ final class Metadata
    {
       // @@
       foreach ($entries as $key => $value) {
-         if (is_string($key) === false) {
-            throw new InvalidArgumentException('gRPC metadata keys must be strings.');
-         }
+         // ! PHP coerces all-decimal string keys (`'123'`) to `int`; restore string form
+         $name = (string) $key;
 
          if (is_string($value)) {
-            $this->add($key, $value);
+            $this->add($name, $value);
             continue;
          }
 
          if (is_array($value) === false || $value === []) {
-            throw new InvalidArgumentException("gRPC metadata value for '{$key}' must be a string or non-empty list of strings.");
+            throw new InvalidArgumentException("gRPC metadata value for '{$name}' must be a string or non-empty list of strings.");
          }
 
          foreach ($value as $item) {
             if (is_string($item) === false) {
-               throw new InvalidArgumentException("gRPC metadata value for '{$key}' must contain only strings.");
+               throw new InvalidArgumentException("gRPC metadata value for '{$name}' must contain only strings.");
             }
 
-            $this->add($key, $item);
+            $this->add($name, $item);
          }
       }
    }
@@ -227,9 +226,10 @@ final class Metadata
       $headers = [];
       // @@
       foreach ($this->entries as $key => $values) {
-         if (str_ends_with($key, '-bin')) {
+         $name = (string) $key;
+         if (str_ends_with($name, '-bin')) {
             if (count($values) === 1) {
-               $headers[$key] = rtrim(base64_encode($values[0]), '=');
+               $headers[$name] = rtrim(base64_encode($values[0]), '=');
                continue;
             }
 
@@ -237,11 +237,11 @@ final class Metadata
             foreach ($values as $value) {
                $encoded[] = rtrim(base64_encode($value), '=');
             }
-            $headers[$key] = $encoded;
+            $headers[$name] = $encoded;
             continue;
          }
 
-         $headers[$key] = count($values) === 1 ? $values[0] : $values;
+         $headers[$name] = count($values) === 1 ? $values[0] : $values;
       }
 
       // :
@@ -274,18 +274,17 @@ final class Metadata
 
       // @@
       foreach ($headers as $key => $rawValues) {
-         if (is_string($key) === false) {
-            throw new InvalidArgumentException('Wire gRPC metadata keys must be strings.');
-         }
+         // ! PHP coerces all-decimal string keys (`'123'`) to `int`; restore string form
+         $name = (string) $key;
 
-         self::validate($key, $reserved);
-         $binary = str_ends_with($key, '-bin');
+         self::validate($name, $reserved);
+         $binary = str_ends_with($name, '-bin');
 
          // ? Fast path for single string wire headers (zero wrapper array allocation)
          if (is_string($rawValues)) {
             if ($binary === false) {
-               self::check($key, $rawValues);
-               $Metadata->entries[$key][] = $rawValues;
+               self::check($name, $rawValues);
+               $Metadata->entries[$name][] = $rawValues;
                continue;
             }
 
@@ -293,30 +292,30 @@ final class Metadata
                foreach (explode(',', $rawValues) as $segment) {
                   $trimmed = trim($segment, " \t");
                   if ($trimmed === '') {
-                     throw new InvalidArgumentException("Empty comma-delimited element in binary gRPC metadata '{$key}'.");
+                     throw new InvalidArgumentException("Empty comma-delimited element in binary gRPC metadata '{$name}'.");
                   }
 
-                  $Metadata->entries[$key][] = self::decode($key, $trimmed);
+                  $Metadata->entries[$name][] = self::decode($name, $trimmed);
                }
                continue;
             }
 
-            $Metadata->entries[$key][] = self::decode($key, $rawValues);
+            $Metadata->entries[$name][] = self::decode($name, $rawValues);
             continue;
          }
 
          if (is_array($rawValues) === false || $rawValues === []) {
-            throw new InvalidArgumentException("Wire gRPC metadata value for '{$key}' must be a string or non-empty list of strings.");
+            throw new InvalidArgumentException("Wire gRPC metadata value for '{$name}' must be a string or non-empty list of strings.");
          }
 
          foreach ($rawValues as $raw) {
             if (is_string($raw) === false) {
-               throw new InvalidArgumentException("Wire gRPC metadata value for '{$key}' must contain only strings.");
+               throw new InvalidArgumentException("Wire gRPC metadata value for '{$name}' must contain only strings.");
             }
 
             if ($binary === false) {
-               self::check($key, $raw);
-               $Metadata->entries[$key][] = $raw;
+               self::check($name, $raw);
+               $Metadata->entries[$name][] = $raw;
                continue;
             }
 
@@ -325,15 +324,15 @@ final class Metadata
                foreach (explode(',', $raw) as $segment) {
                   $trimmed = trim($segment, " \t");
                   if ($trimmed === '') {
-                     throw new InvalidArgumentException("Empty comma-delimited element in binary gRPC metadata '{$key}'.");
+                     throw new InvalidArgumentException("Empty comma-delimited element in binary gRPC metadata '{$name}'.");
                   }
 
-                  $Metadata->entries[$key][] = self::decode($key, $trimmed);
+                  $Metadata->entries[$name][] = self::decode($name, $trimmed);
                }
                continue;
             }
 
-            $Metadata->entries[$key][] = self::decode($key, $raw);
+            $Metadata->entries[$name][] = self::decode($name, $raw);
          }
       }
 

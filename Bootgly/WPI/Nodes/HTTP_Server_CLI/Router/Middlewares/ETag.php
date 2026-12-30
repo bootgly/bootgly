@@ -13,8 +13,9 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 
 use function explode;
 use function hash;
+use function ltrim;
 use function str_starts_with;
-use function strlen;
+use function strncasecmp;
 use function substr;
 use function trim;
 use Closure;
@@ -22,11 +23,16 @@ use Closure;
 use Bootgly\API\Workables\Server\Middleware;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header as ResponseHeader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 
 class ETag implements Middleware, Sealing
 {
+   // # Mirrors `Response\Raw\Header::$framing` bits (private const folds at compile time)
+   private const int CONTENT_TYPE = 4;
+   private const int GRPC_TYPE = 8;
+
    // * Config
    public private(set) bool $weak;
 
@@ -77,10 +83,13 @@ class ETag implements Middleware, Sealing
     */
    private function tag (object $Request, object $Response): void
    {
-      // ? Never compute ETag or revalidate 304 on a low-level streaming head (`Response::open()`):
-      //   no buffered body exists yet and 304 forbids a streamed body.
+      // ? Never compute ETag or revalidate 304 on a low-level streaming head (`Response::open()`),
+      //   a trailer-bearing response (`$Response->trailers !== []`), or a gRPC response:
+      //   304 forbids a body and trailers, and gRPC frames are not HTTP cacheable entities.
       // @phpstan-ignore instanceof.alwaysTrue (unit tests pass mock Response doubles)
-      if ($Response instanceof Response && ($Response->opening || $Response->committed)) {
+      $isResponse = $Response instanceof Response;
+      // @phpstan-ignore booleanAnd.leftAlwaysTrue (unit tests pass mock Response doubles)
+      if ($isResponse && ($Response->opening || $Response->committed || $Response->trailers !== [])) {
          return;
       }
 
@@ -95,7 +104,26 @@ class ETag implements Middleware, Sealing
 
       // ? Only compute ETag for non-empty bodies
       $body = $Response->Body->raw;
-      if (strlen($body) === 0) {
+      if ($body === '') {
+         return;
+      }
+
+      // ? Skip gRPC responses even when trailers were not yet populated.
+      //   Inline fast-reject keeps non-gRPC responses free of method/hook/scan overhead.
+      $Header = $Response->Header;
+      if (
+         (
+            // @phpstan-ignore identical.alwaysFalse (unit tests pass mock Response doubles)
+            $isResponse === false
+            || ($Header->framing & self::GRPC_TYPE) !== 0
+            || (
+               ($type = $Header->type) !== 'text/html; charset=UTF-8'
+               && $type !== 'text/plain; charset=UTF-8'
+               && $type !== 'application/json'
+            )
+         )
+         && self::exclude($Header)
+      ) {
          return;
       }
 
@@ -107,7 +135,7 @@ class ETag implements Middleware, Sealing
       //   first, exactly as the synchronous unwind runs the post-`$next()`.
       $hash = hash('xxh3', $body);
       $etag = $this->weak ? 'W/"' . $hash . '"' : '"' . $hash . '"';
-      $Response->Header->set('ETag', $etag);
+      $Header->set('ETag', $etag);
 
       // ? Conditional request — RFC 7232 §3.2 `If-None-Match`.
       $ifNoneMatch = $Request->Header->get('If-None-Match');
@@ -155,5 +183,58 @@ class ETag implements Middleware, Sealing
       }
 
       return $tag;
+   }
+
+   /**
+    * Whether `$Header` carries a gRPC media type (`application/grpc` or
+    * `application/grpc+*`, stripping optional `; params` and OWS).
+    *
+    * @param ResponseHeader $Header
+    */
+   private static function exclude (object $Header): bool
+   {
+      // @phpstan-ignore instanceof.alwaysTrue (unit tests may pass mock Header doubles)
+      if ($Header instanceof ResponseHeader && ($Header->framing & self::CONTENT_TYPE) === 0) {
+         $rawType = $Header->type;
+      }
+      else {
+         $rawType = (string) $Header->get('Content-Type');
+         if ($rawType === '') {
+            $rawType = $Header->type ?? ''; // @phpstan-ignore nullCoalesce.property (unit tests may pass mock Header doubles)
+         }
+      }
+
+      if ($rawType === '') {
+         return false;
+      }
+
+      $first = $rawType[0];
+      if ($first === ' ' || $first === "\t") {
+         $rawType = ltrim($rawType, " \t");
+         if ($rawType === '') {
+            return false;
+         }
+         $first = $rawType[0];
+      }
+
+      if ($first !== 'a' && $first !== 'A') {
+         return false;
+      }
+      if (strncasecmp($rawType, 'application/grpc', 16) !== 0) {
+         return false;
+      }
+
+      $next = $rawType[16] ?? '';
+      if ($next === '' || $next === '+' || $next === ';') {
+         return true;
+      }
+      if ($next === ' ' || $next === "\t") {
+         $rest = ltrim(substr($rawType, 16), " \t");
+
+         return $rest === '' || $rest[0] === ';';
+      }
+
+      // :
+      return false;
    }
 }

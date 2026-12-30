@@ -369,8 +369,10 @@ final class Writer implements Disconnecting, Resuming
    {
       $pairs = [];
 
-      foreach ($trailers as $name => $rawValue) {
-         if (is_string($name) === false || $name === '') {
+      foreach ($trailers as $rawName => $rawValue) {
+         // ! PHP coerces all-decimal string keys (`'123'`) to `int`; restore string form
+         $name = (string) $rawName;
+         if ($name === '') {
             throw new InvalidArgumentException('Trailer field name must be a non-empty string.');
          }
          if ($name[0] === ':') {

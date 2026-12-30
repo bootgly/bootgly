@@ -11,6 +11,8 @@
 namespace Bootgly\API\RPC;
 
 
+use function strlen;
+use function substr;
 use Closure;
 use Throwable;
 
@@ -71,9 +73,17 @@ final class GRPC
          Handler: static function (CheckRequest $Request) use ($Health): CheckResponse {
             $Status = $Health->query($Request->service);
             if ($Status === null) {
+               if (strlen($Request->service) <= 128) {
+                  $label = $Request->service;
+               }
+               else {
+                  $prefix = substr($Request->service, 0, 128);
+                  $label = "{$prefix}...";
+               }
+
                throw new Status(
                   Codes::NotFound,
-                  "Service '{$Request->service}' is not registered."
+                  "Service '{$label}' is not registered."
                );
             }
 

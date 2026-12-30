@@ -23,6 +23,7 @@ use function preg_replace;
 use function str_replace;
 use function strcasecmp;
 use function strcspn;
+use function stripos;
 use function strlen;
 use function strncasecmp;
 use function strpos;
@@ -46,6 +47,9 @@ class Header extends HeaderBase
 
    private const int CONTENT_LENGTH = 1;
    private const int TRANSFER_ENCODING = 2;
+   private const int CONTENT_TYPE = 4;
+   private const int GRPC_TYPE = 8;
+   private const int BINARY_FIELD = 16;
    /**
     * The `check()` octet class as a scan set: every octet forbidden in a field
     * value (all C0 except HTAB, plus DEL).
@@ -81,11 +85,12 @@ class Header extends HeaderBase
    // ! Every field map below masks the credential fields
    //   (`HTTP::SECRET_HEADERS`) in a debug dump; the line lists mask whole.
    /** @var array<string,string|true> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    protected array $preset {
       get => $this->preset;
       set {
          $normalized = [];
+         $presetFraming = 0;
 
          foreach ($value as $key => $presetValue) {
             // ! Enforce the same invariant for trusted subclasses and internal
@@ -100,6 +105,7 @@ class Header extends HeaderBase
 
             if ($presetValue === true) {
                $normalized[$normalizedName] = true;
+               $presetFraming |= self::classify($normalizedName);
                continue;
             }
 
@@ -109,16 +115,19 @@ class Header extends HeaderBase
             }
 
             $normalized[$normalizedName] = $normalizedValue;
+            $presetFraming |= self::classify($normalizedName, $normalizedValue);
          }
 
          $this->preset = $normalized;
+         $this->presetFraming = $presetFraming;
+         $this->framing |= $presetFraming;
       }
    }
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    protected array $prepared;
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    protected array $fields;
 
    // * Metadata
@@ -141,17 +150,21 @@ class Header extends HeaderBase
    //   route) reuses the cached result and skips re-sanitizing every request.
    //   Survives clean()/clone; deterministic, so reuse is security-equivalent.
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $preparedRaw = [];
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $preparedSanitized = [];
-   // # Framing-source bitmasks. The current mask makes encoder ownership a
-   //   zero-scan fast return for ordinary responses; prepared/preset masks
-   //   restore the correct state across memoized prepare() and clean().
-   //   Publicly readable so the encoder can skip the own() frames entirely
-   //   when no framing header was sourced at all (the ordinary hot case).
+   // # Framing-source bitmasks (bit 0 = Content-Length, bit 1 = Transfer-Encoding,
+   //   bit 2 = Content-Type, bit 3 = gRPC Content-Type, bit 4 = *-bin sensitive field).
+   //   Packing into `$framing` keeps `Header` at 25 backed slots; encoders test
+   //   `($Header->framing & 3) !== 0` for CL/TE framing and middlewares test
+   //   `($Header->framing & Header::GRPC_TYPE) !== 0` without calling `get()`.
    public private(set) int $framing = 0;
+   /** Whether any explicit `Content-Type` field is currently active on this response. */
+   public bool $typed {
+      get => ($this->framing & self::CONTENT_TYPE) !== 0 && $this->get('Content-Type') !== '';
+   }
    /** Whether the last built header block carries any queued line or `HTTP::SECRET_HEADERS` field. */
    public private(set) bool $sensitive = false;
    private int $preparedFraming = 0;
@@ -168,13 +181,13 @@ class Header extends HeaderBase
    //   that returns none. Cross-second falls through to rebuild the per-second Date.
    private string $builtType = '';
    /** @var array<string,string|bool> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $builtPreset = [];
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $builtFields = [];
    /** @var array<string,string> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $builtPrepared = [];
    /** @var array<int,string> */
    #[Secret]
@@ -378,7 +391,7 @@ class Header extends HeaderBase
       }
 
       // ? Per-request sources were cleared above. Only worker-persistent
-      //   preset framing can require canonicalization on the next response.
+      //   preset framing/type can require canonicalization on the next response.
       $this->framing = $this->presetFraming;
    }
    /**
@@ -414,16 +427,26 @@ class Header extends HeaderBase
    }
 
    /**
-    * Classify encoder-owned framing names without allocating a lowercase copy
-    * for the overwhelmingly common non-framing response header.
+    * Classify encoder-owned framing, Content-Type/gRPC media type, and
+    * binary (`*-bin`) metadata field names without allocating a lowercase copy
+    * for the overwhelmingly common ordinary response header.
     */
-   private static function classify (string $field): int
+   private static function classify (string $field, string $value = ''): int
    {
-      return match (strlen($field)) {
+      $length = strlen($field);
+      $mask = match ($length) {
+         12 => strcasecmp($field, 'Content-Type') === 0
+            ? (stripos($value, 'grpc') !== false ? self::CONTENT_TYPE | self::GRPC_TYPE : self::CONTENT_TYPE)
+            : 0,
          14 => strcasecmp($field, 'Content-Length') === 0 ? self::CONTENT_LENGTH : 0,
          17 => strcasecmp($field, 'Transfer-Encoding') === 0 ? self::TRANSFER_ENCODING : 0,
          default => 0,
       };
+      if ($mask === 0 && $length >= 4 && strcasecmp(substr($field, -4), '-bin') === 0) {
+         return self::BINARY_FIELD;
+      }
+
+      return $mask;
    }
 
    public function preset (string $name, string|null $value = null): void
@@ -452,11 +475,6 @@ class Header extends HeaderBase
       }
 
       $this->preset = $preset;
-      $this->presetFraming = 0;
-      foreach ($preset as $presetName => $presetValue) {
-         $this->presetFraming |= self::classify($presetName);
-      }
-      $this->framing |= $this->presetFraming;
       // ! build()'s first same-second fast return is gated on dirty alone —
       //   without this, a preset add/replace/removal serves the previous
       //   response's raw block for the rest of the second (and a removed
@@ -506,7 +524,7 @@ class Header extends HeaderBase
          }
 
          $sanitized[$name] = $value;
-         $framing |= self::classify($name);
+         $framing |= self::classify($name, $value);
       }
 
       // : Memoize this raw input → sanitized output for the next identical call.
@@ -647,7 +665,6 @@ class Header extends HeaderBase
       if (! self::validate($field)) {
          return false;
       }
-      $this->framing |= self::classify($field);
 
       // ! Strip CRLF from header values to prevent HTTP response splitting
       $value = str_replace(["\r", "\n"], '', $value);
@@ -657,6 +674,23 @@ class Header extends HeaderBase
       //   range reached the wire through set() (audit M8).
       if (! self::check($value)) {
          return false;
+      }
+
+      if ($field === 'Content-Type') {
+         $this->framing |= (
+            $value !== 'application/json'
+            && $value !== 'text/plain; charset=UTF-8'
+            && $value !== 'text/html; charset=UTF-8'
+            && stripos($value, 'grpc') !== false
+         )
+            ? (self::CONTENT_TYPE | self::GRPC_TYPE)
+            : self::CONTENT_TYPE;
+      }
+      else if (
+         (($len = strlen($field)) >= 12 && ($len === 14 || $len === 17 || $len === 12) && ($field[0] === 'C' || $field[0] === 'c' || $field[0] === 'T' || $field[0] === 't'))
+         || ($len >= 4 && ($field[$len - 1] === 'n' || $field[$len - 1] === 'N') && $field[$len - 4] === '-')
+      ) {
+         $this->framing |= self::classify($field, $value);
       }
 
       // ? Field identity is case-insensitive (RFC 9110 §5.1). Storage is keyed
@@ -740,14 +774,21 @@ class Header extends HeaderBase
     */
    public function own (string $field, null|string $value = null): bool
    {
-      $framing = self::classify($field);
+      $framing = self::classify($field, $value ?? '');
       if ($value === null && $framing !== 0 && ($this->framing & $framing) === 0) {
          return true;
       }
 
-      $field = str_replace(["\r", "\n"], '', $field);
-      if (! self::validate($field)) {
+      $cleaned = str_replace(["\r", "\n"], '', $field);
+      if (! self::validate($cleaned)) {
          return false;
+      }
+      if ($cleaned !== $field) {
+         $field = $cleaned;
+         $framing = self::classify($field, $value ?? '');
+         if ($value === null && $framing !== 0 && ($this->framing & $framing) === 0) {
+            return true;
+         }
       }
 
       // ? own() is encoder-oriented but public, and CR/LF stripping alone let
@@ -822,7 +863,15 @@ class Header extends HeaderBase
       //   before encode(), and the encoder must still independently verify it.
       if ($framing !== 0) {
          if ($value === null) {
-            $this->framing &= ~$framing;
+            if ($framing === self::CONTENT_TYPE) {
+               $this->framing &= ~(self::CONTENT_TYPE | self::GRPC_TYPE);
+            }
+            else if ($framing !== self::BINARY_FIELD) {
+               $this->framing &= ~$framing;
+            }
+         }
+         else if (($framing & self::CONTENT_TYPE) !== 0) {
+            $this->framing = ($this->framing & ~self::GRPC_TYPE) | $framing;
          }
          else {
             $this->framing |= $framing;
@@ -856,7 +905,14 @@ class Header extends HeaderBase
          return;
       }
 
-      $this->framing |= self::classify($field);
+      $mask = self::classify($field, $value);
+      // ? Appending onto Content-Type can compose `application/grpc` across two
+      //   fragments — mark `GRPC_TYPE` conservatively so middlewares inspect the
+      //   assembled value.
+      if (($mask & self::CONTENT_TYPE) !== 0) {
+         $mask |= self::GRPC_TYPE;
+      }
+      $this->framing |= $mask;
 
       // ? Append onto the existing case variant rather than starting a second
       //   independent line for the same case-insensitive field (audit M8).
@@ -1016,7 +1072,7 @@ class Header extends HeaderBase
       $this->own('Vary', $wildcard ? '*' : implode(', ', $tokens));
    }
 
-   public function queue (string $field, string $value = ''): bool
+   public function queue (string $field, string $value = '', bool $repeatable = false): bool
    {
       // ! Strip CRLF from header values to prevent HTTP response splitting
       $field = str_replace(["\r", "\n"], '', $field);
@@ -1029,14 +1085,31 @@ class Header extends HeaderBase
       if (! self::check($value)) {
          return false;
       }
-      $this->framing |= self::classify($field);
+      // ? Fast path for the canonical repeatable header (`Set-Cookie` is never
+      //   framing, Content-Type, or `*-bin`)
+      if ($field === 'Set-Cookie') {
+         $this->queued[] = "Set-Cookie: {$value}";
+         $this->enqueued = true;
+         $this->dirty = true;
 
-      // ? Set-Cookie is intentionally repeatable — every other field is a
-      //   case-insensitive singleton, so replace the queued variant instead of
-      //   emitting a second line the recipient has to choose between. The gap
-      //   the unset leaves behind stays: every reader iterates, and the other
-      //   removal paths (own(), del()) already leave theirs.
-      if (strcasecmp($field, 'Set-Cookie') !== 0) {
+         return true;
+      }
+
+      $framing = self::classify($field, $value);
+      $this->framing |= $framing;
+
+      // ? Set-Cookie is always repeatable; explicit `$repeatable = true` allows
+      //   multi-value application headers (e.g. gRPC initial metadata, including
+      //   `*-bin` binary headers) except singleton framing/routing fields.
+      if (
+         strcasecmp($field, 'Set-Cookie') !== 0
+         && (
+            $repeatable === false
+            || ($framing & (self::CONTENT_LENGTH | self::TRANSFER_ENCODING | self::CONTENT_TYPE)) !== 0
+            || strcasecmp($field, 'Host') === 0
+            || strcasecmp($field, 'Location') === 0
+         )
+      ) {
          $length = strlen($field) + 1;
          foreach ($this->queued as $index => $line) {
             if (strncasecmp($line, "{$field}:", $length) === 0) {
@@ -1176,6 +1249,7 @@ class Header extends HeaderBase
       $cacheable = $this->prepared === []
          && $this->queued === []
          && $this->masked === []
+         && ($this->framing & self::BINARY_FIELD) === 0
          && strlen($this->type) <= 256
          && count($this->preset) <= 16
          && count($this->fields) <= 8
@@ -1287,7 +1361,7 @@ class Header extends HeaderBase
       //   participates in the identity set.
       $seen = [];
       $varyQueued = null;
-      $sensitive = $queued !== [];
+      $sensitive = $queued !== [] || ($this->framing & self::BINARY_FIELD) !== 0;
       foreach ($queued as $index => $line) {
          $colon = strpos($line, ':');
          if ($colon === false) {

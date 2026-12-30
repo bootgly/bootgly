@@ -89,7 +89,7 @@ class Header
     *
     * @var array<string, string|array<int,string>>
     */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    protected array $fields = [];
    // ! `protected(set)` (not readonly): the per-connection Request reuse
    //   (`Request::assume()`) re-populates these on every served request —

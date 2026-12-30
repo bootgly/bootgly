@@ -14,23 +14,26 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Middlewares;
 use function function_exists;
 use function gzdeflate;
 use function gzencode;
+use function ltrim;
 use function str_contains;
-use function str_starts_with;
 use function strlen;
-use function strpos;
-use function strtolower;
+use function strncasecmp;
 use function substr;
-use function trim;
 use Closure;
 
 use Bootgly\API\Workables\Server\Middleware;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Response\Raw\Header as ResponseHeader;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\Sealing;
 
 
 class Compression implements Middleware, Sealing
 {
+   // # Mirrors `Response\Raw\Header::$framing` bits (private const folds at compile time)
+   private const int CONTENT_TYPE = 4;
+   private const int GRPC_TYPE = 8;
+
    // * Config
    public private(set) int $level;
    public private(set) int $minSize;
@@ -88,7 +91,9 @@ class Compression implements Middleware, Sealing
       // ? Never stamp Content-Encoding on a low-level streaming head (`Response::open()`):
       //   chunks are written incrementally through `Response\Writer` after the head leaves.
       // @phpstan-ignore instanceof.alwaysTrue (unit tests pass mock Response doubles)
-      if ($Response instanceof Response && ($Response->opening || $Response->committed)) {
+      $isResponse = $Response instanceof Response;
+      // @phpstan-ignore booleanAnd.leftAlwaysTrue (unit tests pass mock Response doubles)
+      if ($isResponse && ($Response->opening || $Response->committed)) {
          return;
       }
 
@@ -104,7 +109,8 @@ class Compression implements Middleware, Sealing
       // ? A representation already encoded must not be encoded again — a
       //   sealing pass may run after a synchronous pass already compressed
       //   (the wire-reporting `get()` reads an absent field as `''`)
-      if ((string) $Response->Header->get('Content-Encoding') !== '') {
+      $Header = $Response->Header;
+      if ((string) $Header->get('Content-Encoding') !== '') {
          return;
       }
 
@@ -118,8 +124,20 @@ class Compression implements Middleware, Sealing
       // ? Never apply HTTP transport compression to gRPC frames — gRPC manages
       //   per-message compression inside its own 5-byte LPM framing (`grpc-encoding`)
       //   and rejects HTTP `Content-Encoding` / must not receive `Vary: Accept-Encoding`.
-      //   Outlined so small-body fast returns allocate zero extra CV slots.
-      if (self::exclude($Response)) {
+      //   Inline fast-reject avoids calling `exclude()` / `Header::get()` on non-gRPC.
+      if (
+         (
+            // @phpstan-ignore identical.alwaysFalse (unit tests pass mock Response doubles)
+            $isResponse === false
+            || ($Header->framing & self::GRPC_TYPE) !== 0
+            || (
+               ($type = $Header->type) !== 'text/html; charset=UTF-8'
+               && $type !== 'text/plain; charset=UTF-8'
+               && $type !== 'application/json'
+            )
+         )
+         && self::exclude($Header)
+      ) {
          return;
       }
 
@@ -127,7 +145,7 @@ class Compression implements Middleware, Sealing
       //   request's Accept-Encoding value. Emit Vary before negotiation so an
       //   identity response cannot prime either Bootgly's route cache or an
       //   upstream shared cache for a later compression-capable client.
-      $Response->Header->vary('Accept-Encoding');
+      $Header->vary('Accept-Encoding');
 
       // ? Check Accept-Encoding
       $acceptEncoding = $Request->Header->get('Accept-Encoding') ?? '';
@@ -150,23 +168,56 @@ class Compression implements Middleware, Sealing
    }
 
    /**
-    * Whether `$Response` carries a gRPC media type (`application/grpc` or
+    * Whether `$Header` carries a gRPC media type (`application/grpc` or
     * `application/grpc+*`, stripping optional `; params` and RFC 9110 OWS)
     * that must bypass HTTP transport compression and `Vary: Accept-Encoding`.
     *
-    * @param Response $Response
+    * @param ResponseHeader $Header
     */
-   private static function exclude (object $Response): bool
+   private static function exclude (object $Header): bool
    {
-      $rawType = (string) $Response->Header->get('Content-Type');
+      // @phpstan-ignore instanceof.alwaysTrue (unit tests may pass mock Header doubles)
+      if ($Header instanceof ResponseHeader && ($Header->framing & self::CONTENT_TYPE) === 0) {
+         $rawType = $Header->type;
+      }
+      else {
+         $rawType = (string) $Header->get('Content-Type');
+         if ($rawType === '') {
+            $rawType = $Header->type ?? ''; // @phpstan-ignore nullCoalesce.property (unit tests may pass mock Header doubles)
+         }
+      }
+
       if ($rawType === '') {
          return false;
       }
 
-      $semi = strpos($rawType, ';');
-      $media = strtolower(trim($semi === false ? $rawType : substr($rawType, 0, $semi), " \t"));
+      $first = $rawType[0];
+      if ($first === ' ' || $first === "\t") {
+         $rawType = ltrim($rawType, " \t");
+         if ($rawType === '') {
+            return false;
+         }
+         $first = $rawType[0];
+      }
+
+      if ($first !== 'a' && $first !== 'A') {
+         return false;
+      }
+      if (strncasecmp($rawType, 'application/grpc', 16) !== 0) {
+         return false;
+      }
+
+      $next = $rawType[16] ?? '';
+      if ($next === '' || $next === '+' || $next === ';') {
+         return true;
+      }
+      if ($next === ' ' || $next === "\t") {
+         $rest = ltrim(substr($rawType, 16), " \t");
+
+         return $rest === '' || $rest[0] === ';';
+      }
 
       // :
-      return $media === 'application/grpc' || str_starts_with($media, 'application/grpc+');
+      return false;
    }
 }

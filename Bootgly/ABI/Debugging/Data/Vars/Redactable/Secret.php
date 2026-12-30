@@ -14,6 +14,7 @@ namespace Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use function in_array;
 use function is_array;
 use function is_string;
+use function str_ends_with;
 use function strtolower;
 use Attribute;
 
@@ -41,11 +42,17 @@ final class Secret
 
    // * Config
    /**
-    * Array keys to mask inside the value, lowercased; empty: the whole value.
+    * Array keys to mask inside the value, lowercased; empty: the whole value (when `$suffixes` and `$URI` are unset).
     *
     * @var array<int,string>
     */
    public private(set) array $keys;
+   /**
+    * Array key suffixes to mask inside the value, lowercased (e.g. `['-bin']` for gRPC binary metadata headers).
+    *
+    * @var array<int,string>
+    */
+   public private(set) array $suffixes;
    /** Redact the userinfo of the URLs in a string value instead of masking it. */
    public private(set) bool $URI;
 
@@ -53,13 +60,18 @@ final class Secret
    /**
     * @param array<int,string> $keys Array keys to mask inside the value; empty: the whole value.
     * @param bool $URI Redact the userinfo of the URLs in a string value instead of masking it.
+    * @param array<int,string> $suffixes Lowercased key suffixes to mask inside array values (e.g. `['-bin']`).
     */
-   public function __construct (array $keys = [], bool $URI = false)
+   public function __construct (array $keys = [], bool $URI = false, array $suffixes = [])
    {
       // * Config
       $this->keys = [];
       foreach ($keys as $key) {
          $this->keys[] = strtolower($key);
+      }
+      $this->suffixes = [];
+      foreach ($suffixes as $suffix) {
+         $this->suffixes[] = strtolower($suffix);
       }
       $this->URI = $URI;
    }
@@ -85,7 +97,7 @@ final class Secret
          return URI::redact($value);
       }
       // ?: Whole value
-      if ($this->keys === [] && $this->URI === false) {
+      if ($this->keys === [] && $this->suffixes === [] && $this->URI === false) {
          return self::MASK;
       }
       // ?: Keyed — only an array carries keys
@@ -96,8 +108,24 @@ final class Secret
       // @@ Rebuilt by value, never assigned into
       $redacted = [];
       foreach ($value as $key => $entry) {
+         $matched = false;
+         if (is_string($key) === true) {
+            $lower = strtolower($key);
+            if (in_array($lower, $this->keys, true) === true) {
+               $matched = true;
+            }
+            else if ($this->suffixes !== []) {
+               foreach ($this->suffixes as $suffix) {
+                  if (str_ends_with($lower, $suffix)) {
+                     $matched = true;
+                     break;
+                  }
+               }
+            }
+         }
+
          $redacted[$key] = match (true) {
-            is_string($key) === true && in_array(strtolower($key), $this->keys, true) === true
+            $matched
                => $entry === null || $entry === '' ? $entry : self::MASK,
             is_array($entry) === true || ($this->URI === true && is_string($entry) === true)
                => $this->redact($entry),

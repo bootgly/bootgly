@@ -36,6 +36,7 @@ use function strlen;
 use function substr;
 use function unpack;
 use BackedEnum;
+use SensitiveParameter;
 
 use Bootgly\ABI\Data\Protobuf\Failure\Kinds;
 use Bootgly\ABI\Data\Protobuf\Message\Unknown;
@@ -97,7 +98,7 @@ final class Wire
     * @throws Failure On invalid limits, schema/value violations, depth overflow or size overflow.
     */
    public static function encode (
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       int $maxSize = self::MAX_SIZE,
       int $maxDepth = self::MAX_DEPTH,
    ): string
@@ -139,7 +140,7 @@ final class Wire
     * @throws Failure On malformed wire input, schema errors or exceeded limits.
     */
    public static function decode (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       string $class,
       int $maxSize = self::MAX_SIZE,
       int $maxDepth = self::MAX_DEPTH,
@@ -201,7 +202,7 @@ final class Wire
     * @return string
     */
    private static function flatten (
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Schema $Schema,
       int $limit,
    ): string
@@ -402,10 +403,10 @@ final class Wire
     * @return void
     */
    private static function skim (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int $offset,
       int $end,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Schema $Schema,
       int &$elements,
       int $maxElements,
@@ -612,7 +613,7 @@ final class Wire
     * @return string
     */
    private static function serialize (
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Schema $Schema,
       int $depth,
       int $maxDepth,
@@ -1129,6 +1130,7 @@ final class Wire
     * @return string
     */
    private static function bundle (
+      #[SensitiveParameter]
       array $value,
       Entry $Entry,
       string $owner,
@@ -1399,10 +1401,10 @@ final class Wire
     * @return void
     */
    private static function parse (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int $offset,
       int $end,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Schema $Schema,
       int $depth,
       int $maxDepth,
@@ -1648,11 +1650,11 @@ final class Wire
     * @return void
     */
    private static function gather (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int &$offset,
       int $end,
       int $tagByte,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Entry $Entry,
       int &$elements,
       int $maxElements,
@@ -1745,11 +1747,11 @@ final class Wire
     * @return void
     */
    private static function assemble (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int &$offset,
       int $end,
       int $tagByte,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Entry $Entry,
       string $owner,
       int $depth,
@@ -1843,11 +1845,11 @@ final class Wire
     * @return void
     */
    private static function populate (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int &$offset,
       int $end,
       int $tagByte,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Entry $Entry,
       string $owner,
       int $depth,
@@ -2121,10 +2123,10 @@ final class Wire
     * @return void
     */
    private static function map (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int $offset,
       int $end,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Entry $Entry,
       int $depth,
       int $maxDepth,
@@ -2256,10 +2258,10 @@ final class Wire
     * @return void
     */
    private static function unpack (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int $offset,
       int $end,
-      Message $Message,
+      #[SensitiveParameter] Message $Message,
       Entry $Entry,
       int &$elements,
       int $maxElements,
@@ -2566,6 +2568,7 @@ final class Wire
     */
    private static function write (
       int $kind,
+      #[SensitiveParameter]
       mixed $value,
       null|string $class,
       bool $enum,
@@ -2756,7 +2759,11 @@ final class Wire
     *
     * @return bool
     */
-   private static function omit (int $kind, string $encoded): bool
+   private static function omit (
+      int $kind,
+      #[SensitiveParameter]
+      string $encoded
+   ): bool
    {
       // :
       return match ($kind) {
@@ -2788,7 +2795,7 @@ final class Wire
     * @return mixed
     */
    private static function read (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int &$offset,
       int $end,
       int $kind,
@@ -3005,7 +3012,7 @@ final class Wire
     * @return Unknown
     */
    private static function capture (
-      string $bytes,
+      #[SensitiveParameter] string $bytes,
       int &$offset,
       int $end,
       int $fieldNumber,
@@ -3052,7 +3059,7 @@ final class Wire
     *
     * @return void
     */
-   private static function skip (string $bytes, int &$offset, int $end, int $wireType): void
+   private static function skip (#[SensitiveParameter] string $bytes, int &$offset, int $end, int $wireType): void
    {
       if ($wireType === 0) {
          self::scan($bytes, $offset, $end);
@@ -3092,6 +3099,7 @@ final class Wire
     * @return list<int|string>
     */
    private static function sort (
+      #[SensitiveParameter]
       array $map,
       int $keyKind,
       string $owner,
@@ -3172,7 +3180,7 @@ final class Wire
     *
     * @return int Validated non-negative byte length `<= ($end - $offset)`.
     */
-   private static function measure (string $bytes, int &$offset, int $end): int
+   private static function measure (#[SensitiveParameter] string $bytes, int &$offset, int $end): int
    {
       $length = self::scan($bytes, $offset, $end);
       if ($length < 0 || $length > self::INT32_MAX) {
@@ -3238,7 +3246,7 @@ final class Wire
     *
     * @return int Raw 64-bit two's-complement bit pattern.
     */
-   private static function scan (string $bytes, int &$offset, int $end): int
+   private static function scan (#[SensitiveParameter] string $bytes, int &$offset, int $end): int
    {
       if ($offset >= $end) {
          throw new Failure(Kinds::Truncated, 'Unexpected end of buffer while reading protobuf varint.');
