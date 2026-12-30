@@ -326,5 +326,8 @@ return new Suites(
       // # 1.7.0: WPI/Nodes/HTTP_Server_CLI/Router/GRPC — live gRPC over HTTP/2 server transport
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/HTTP_Server_CLI/Router/GRPC/tests/',
+      // # 1.7.0: WPI/Nodes/RPC_Client_CLI — live gRPC over HTTP/2 client transport
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/WPI/Nodes/RPC_Client_CLI/tests/',
    ]
 );

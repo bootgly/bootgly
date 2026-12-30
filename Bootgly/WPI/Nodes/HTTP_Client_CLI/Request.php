@@ -263,17 +263,17 @@ class Request
     *
     * @param string $method HTTP token method (standard or extension).
     * @param string $URI Origin-form path/query, or `*` with OPTIONS.
-    * @param array<string,string> $headers Additional headers to set.
+    * @param array<string,string|array<int,string>> $headers Additional headers to set.
     * @param mixed $body Request body (string, array for JSON, or null).
     *
     * @return self
-    * @throws InvalidArgumentException When method, URI or protocol is unsafe.
+    * @throws InvalidArgumentException When method, URI, protocol or any header entry is invalid.
     */
    public function __invoke (
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
-      mixed $body = null
+      #[SensitiveParameter] mixed $body = null
    ): self
    {
       // ? Reject atomically: invalid request-line values must not change the
@@ -282,17 +282,17 @@ class Request
          throw new InvalidArgumentException('Invalid HTTP client request-line.');
       }
 
+      // @ Validate and apply all header entries atomically in a single pass
+      if ($headers !== []) {
+         $this->Header->apply($headers);
+      }
+
       // ! Any of method, URI, headers or body may change here, so whatever was
       //   encoded from this Request before no longer describes it
       $this->encoded = null;
 
       $this->method = $method;
       $this->URI = $URI;
-
-      // @ Set headers
-      foreach ($headers as $name => $value) {
-         $this->Header->set($name, $value);
-      }
 
       // @ Set body
       if ($body !== null) {

@@ -44,7 +44,7 @@ final class Stream
    /** @var array<int,string> Inbound DATA slices awaiting `$Sink` consumption (streaming mode). */
    public array $chunks = [];
    /** @var array<string,string|array<int,string>> Validated response trailer fields. */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    public array $trailers = [];
    // # Streaming & accounting state (driven by `Session`)
    /** Total decoded DATA octets received on this stream. */
@@ -53,6 +53,8 @@ final class Stream
    public int $wireBytes = 0;
    /** Interim (1xx) HEADERS blocks received on this stream. */
    public int $interims = 0;
+   /** Consecutive non-END_STREAM empty/padding-only DATA frames received on this stream. */
+   public int $emptyData = 0;
    /** Accounted head bytes (all 1xx heads + final head + trailers) for `Session::$limit`. */
    public int $headBytes = 0;
    /** Undelivered DATA bytes currently queued in `$chunks` (streaming mode). */
@@ -67,6 +69,8 @@ final class Stream
    public bool $uploading = false;
    /** Whether the local request body has ended (all DATA queued; END_STREAM may follow). */
    public bool $sourceEnded = true;
+   /** Whether a completed `2xx` response (`END_STREAM`) immediately aborts any active upload with `RST_STREAM(NO_ERROR)`. */
+   public bool $abortEarly = false;
 
    // * Metadata
    public readonly int $id;

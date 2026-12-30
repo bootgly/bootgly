@@ -168,6 +168,24 @@ return new Suite(
          },
       );
 
+      // 1-param sync slow unary (exercises zero-Fiber `$fastUnary` inline `grpc-timeout` post-call check)
+      $Service->bind(
+         name: 'FastSlowUnary',
+         Call: Calls::Unary,
+         request: EchoRequest::class,
+         response: EchoReply::class,
+         Handler: static function (EchoRequest $Request): EchoReply {
+            if ($Request->delay > 0) {
+               usleep($Request->delay * 1000);
+            }
+            $Reply = new EchoReply;
+            $Reply->text = "fast:{$Request->text}";
+            $Reply->index = $Request->delay;
+
+            return $Reply;
+         },
+      );
+
       // 2-param unary exercising ASCII + -bin Metadata (multi-value + empty), numeric key '123',
       // Headers, Trailers, compress, Redactable (var_dump + print_r, decoded AND wire base64)
       $Service->bind(

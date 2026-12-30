@@ -28,6 +28,8 @@ return new Suite(
       // # 1.6.0: streaming sink flow control, streaming source writes, response trailers
       '1.10-streaming_and_trailers',
       // # 1.6.0: early 2xx finishes upload (+ confirmWrite, RST_STREAM(NO_ERROR)); early 3xx/4xx/5xx resets
-      '1.11-early_response_upload'
+      '1.11-early_response_upload',
+      // # 1.7.0: RPC_Client_CLI prerequisites (multi-value headers, abortEarly, requireHTTP2, step/push)
+      '1.12-rpc_prerequisites'
    ]
 );

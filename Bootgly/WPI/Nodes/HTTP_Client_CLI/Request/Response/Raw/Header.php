@@ -42,7 +42,7 @@ class Header
 
    // * Data
    /** @var array<string, string|array<int,string>> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    public array $fields;
    #[Secret]
    public string $raw;

@@ -175,7 +175,7 @@ final class Session
    public protected(set) int $debt = 0;
    // # Completion & Streaming notifications
    /** @var array<int, array{stream: int, code: int, headerRaw: string, body: string, trailers: array<string,string|array<int,string>>, error: null|Errors, retryable: bool, status: null|string, chunks?: array<int,string>}> */
-   #[Secret(['headerRaw', ...HTTP::SECRET_HEADERS])]
+   #[Secret(['headerRaw', ...HTTP::SECRET_HEADERS], suffixes: ['-bin'])]
    public array $done = [];
    /** @var array<int,true> Streaming stream IDs that received HEADERS or DATA during `feed()`. */
    public private(set) array $updated = [];
@@ -262,6 +262,7 @@ final class Session
     * @param bool $source Whether request DATA will be supplied incrementally via `write()` and closed via `end()`.
     * @param int $queued Bytes already queued on the underlying transport output (for `$outputLimit`).
     * @param bool $tracked Whether peer HEADERS/DATA progress is reported via `$progressed` (e.g. for `$idleTimeout`).
+    * @param bool $abortEarly Whether a completed `2xx` response (`END_STREAM`) immediately aborts an open upload with `RST_STREAM(NO_ERROR)`.
     *
     * @return int The stream id, or `0` when no stream can be opened.
     * @throws InvalidArgumentException When method or path is unsafe.
@@ -272,11 +273,12 @@ final class Session
       string $authority,
       string $path,
       #[SensitiveParameter] array $fields,
-      string $body = '',
+      #[SensitiveParameter] string $body = '',
       bool $streaming = false,
       bool $source = false,
       int $queued = 0,
-      bool $tracked = false
+      bool $tracked = false,
+      bool $abortEarly = false
    ): int
    {
       // ? Reject before allocating a stream id or appending HPACK/frame bytes.
@@ -325,13 +327,20 @@ final class Session
          }
 
          // @@ Multi-value fields become one entry per value (`cookie` included)
+         //    RFC 9113 §8.2.1: HTTP/2 field values must not start or end with SP or HTAB
          if (is_array($value)) {
             foreach ($value as $each) {
+               if ($each !== '' && ($each[0] === ' ' || $each[0] === "\t" || $each[-1] === ' ' || $each[-1] === "\t")) {
+                  throw new InvalidArgumentException('Invalid HTTP/2 header field value.');
+               }
                $list[] = [$name, $each];
                $size += strlen($name) + strlen($each) + 32;
             }
          }
          else {
+            if ($value !== '' && ($value[0] === ' ' || $value[0] === "\t" || $value[-1] === ' ' || $value[-1] === "\t")) {
+               throw new InvalidArgumentException('Invalid HTTP/2 header field value.');
+            }
             $list[] = [$name, $value];
             $size += strlen($name) + strlen($value) + 32;
          }
@@ -365,6 +374,9 @@ final class Session
       }
       if ($source) {
          $Stream->sourceEnded = false;
+      }
+      if ($abortEarly) {
+         $Stream->abortEarly = true;
       }
       $this->Streams[$id] = $Stream;
 
@@ -708,6 +720,14 @@ final class Session
                }
 
                $dataLen = strlen($data);
+               // ? Cap consecutive empty / padding-only DATA frames without END_STREAM (CVE-2019-9518 / Control Flood)
+               if ($dataLen > 0) {
+                  $Stream->emptyData = 0;
+               }
+               else if (($flags & HTTP2::FLAG_END_STREAM) === 0 && ++$Stream->emptyData > 64) {
+                  $this->reset($stream, Errors::EnhanceYourCalm, 'Control Flood');
+                  break;
+               }
                $Stream->received += $dataLen;
                // ? Cumulative wire-byte cap (9-octet frame header + full wire payload including padding, before END_STREAM)
                if ($this->wireLimit > 0) {
@@ -1578,12 +1598,13 @@ final class Session
 
       // ? The response completed while the request body tail, open source or
       //   unflushed DATA frame was still in progress (RFC 9113 §8.1):
-      //   - 3xx/4xx/5xx+: stop uploading now and notify the peer with RST_STREAM(NO_ERROR)
-      //   - 2xx: stay half-closed (remote) until the full request body finishes
-      //     writing (or the peer sends RST_STREAM(NO_ERROR) / closes)
+      //   - 3xx/4xx/5xx+ or opt-in `$abortEarly`: stop uploading now and notify
+      //     the peer with RST_STREAM(NO_ERROR) when the request body is still open
+      //   - 2xx (default): stay half-closed (remote) until the full request body
+      //     finishes writing (or the peer sends RST_STREAM(NO_ERROR) / closes)
       $bodyOpen = $Stream->remaining > 0 || $Stream->sourceEnded === false;
       if ($bodyOpen || ($this->confirmWrite && $Stream->uploading)) {
-         if ($Stream->code >= 300) {
+         if ($Stream->code >= 300 || $Stream->abortEarly) {
             $Stream->clear();
             $Stream->sourceEnded = true;
             $Stream->uploading = false;

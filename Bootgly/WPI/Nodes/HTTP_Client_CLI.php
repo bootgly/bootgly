@@ -311,6 +311,22 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * Synchronous and batch modes: an event-driven client speaks HTTP/1.1 only and never offers h2.
     */
    public null|bool $enableHTTP2 = null;
+   /**
+    * Opt in to aborting an active HTTP/2 request-body upload (`RST_STREAM(NO_ERROR)`)
+    * immediately when the server closes the response stream (`END_STREAM`), even on
+    * `2xx` responses (e.g. gRPC `:status: 200` Trailers-Only errors on client/bidi streams).
+    * Default `false` preserves RFC 9113 §8.1 behavior of completing `2xx` uploads first.
+    */
+   public bool $abortEarly = false;
+   /**
+    * Require HTTP/2 on every connection (never silently downgrade to HTTP/1.1).
+    *
+    * On TLS (`secure !== null`), offers strictly `alpn_protocols: 'h2'` and fails
+    * with code 0 `'HTTP/2 Required'` when ALPN does not negotiate `'h2'`.
+    * On cleartext, requires `enableHTTP2 === true` (`h2c` prior knowledge);
+    * otherwise fails deterministically with code 0 `'HTTP/2 Required'`.
+    */
+   public bool $requireHTTP2 = false;
 
    // * Data
    // # Protocol
@@ -334,10 +350,14 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    public protected(set) Pool $Pool;
    /** @var array<int,Request> Requests queued beyond the pool capacity (batch overflow) */
    protected array $Queue = [];
-   /** Whether the queue waits with nothing in flight that could free capacity: its response windows are open. */
-   private bool $starved = false;
-   /** Whether the pool minimum was already warmed up. */
-   private bool $warmed = false;
+   /** Internal boolean state bitmask (`FLAG_*`) — packs 6 internal flags in one backed slot. */
+   private int $flags = 0;
+   private const int FLAG_STARVED = 1;
+   private const int FLAG_WARMED = 2;
+   private const int FLAG_FRESH = 4;
+   private const int FLAG_WOKEN = 8;
+   private const int FLAG_LOOPING = 16;
+   private const int FLAG_STEPPING = 32;
    // # Tests
    /**
     * How many cases in a row may fail before the harness of the tests stops: a
@@ -368,8 +388,6 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     * answer whose connection stays open uses it up.
     */
    protected null|Request $nextRequest = null;
-   /** Whether no connection has sent the request prepared yet: only then an answer sends it. */
-   private bool $fresh = false;
    /** Cached Request template for event-driven reuse (avoids allocation per cycle) */
    protected null|Request $cachedRequest = null;
    /**
@@ -424,14 +442,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
    private $Notify = null;
    /** @var null|resource Episode notifier write end — wake() signals it. */
    private $Notified = null;
-   /** Whether a wake byte is already pending in the episode notifier pipe. */
-   private bool $woken = false;
    /** Whether a drain episode is parked on this client. */
    public bool $parked {
       get => $this->Notify !== null;
    }
-   /** Whether `drain()` is currently pumping this client's owned reactor loop. */
-   private bool $looping = false;
    /** First exception thrown by `$Resolution` during a reactor-loop `dial()`, rethrown after the loop exits cleanly. */
    private null|Throwable $DialException = null;
 
@@ -557,7 +571,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
       // @ Offer h2 via TLS-ALPN unless HTTP/2 is disabled
       if ($secure !== null && $this->enableHTTP2 !== false && $this->eventDriven === false) {
-         $secure['alpn_protocols'] ??= self::OFFER;
+         if ($this->requireHTTP2) {
+            $secure['alpn_protocols'] = 'h2';
+         }
+         else {
+            $secure['alpn_protocols'] ??= self::OFFER;
+         }
       }
 
       // @ With the resolved context (peer name, ALPN offer)
@@ -585,7 +604,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ! Replaced before the connections close: the disconnect hook sends an unsent
       //   request of the same origin again, and its new connection belongs to this pool
       $this->Pool = new Pool($pool);
-      $this->warmed = false;
+      $this->flags &= ~self::FLAG_WARMED;
 
       // :
       return $Retired;
@@ -874,7 +893,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          if ($HTTP_Client_CLI->httpOnConnect !== null) {
             $BeforeGuard = $HTTP_Client_CLI->Guard;
             $Prepared = $HTTP_Client_CLI->nextRequest;
-            $fresh = $HTTP_Client_CLI->fresh;
+            $fresh = ($HTTP_Client_CLI->flags & self::FLAG_FRESH) !== 0;
             ($HTTP_Client_CLI->httpOnConnect)($Socket, $Connection);
 
             // ? What the hook prepares is for this connection, which has a request already: it
@@ -885,7 +904,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                && $Connection->origin === $HTTP_Client_CLI->origin
             ) {
                $HTTP_Client_CLI->nextRequest = $Prepared;
-               $HTTP_Client_CLI->fresh = $fresh;
+               if ($fresh) {
+                  $HTTP_Client_CLI->flags |= self::FLAG_FRESH;
+               }
+               else {
+                  $HTTP_Client_CLI->flags &= ~self::FLAG_FRESH;
+               }
             }
             $guardChanged = $HTTP_Client_CLI->Guard !== $BeforeGuard;
             $requestChanged = $HTTP_Client_CLI->nextRequest !== $Prepared;
@@ -925,6 +949,35 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $h2 = true;
             }
 
+            if ($h2 === false && $HTTP_Client_CLI->requireHTTP2) {
+               if ($Template !== null) {
+                  $Template->Response->code = 0;
+                  $Template->Response->status = 'HTTP/2 Required';
+                  $Template->completed = true;
+                  $HTTP_Client_CLI->unwatch($Template);
+                  $Template->connectionState = 'idle';
+                  $HTTP_Client_CLI->detach($Template);
+                  if ($Template->Stream !== null) {
+                     $Template->Stream->chunks = [];
+                     $Template->Stream->undelivered = 0;
+                     $Template->Stream->pendingTrailers = [];
+                     $Template->Stream->eofPending = false;
+                     $Template->Stream->sourceEnded = true;
+                     $Template->Stream->socketId = 0;
+                     $Template->Stream->streamId = 0;
+                  }
+               }
+               $Connection->close();
+               $HTTP_Client_CLI->promote();
+               $HTTP_Client_CLI->limit();
+               if (($HTTP_Client_CLI->flags & self::FLAG_STEPPING) !== 0) {
+                  $HTTP_Client_CLI->signal();
+               }
+               $HTTP_Client_CLI->halt();
+
+               return;
+            }
+
             if ($h2) {
                $socketId = (int) $Socket;
 
@@ -957,6 +1010,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                      $HTTP_Client_CLI->detach($Template);
 
                      $HTTP_Client_CLI->Pool->release($Connection);
+                     if (($HTTP_Client_CLI->flags & self::FLAG_STEPPING) !== 0) {
+                        $HTTP_Client_CLI->signal();
+                     }
                   }
                }
 
@@ -1030,7 +1086,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                }
             }
             if ($Refusal !== null) {
-               $HTTP_Client_CLI->fresh = false;
+               $HTTP_Client_CLI->flags &= ~self::FLAG_FRESH;
                $Refused = $Carried === null ? $HTTP_Client_CLI->copy($Template) : $Template;
                $Refused->Response->code = 0;
                $Refused->Response->refusal = $Refusal;
@@ -1061,7 +1117,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          //   headers and the body a 100 Continue or a followed 307/308 sends.
          // @ Sync/batch, or dialed for one (`move()`): one-to-one mapping.
          if ($Carried === null) {
-            $HTTP_Client_CLI->fresh = false;
+            $HTTP_Client_CLI->flags &= ~self::FLAG_FRESH;
 
             $HTTP_Client_CLI->send($HTTP_Client_CLI->copy($Template), $Connection, $Template);
          }
@@ -1675,7 +1731,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $harvested = false;
             if ($Session->done !== []) {
                $harvested = true;
-               if ($HTTP_Client_CLI->harvest($Session, $Connection, $Connection->id)) {
+               if ($HTTP_Client_CLI->harvest($Session, $Connection, $Connection->id) || ($HTTP_Client_CLI->flags & self::FLAG_STEPPING) !== 0) {
                   $wake = true;
                }
                $HTTP_Client_CLI->flush($Session, $Connection);
@@ -1821,7 +1877,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   $wake = $HTTP_Client_CLI->harvest($Session, $Connection, $socketId);
                   $HTTP_Client_CLI->flush($Session, $Connection);
                   $HTTP_Client_CLI->promote();
-                  if ($wake) {
+                  if ($wake || ($HTTP_Client_CLI->flags & self::FLAG_STEPPING) !== 0) {
                      $HTTP_Client_CLI->signal();
                   }
                   $HTTP_Client_CLI->halt();
@@ -1902,7 +1958,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $HTTP_Client_CLI->detach($PendingRequest);
             }
 
-            if ($wake) {
+            if ($wake || ($HTTP_Client_CLI->flags & self::FLAG_STEPPING) !== 0) {
                $HTTP_Client_CLI->signal();
             }
             $HTTP_Client_CLI->promote();
@@ -2769,8 +2825,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          return null;
       }
 
-      $due = $this->fresh && $Next->origin === $this->origin;
-      if ($due || ($staying && $this->fresh === false)) {
+      $fresh = ($this->flags & self::FLAG_FRESH) !== 0;
+      $due = $fresh && $Next->origin === $this->origin;
+      if ($due || ($staying && $fresh === false)) {
          $this->nextRequest = null;
       }
 
@@ -3044,6 +3101,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // @ Feed queued requests into the stream just given back: no other event may come
          $this->promote();
          $this->limit();
+         if (($this->flags & self::FLAG_STEPPING) !== 0) {
+            $this->signal();
+         }
 
          // ? Stop the loop when no pending work remains
          $this->halt();
@@ -3240,7 +3300,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          streaming: $Stream?->Sink !== null,
          source: $Stream?->Source !== null,
          queued: strlen($Connection->output),
-         tracked: $Stream !== null
+         tracked: $Stream !== null,
+         abortEarly: $this->abortEarly
       );
 
       // ? No capacity / closing Session
@@ -3406,6 +3467,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // ?: HTTP/1.1 — one request per connection
       if ($Session === null) {
+         if ($this->requireHTTP2) {
+            $Connection->close();
+
+            return false;
+         }
          $Request->reused = true;
          $this->send($Request, $Connection);
 
@@ -3413,7 +3479,18 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       // @ HTTP/2 — one stream on the multiplexed Session
-      $stream = $this->submit($Session, $Connection, $Request);
+      try {
+         $stream = $this->submit($Session, $Connection, $Request);
+      }
+      catch (Throwable $Throwable) {
+         $this->Pool->release($Connection);
+         $Request->connectionState = 'idle';
+         $Request->completed = true;
+         $this->unwatch($Request);
+         $this->detach($Request);
+
+         throw $Throwable;
+      }
       if ($stream !== 0) {
          $this->flush($Session, $Connection);
 
@@ -3539,6 +3616,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   $Response->Body->raw = '';
                   $Response->Body->waiting = true;
                   $ReqStream->headed = true;
+                  if (($this->flags & self::FLAG_STEPPING) !== 0) {
+                     $wake = true;
+                  }
 
                   $Refusal = $this->screen($Request, $Connection, closing: $Session->closing);
                   if ($Connection->origin !== $this->origin) {
@@ -3609,7 +3689,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                      $Request->Response->Body->downloaded += $len;
                   }
                   $H2Stream->chunks = [];
-                  $wake = true;
+                  if ($ReqStream->paused === false) {
+                     $wake = true;
+                  }
                }
                if ($ReqStream->Source !== null && $ReqStream->sourceEnded === false) {
                   if ($H2Stream->ended === false || $hadChunks) {
@@ -3648,7 +3730,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // @ Route completed exchanges
       if ($Session->done !== []) {
-         if ($this->harvest($Session, $Connection, $socketId)) {
+         if ($this->harvest($Session, $Connection, $socketId) || ($this->flags & self::FLAG_STEPPING) !== 0) {
             $wake = true;
          }
       }
@@ -3970,10 +4052,11 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Stream->sourceEnded = true;
       }
 
-      if ($hasSink && $Stream->discarding === false && ($Stream->chunks !== [] || $Stream->inSink)) {
+      if ($hasSink && $Stream->discarding === false && ($Stream->chunks !== [] || $Stream->inSink || $Stream->paused)) {
          if ($record['trailers'] !== []) {
             $Stream->pendingTrailers = $record['trailers'];
          }
+         $Response->Body->waiting = true;
          $Stream->eofPending = true;
          $this->unwatch($Request);
 
@@ -4147,7 +4230,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                if ($Refusal !== null) {
                   unset($this->pendingRequests[$socketId]);
-                  $this->fresh = false;
+                  $this->flags &= ~self::FLAG_FRESH;
                   $Refused = $this->copy($next);
                   $Refused->Response->code = 0;
                   $Refused->Response->refusal = $Refusal;
@@ -4332,6 +4415,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             // @ Feed queued requests into the freed capacity
             $this->promote();
 
+            if (($this->flags & self::FLAG_STEPPING) !== 0) {
+               $this->signal();
+            }
+
             // ? Stop the loop when no pending work remains
             $this->halt();
          }
@@ -4348,10 +4435,10 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       // ? Warm-up runs once per configuration, sync/batch modes only (never
       //   pre-dials a guarded client so every request resolves strictly once
       //   with full `$Request` context and zero speculative pool penalties)
-      if ($this->warmed || $this->eventDriven || $this->Guard !== null) {
+      if (($this->flags & self::FLAG_WARMED) !== 0 || $this->eventDriven || $this->Guard !== null) {
          return;
       }
-      $this->warmed = true;
+      $this->flags |= self::FLAG_WARMED;
 
       // @@ Dial the configured minimum sequentially (blocking TCP+TLS)
       while ($this->Pool->created < $this->Pool->min) {
@@ -4403,7 +4490,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                break;
             }
 
-            $starved = $this->starved;
+            $starved = ($this->flags & self::FLAG_STARVED) !== 0;
             $Request = array_shift($this->Queue);
             // ? Served meanwhile: closing a dead connection, acquire() ran the
             //   disconnect hook, which promotes too
@@ -4438,10 +4525,17 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                      }
                      if ($tracked === false) {
                         array_unshift($this->Queue, $Request);
-                        if ($this->starved !== $starved) {
-                           $this->watch($Request, queued: $this->starved === false);
+                        if ((($this->flags & self::FLAG_STARVED) !== 0) !== $starved) {
+                           $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
                         }
                      }
+                  }
+
+                  if (($this->flags & self::FLAG_LOOPING) !== 0) {
+                     $this->DialException ??= $Throwable;
+                     $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
+
+                     break;
                   }
 
                   throw $Throwable;
@@ -4449,8 +4543,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                // ? Closing the retired connection inside dispatch() may have recorded a fatal dial exception
                if ($this->DialException !== null) { // @phpstan-ignore notIdentical.alwaysFalse (re-entrant close() hooks may set $DialException)
                   array_unshift($this->Queue, $Request);
-                  if ($this->starved !== $starved) {
-                     $this->watch($Request, queued: $this->starved === false);
+                  if ((($this->flags & self::FLAG_STARVED) !== 0) !== $starved) {
+                     $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
                   }
 
                   break;
@@ -4464,8 +4558,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   array_unshift($this->Queue, $Request);
                   // ? Closing the retired connection, dispatch() ran a nested promotion:
                   //   its limit() did not see this request
-                  if ($this->starved !== $starved) {
-                     $this->watch($Request, queued: $this->starved === false);
+                  if ((($this->flags & self::FLAG_STARVED) !== 0) !== $starved) {
+                     $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
                   }
                   if ($spent) {
                      break;
@@ -4488,7 +4582,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                $this->unwatch($Request);
                $this->detach($Request);
 
-               if ($this->looping) {
+               if (($this->flags & self::FLAG_LOOPING) !== 0) {
                   $this->DialException ??= $Throwable;
                   $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
 
@@ -4514,8 +4608,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       finally {
          try {
             // ? Asked here too: with a request in flight, a promotion does not pay for the call.
-            //   Runs in finally so a synchronous dial() throw also syncs $this->starved via limit().
-            if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+            //   Runs in finally so a synchronous dial() throw also syncs FLAG_STARVED via limit().
+            if (($this->flags & self::FLAG_STARVED) !== 0 || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
                $this->limit();
             }
          }
@@ -4546,10 +4640,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          && $this->dialing === 0;
 
       // ? Only a change arms: a server that keeps sending frames must not renew the windows
-      if ($starved === $this->starved) {
+      if ($starved === (($this->flags & self::FLAG_STARVED) !== 0)) {
          return;
       }
-      $this->starved = $starved;
+      if ($starved) {
+         $this->flags |= self::FLAG_STARVED;
+      }
+      else {
+         $this->flags &= ~self::FLAG_STARVED;
+      }
 
       // @@
       foreach ($this->Queue as $Request) {
@@ -4626,10 +4725,17 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   }
                   if ($tracked === false) {
                      $this->Queue[] = $Request;
-                     $this->watch($Request, queued: $this->starved === false);
+                     $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
                      $this->limit();
                      $this->wake();
                   }
+               }
+
+               if (($this->flags & self::FLAG_LOOPING) !== 0) {
+                  $this->DialException ??= $Throwable;
+                  $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
+
+                  return false;
                }
 
                throw $Throwable;
@@ -4648,7 +4754,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   $this->unwatch($Request);
                   $this->detach($Request);
 
-                  if ($this->looping) {
+                  if (($this->flags & self::FLAG_LOOPING) !== 0) {
                      $this->DialException ??= $Throwable;
                      $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
 
@@ -4664,7 +4770,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          //   exception) — queue for the next promotion (the owner Fiber makes it
          //   on an adopted reactor)
          $this->Queue[] = $Request;
-         $this->watch($Request, queued: $this->starved === false);
+         $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
          $this->limit();
          $this->wake();
          // ? Emptied by a signal handler since it was found full: no release will promote it
@@ -4747,8 +4853,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    private function wake (): void
    {
-      if ($this->Notified !== null && $this->woken === false) {
-         $this->woken = true;
+      if ($this->Notified !== null && ($this->flags & self::FLAG_WOKEN) === 0) {
+         $this->flags |= self::FLAG_WOKEN;
          @fwrite($this->Notified, "\0");
       }
    }
@@ -4919,7 +5025,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $this->Streams = [];
       $this->idleTracked = 0;
       $this->Requests = new WeakMap;
-      $this->starved = false;
+      $this->flags &= ~self::FLAG_STARVED;
       $this->DialException = null;
 
       // @ Queued — never dispatched
@@ -5041,6 +5147,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Request->Response->code = 0;
          $Request->Response->status = $status;
       }
+      else {
+         $Request->Response->Body->waiting = false;
+      }
 
       $Request->completed = true;
       $Request->connectionState = 'idle';
@@ -5056,6 +5165,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          $Stream->eofPending = false;
          $Stream->sourceEnded = true;
          $Stream->paused = false;
+         $Stream->deferredAck = 0;
          $Stream->socketId = 0;
          $Stream->streamId = 0;
       }
@@ -5121,7 +5231,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       $this->promote();
       $this->limit();
-      if ($this->Streams !== [] || $this->owned === false) {
+      if ($this->Streams !== [] || $this->owned === false || ($this->flags & self::FLAG_STEPPING) !== 0) {
          $this->signal();
       }
       $this->halt();
@@ -5202,7 +5312,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
          // # 1. Deliver queued inbound chunks to `$Sink`
          $Sink = $Stream->Sink;
-         if ($Sink !== null && $Stream->discarding === false && $Stream->chunks !== []) {
+         $isHTTP2 = $Request->Response->protocol === 'HTTP/2';
+         if (
+            $Sink !== null
+            && $Stream->discarding === false
+            && $Stream->chunks !== []
+            && ($isHTTP2 === false || $Stream->paused === false)
+         ) {
             while ($Stream->chunks !== []) {
                $chunk = array_shift($Stream->chunks);
                $bytes = strlen($chunk);
@@ -5254,6 +5370,16 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                   break;
                }
 
+               // ? `$Sink` returned strict `0` on HTTP/2: accept bytes locally,
+               //   hold per-stream `WINDOW_UPDATE` credit, and pause further chunk
+               //   delivery until `credit($Response, $bytes)` resumes this stream.
+               if ($keep === 0 && $isHTTP2) {
+                  $Stream->deferredAck += $bytes;
+                  $Stream->paused = true;
+                  $this->arm($Request);
+                  break;
+               }
+
                // @ Acknowledge consumption for HTTP/2 stream flow control or HTTP/1.1 watermark
                if ($Stream->streamId > 0 && $Stream->socketId > 0) {
                   $socketId = $Stream->socketId;
@@ -5284,7 +5410,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                      $this->flush($Session, $Connection);
                   }
                }
-               else if ($Stream->paused && $Stream->undelivered <= self::STREAM_LOW_WATER) {
+               else if ($isHTTP2 === false && $Stream->paused && $Stream->undelivered <= self::STREAM_LOW_WATER) {
                   $this->resume($Request);
                }
 
@@ -5302,7 +5428,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          // # 2. Finalize response whose wire EOF arrived once all queued chunks drained
-         if ($Stream->eofPending && $Stream->chunks === []) {
+         if ($Stream->eofPending && $Stream->chunks === [] && ($isHTTP2 === false || $Stream->paused === false)) {
             if ($Stream->pendingTrailers !== []) {
                $Request->Response->attach($Stream->pendingTrailers);
                $Stream->pendingTrailers = [];
@@ -5319,246 +5445,8 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          }
 
          // # 3. Pull next outbound chunk from `$Source` when transport & window have credit
-         $Source = $Stream->Source;
-         if (
-            $Source !== null
-            && $Stream->sourceEnded === false
-            && $Stream->discarding === false
-            && $Stream->socketId > 0
-            && $Request->connectionState !== 'waiting-100-continue'
-         ) {
-            $Connection = $this->Connections->Connections[$Stream->socketId] ?? null;
-            if ($Connection === null || $Connection->status !== Connection::STATUS_ESTABLISHED) {
-               continue;
-            }
-
-            $streamId = $Stream->streamId;
-            $Session = $streamId > 0 ? ($this->Sessions[$Stream->socketId] ?? null) : null;
-            $H2Stream = ($streamId > 0 && $Session !== null) ? ($Session->Streams[$streamId] ?? null) : null;
-
-            // ? `$Source` already returned `''` ("nothing yet") and the complete
-            //   response already arrived with no remaining `$Sink` chunks — nothing
-            //   will ever wake `$Source` again, so conclude the request now
-            if ($Stream->sourceWaiting) {
-               if ($Stream->Sink === null || ($Stream->chunks === [] && $Stream->inSink === false)) {
-                  if (
-                     $streamId === 0
-                     && $Request->connectionState === 'answered'
-                     && $Connection->output === ''
-                     && $Connection->sending === false
-                  ) {
-                     $Request->Response->closeConnection = true;
-                     $Stream->sourceEnded = true;
-                     $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
-                     $worked = true;
-                  }
-                  else if (
-                     $Session !== null
-                     && $H2Stream !== null
-                     && $H2Stream->ended
-                     && $H2Stream->remaining === 0
-                     && $H2Stream->uploading === false
-                  ) {
-                     $socketId = $Stream->socketId;
-                     $Session->abandon($streamId, reset: true);
-                     $this->flush($Session, $Connection);
-                     $this->harvest($Session, $Connection, $socketId);
-                     if (
-                        $Session->opened === 0
-                        && $Connection->output !== ''
-                        && $Connection->status === Connection::STATUS_ESTABLISHED
-                        && $Connection->sending === false
-                     ) {
-                        $Connection->writing($Connection->Socket);
-                     }
-                     $this->promote();
-                     $this->halt();
-                     $worked = true;
-                  }
-               }
-               continue;
-            }
-
-            if ($streamId > 0) {
-               if ($Session === null || $H2Stream === null || $H2Stream->sourceEnded || $H2Stream->remaining > 0) {
-                  continue;
-               }
-               $room = self::H2_WRITE_WATERMARK - (strlen($Connection->output) + strlen($Session->outbox));
-               if ($room <= 0) {
-                  continue;
-               }
-               // ? Declared Content-Length already fully sent: RFC 9113 §6.9.1 permits
-               //   0-byte DATA(END_STREAM) even when send window is 0; poll `$Source` for EOF
-               if ($Stream->sourceDeclared !== null && $Stream->sourceSent === $Stream->sourceDeclared) {
-                  $budget = 1;
-               }
-               else {
-                  $budget = min($Session->window, $H2Stream->window, $room);
-                  if ($budget <= 0) {
-                     continue;
-                  }
-               }
-            }
-            else {
-               $budget = self::H1_WRITE_WATERMARK - strlen($Connection->output);
-               if ($budget <= 0) {
-                  continue;
-               }
-            }
-
-            // ! Always pass a positive `$budget` (`>= 1`) so `fread($fh, $budget)` sources
-            //   never crash with `ValueError` on their EOF poll; overflow is rejected below.
-            if ($Stream->sourceDeclared !== null) {
-               $left = $Stream->sourceDeclared - $Stream->sourceSent;
-               if ($left > 0) {
-                  $budget = min($budget, $left);
-               }
-            }
-
-            $Stream->sourceRead = true;
-            $this->pause($Request);
-            $epoch = $this->streamingEpoch;
-            $this->streaming++;
-            try {
-               $chunk = $Source($budget);
-            }
-            catch (Throwable $Throwable) {
-               $this->terminate($Request, keepHead: false, status: 'Cancelled');
-               throw $Throwable;
-            }
-            finally {
-               if ($this->streamingEpoch === $epoch) {
-                  $this->streaming--;
-               }
-               $Stream->idlePaused = false;
-            }
-
-            // ? On an adopted reactor, `$Source` may have suspended while the peer sent an
-            //   early response, discarding redirect head, or same-origin redirect transition
-            $transition = $this->verify($Request, $Source, $Connection, $streamId);
-            if ($transition !== null) {
-               if ($transition) {
-                  $worked = true;
-               }
-               continue;
-            }
-
-            if ($chunk !== null && is_string($chunk) === false) {
-               $this->terminate($Request, keepHead: false, status: 'Cancelled');
-               throw new UnexpectedValueException('HTTP client streamed request body must return null or string.');
-            }
-
-            // ?: Nothing yet — wait for peer data, window credit or write drain
-            //    without resetting the peer's idle deadline (zero upload progress)
-            if ($chunk === '') {
-               $Stream->sourceWaiting = true;
-               // ? Complete response already arrived with nothing queued to write or
-               //   deliver to `$Sink` — nobody will wake `$Source` again, conclude now
-               if ($Stream->Sink === null || ($Stream->chunks === [] && $Stream->inSink === false)) {
-                  if (
-                     $Session === null
-                     && $Request->connectionState === 'answered'
-                     && $Connection->output === ''
-                     && $Connection->sending === false
-                  ) {
-                     $Request->Response->closeConnection = true;
-                     $Stream->sourceEnded = true;
-                     $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
-                     $worked = true;
-                     continue;
-                  }
-                  if (
-                     $Session !== null
-                     && $H2Stream->ended
-                     && $H2Stream->remaining === 0
-                     && $H2Stream->uploading === false
-                  ) {
-                     $socketId = $Stream->socketId;
-                     $Session->abandon($streamId, reset: true);
-                     $this->flush($Session, $Connection);
-                     $this->harvest($Session, $Connection, $socketId);
-                     if (
-                        $Session->opened === 0
-                        && $Connection->output !== ''
-                        && $Connection->status === Connection::STATUS_ESTABLISHED
-                        && $Connection->sending === false
-                     ) {
-                        $Connection->writing($Connection->Socket);
-                     }
-                     $this->promote();
-                     $this->halt();
-                     $worked = true;
-                     continue;
-                  }
-               }
-               $this->arm($Request, resume: true);
-               continue;
-            }
-
+         if ($this->supply($Request)) {
             $worked = true;
-
-            // ?: End of body (`null`)
-            if ($chunk === null) {
-               if ($Stream->sourceDeclared !== null && $Stream->sourceSent !== $Stream->sourceDeclared) {
-                  $this->terminate($Request, keepHead: false, status: 'Cancelled');
-                  throw new UnexpectedValueException(
-                     "HTTP client streamed request body ended after {$Stream->sourceSent} byte(s); declared Content-Length is {$Stream->sourceDeclared}."
-                  );
-               }
-
-               $Stream->sourceEnded = true;
-               if ($Session !== null) {
-                  $socketId = $Stream->socketId;
-                  $Session->end($Stream->streamId, strlen($Connection->output));
-                  $this->flush($Session, $Connection);
-                  if ($Session->done !== []) {
-                     $this->harvest($Session, $Connection, $socketId);
-                     $this->flush($Session, $Connection);
-                     $this->promote();
-                     $this->halt();
-                  }
-               }
-               else if ($Stream->sourceChunked) {
-                  $Connection->output .= "0\r\n\r\n";
-                  $this->Event->add($Connection->Socket, $this->Event::EVENT_WRITE, $Connection);
-               }
-               else if (
-                  $Request->connectionState === 'answered'
-                  && $Connection->output === ''
-                  && $Connection->sending === false
-               ) {
-                  $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
-                  continue;
-               }
-               $this->arm($Request);
-               continue;
-            }
-
-            // @ Non-empty body chunk
-            $len = strlen($chunk);
-            if ($Stream->sourceDeclared !== null && $len > $Stream->sourceDeclared - $Stream->sourceSent) {
-               $this->terminate($Request, keepHead: false, status: 'Cancelled');
-               throw new UnexpectedValueException(
-                  "HTTP client streamed request body exceeded declared Content-Length of {$Stream->sourceDeclared} byte(s)."
-               );
-            }
-            $Stream->sourceSent += $len;
-
-            if ($Session !== null) {
-               $Session->write($Stream->streamId, $chunk, false, strlen($Connection->output));
-               $this->flush($Session, $Connection);
-            }
-            else {
-               if ($Stream->sourceChunked) {
-                  $hex = dechex($len);
-                  $Connection->output .= "{$hex}\r\n{$chunk}\r\n";
-               }
-               else {
-                  $Connection->output .= $chunk;
-               }
-               $this->Event->add($Connection->Socket, $this->Event::EVENT_WRITE, $Connection);
-            }
-            $this->arm($Request);
          }
       }
 
@@ -5568,6 +5456,581 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
       // :
       return $worked;
+   }
+
+   /**
+    * Pull one outbound chunk from a streaming request's `$Source` when transport
+    * and flow-control windows have room (shared by `service()` and `push()`).
+    *
+    * @param Request $Request The active streaming request.
+    *
+    * @return bool `true` when outbound bytes, EOF, or abandoned-upload completion progressed.
+    */
+   private function supply (Request $Request): bool
+   {
+      $Stream = $Request->Stream;
+      if ($Stream === null) {
+         return false;
+      }
+
+      $Source = $Stream->Source;
+      if (
+         $Request->completed
+         || $Request->cancelled
+         || $Source === null
+         || $Stream->sourceEnded
+         || $Stream->discarding
+         || $Stream->socketId <= 0
+         || $Request->connectionState === 'waiting-100-continue'
+      ) {
+         return false;
+      }
+
+      $Connection = $this->Connections->Connections[$Stream->socketId] ?? null;
+      if ($Connection === null || $Connection->status !== Connection::STATUS_ESTABLISHED) {
+         return false;
+      }
+
+      $streamId = $Stream->streamId;
+      $Session = $streamId > 0 ? ($this->Sessions[$Stream->socketId] ?? null) : null;
+      $H2Stream = ($streamId > 0 && $Session !== null) ? ($Session->Streams[$streamId] ?? null) : null;
+
+      // ? `$Source` already returned `''` ("nothing yet") and the complete
+      //   response already arrived with no remaining `$Sink` chunks — nothing
+      //   will ever wake `$Source` again, so conclude the request now
+      if ($Stream->sourceWaiting) {
+         if ($Stream->Sink === null || ($Stream->chunks === [] && $Stream->inSink === false)) {
+            if (
+               $streamId === 0
+               && $Request->connectionState === 'answered'
+               && $Connection->output === ''
+               && $Connection->sending === false
+            ) {
+               $Request->Response->closeConnection = true;
+               $Stream->sourceEnded = true;
+               $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
+
+               return true;
+            }
+            if (
+               $Session !== null
+               && $H2Stream !== null
+               && $H2Stream->ended
+               && $H2Stream->remaining === 0
+               && $H2Stream->uploading === false
+            ) {
+               $socketId = $Stream->socketId;
+               $Session->abandon($streamId, reset: true);
+               $this->flush($Session, $Connection);
+               $this->harvest($Session, $Connection, $socketId);
+               if (
+                  $Session->opened === 0
+                  && $Connection->output !== ''
+                  && $Connection->status === Connection::STATUS_ESTABLISHED
+                  && $Connection->sending === false
+               ) {
+                  $Connection->writing($Connection->Socket);
+               }
+               $this->promote();
+               $this->halt();
+
+               return true;
+            }
+         }
+
+         return false;
+      }
+
+      if ($streamId > 0) {
+         if ($Session === null || $H2Stream === null || $H2Stream->sourceEnded || $H2Stream->remaining > 0) {
+            return false;
+         }
+         $room = self::H2_WRITE_WATERMARK - (strlen($Connection->output) + strlen($Session->outbox));
+         if ($room <= 0) {
+            return false;
+         }
+         // ? Declared Content-Length already fully sent: RFC 9113 §6.9.1 permits
+         //   0-byte DATA(END_STREAM) even when send window is 0; poll `$Source` for EOF
+         if ($Stream->sourceDeclared !== null && $Stream->sourceSent === $Stream->sourceDeclared) {
+            $budget = 1;
+         }
+         else {
+            $budget = min($Session->window, $H2Stream->window, $room);
+            if ($budget <= 0) {
+               return false;
+            }
+         }
+      }
+      else {
+         $budget = self::H1_WRITE_WATERMARK - strlen($Connection->output);
+         if ($budget <= 0) {
+            return false;
+         }
+      }
+
+      // ! Always pass a positive `$budget` (`>= 1`) so `fread($fh, $budget)` sources
+      //   never crash with `ValueError` on their EOF poll; overflow is rejected below.
+      if ($Stream->sourceDeclared !== null) {
+         $left = $Stream->sourceDeclared - $Stream->sourceSent;
+         if ($left > 0) {
+            $budget = min($budget, $left);
+         }
+      }
+
+      $Stream->sourceRead = true;
+      $this->pause($Request);
+      $epoch = $this->streamingEpoch;
+      $this->streaming++;
+      try {
+         $chunk = $Source($budget);
+      }
+      catch (Throwable $Throwable) {
+         $this->terminate($Request, keepHead: false, status: 'Cancelled');
+         throw $Throwable;
+      }
+      finally {
+         if ($this->streamingEpoch === $epoch) {
+            $this->streaming--;
+         }
+         $Stream->idlePaused = false;
+      }
+
+      // ? On an adopted reactor, `$Source` may have suspended while the peer sent an
+      //   early response, discarding redirect head, or same-origin redirect transition
+      $transition = $this->verify($Request, $Source, $Connection, $streamId);
+      if ($transition !== null) {
+         return $transition;
+      }
+
+      if ($chunk !== null && is_string($chunk) === false) {
+         $this->terminate($Request, keepHead: false, status: 'Cancelled');
+         throw new UnexpectedValueException('HTTP client streamed request body must return null or string.');
+      }
+
+      // ?: Nothing yet — wait for peer data, window credit or write drain
+      //    without resetting the peer's idle deadline (zero upload progress)
+      if ($chunk === '') {
+         $Stream->sourceWaiting = true;
+         // ? Complete response already arrived with nothing queued to write or
+         //   deliver to `$Sink` — nobody will wake `$Source` again, conclude now
+         if ($Stream->Sink === null || ($Stream->chunks === [] && $Stream->inSink === false)) {
+            if (
+               $Session === null
+               && $Request->connectionState === 'answered'
+               && $Connection->output === ''
+               && $Connection->sending === false
+            ) {
+               $Request->Response->closeConnection = true;
+               $Stream->sourceEnded = true;
+               $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
+
+               return true;
+            }
+            if (
+               $Session !== null
+               && $H2Stream->ended
+               && $H2Stream->remaining === 0
+               && $H2Stream->uploading === false
+            ) {
+               $socketId = $Stream->socketId;
+               $Session->abandon($streamId, reset: true);
+               $this->flush($Session, $Connection);
+               $this->harvest($Session, $Connection, $socketId);
+               if (
+                  $Session->opened === 0
+                  && $Connection->output !== ''
+                  && $Connection->status === Connection::STATUS_ESTABLISHED
+                  && $Connection->sending === false
+               ) {
+                  $Connection->writing($Connection->Socket);
+               }
+               $this->promote();
+               $this->halt();
+
+               return true;
+            }
+         }
+         $this->arm($Request, resume: true);
+
+         return false;
+      }
+
+      // ?: End of body (`null`)
+      if ($chunk === null) {
+         if ($Stream->sourceDeclared !== null && $Stream->sourceSent !== $Stream->sourceDeclared) {
+            $this->terminate($Request, keepHead: false, status: 'Cancelled');
+            throw new UnexpectedValueException(
+               "HTTP client streamed request body ended after {$Stream->sourceSent} byte(s); declared Content-Length is {$Stream->sourceDeclared}."
+            );
+         }
+
+         $Stream->sourceEnded = true;
+         if ($Session !== null) {
+            $socketId = $Stream->socketId;
+            $Session->end($Stream->streamId, strlen($Connection->output));
+            $this->flush($Session, $Connection);
+            if ($Session->done !== []) {
+               $this->harvest($Session, $Connection, $socketId);
+               $this->flush($Session, $Connection);
+               $this->promote();
+               $this->halt();
+            }
+         }
+         else if ($Stream->sourceChunked) {
+            $Connection->output .= "0\r\n\r\n";
+            $this->Event->add($Connection->Socket, $this->Event::EVENT_WRITE, $Connection);
+         }
+         else if (
+            $Request->connectionState === 'answered'
+            && $Connection->output === ''
+            && $Connection->sending === false
+         ) {
+            $this->finalize($Request, $Connection, $Stream->socketId, (int) hrtime(true));
+
+            return true;
+         }
+         $this->arm($Request);
+
+         return true;
+      }
+
+      // @ Non-empty body chunk
+      $len = strlen($chunk);
+      if ($Stream->sourceDeclared !== null && $len > $Stream->sourceDeclared - $Stream->sourceSent) {
+         $this->terminate($Request, keepHead: false, status: 'Cancelled');
+         throw new UnexpectedValueException(
+            "HTTP client streamed request body exceeded declared Content-Length of {$Stream->sourceDeclared} byte(s)."
+         );
+      }
+      $Stream->sourceSent += $len;
+
+      if ($Session !== null) {
+         $Session->write($Stream->streamId, $chunk, false, strlen($Connection->output));
+         $this->flush($Session, $Connection);
+      }
+      else {
+         if ($Stream->sourceChunked) {
+            $hex = dechex($len);
+            $Connection->output .= "{$hex}\r\n{$chunk}\r\n";
+         }
+         else {
+            $Connection->output .= $chunk;
+         }
+         $this->Event->add($Connection->Socket, $this->Event::EVENT_WRITE, $Connection);
+      }
+      $this->arm($Request);
+
+      // :
+      return true;
+   }
+
+   /**
+    * Wake and immediately pump outbound `$Source` bytes for an active streaming
+    * request (imperative `send()` / `finish()` bridge).
+    *
+    * Clears `$Stream->sourceWaiting`, pulls newly available chunks into the
+    * transport while windows admit, performs a best-effort non-blocking write
+    * so frames hit the socket immediately, and wakes an adopted reactor.
+    *
+    * @param Response $Response The Response returned by `request()`.
+    *
+    * @return bool `true` when the request is active with an open `$Source`; `false` otherwise.
+    * @throws LogicException When re-entered from inside a streaming Receive or Send callback.
+    */
+   public function push (Response $Response): bool
+   {
+      if ($this->streaming > 0) {
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::push() from inside a streaming Receive or Send callback; use a separate client or resource.');
+      }
+
+      $Request = $this->Requests[$Response] ?? null;
+      if ($Request === null || $Request->completed || $Request->cancelled) {
+         return false;
+      }
+
+      $Stream = $Request->Stream;
+      if ($Stream === null || $Stream->Source === null || $Stream->sourceEnded || $Stream->discarding) {
+         return false;
+      }
+
+      $Stream->sourceWaiting = false;
+
+      // ? Still queued awaiting pool capacity: attempt immediate promotion
+      if ($Stream->socketId === 0) {
+         if ($this->Queue !== []) {
+            $this->promote();
+         }
+         if ($Stream->socketId === 0) { // @phpstan-ignore identical.alwaysTrue (promote() may attach a socket)
+            if ($this->owned === false) {
+               $this->wake();
+            }
+
+            return ! ($Request->completed || $Request->cancelled); // @phpstan-ignore booleanOr.leftAlwaysFalse, booleanOr.rightAlwaysFalse (promote() may fail or cancel $Request synchronously)
+         }
+      }
+
+      // @@ Pull newly available bytes until `$Source` yields `''`/`null`, stream ends, or send window fills
+      while ($this->supply($Request)) {
+         // continue pumping while `$Source` yields bytes and windows admit
+      }
+
+      // @ Best-effort immediate non-blocking write so imperative send()/finish()
+      //   delivers frames to the kernel socket right away
+      if ($Stream->socketId > 0) {
+         $Connection = $this->Connections->Connections[$Stream->socketId] ?? null;
+         if (
+            $Connection !== null
+            && $Connection->output !== ''
+            && $Connection->status === Connection::STATUS_ESTABLISHED
+            && $Connection->sending === false
+         ) {
+            $Connection->writing($Connection->Socket);
+         }
+      }
+
+      if ($this->owned === false) {
+         $this->wake();
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Acknowledge consumed HTTP/2 inbound stream bytes and unpause per-stream
+    * `$Sink` delivery after `$Sink` returned `0` (per-stream backpressure credit).
+    *
+    * Replenishes ONLY this stream's HTTP/2 receive window via `Session::acknowledge()`
+    * without affecting sibling multiplexed streams, flushes `WINDOW_UPDATE`
+    * promptly, and resumes delivery of any queued `$Stream->chunks`.
+    *
+    * @param Response $Response The Response returned by `request()`.
+    * @param int $bytes Consumed bytes to credit back to the HTTP/2 stream receive window (`0` = all deferred bytes, `> 0` = explicit byte count).
+    *
+    * @return bool `true` when the request is active and credited/resumed; `false` otherwise.
+    * @throws InvalidArgumentException When `$bytes` is negative.
+    * @throws LogicException When re-entered from inside a streaming Receive or Send callback.
+    */
+   public function credit (Response $Response, int $bytes = 0): bool
+   {
+      if ($bytes < 0) {
+         throw new InvalidArgumentException('Invalid credit byte count: expected a non-negative integer.');
+      }
+      if ($this->streaming > 0) {
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::credit() from inside a streaming Receive or Send callback; use a separate client or resource.');
+      }
+
+      $Request = $this->Requests[$Response] ?? null;
+      if ($Request === null || $Request->completed || $Request->cancelled) {
+         return false;
+      }
+
+      $Stream = $Request->Stream;
+      if ($Stream === null) {
+         return false;
+      }
+
+      $ack = $bytes === 0 ? $Stream->deferredAck : min($Stream->deferredAck, $bytes);
+      if ($ack > 0) {
+         $Stream->deferredAck -= $ack;
+
+         if ($Stream->streamId > 0 && $Stream->socketId > 0) {
+            $socketId = $Stream->socketId;
+            $Session = $this->Sessions[$socketId] ?? null;
+            $Connection = $this->Connections->Connections[$socketId] ?? null;
+            if ($Session !== null && $Connection !== null) {
+               if ($Session->acknowledge($Stream->streamId, $ack, strlen($Connection->output)) === false) {
+                  if ($Session->done !== []) {
+                     $done = $Session->done;
+                     $Session->done = [];
+                     foreach ($done as $doneStream => $record) {
+                        $DoneRequest = $this->pendingStreams[$socketId][$doneStream] ?? null;
+                        if ($DoneRequest === null) {
+                           continue;
+                        }
+                        unset($this->pendingStreams[$socketId][$doneStream]);
+                        if (($this->pendingStreams[$socketId] ?? []) === []) {
+                           unset($this->pendingStreams[$socketId]);
+                        }
+                        $this->conclude($DoneRequest, $record, $Session, $Connection);
+                     }
+                  }
+                  $this->flush($Session, $Connection);
+                  $Connection->close();
+
+                  return false;
+               }
+               $this->flush($Session, $Connection);
+
+               if (
+                  $Connection->output !== ''
+                  && $Connection->status === Connection::STATUS_ESTABLISHED
+                  && $Connection->sending === false
+               ) {
+                  $Connection->writing($Connection->Socket);
+               }
+            }
+         }
+      }
+
+      if ($Request->Response->protocol === 'HTTP/2' && $Stream->paused) {
+         $Stream->paused = false;
+         $this->arm($Request);
+      }
+
+      if ($Stream->chunks !== [] || $Stream->eofPending) {
+         $this->signal();
+      }
+
+      // :
+      return true;
+   }
+
+   /**
+    * Advance pending client I/O and streaming callbacks without resetting batch mode.
+    *
+    * Works in both standalone (`owned = true`) and adopted-reactor (`owned = false`,
+    * inside `HTTP_Server_CLI::defer()`) modes. Returns `true` immediately as soon as
+    * `$Until !== null && $Until() === true`, or `false` when no work remains pending
+    * or `$deadlineNs` (monotonic `hrtime(true)` nanoseconds) is reached.
+    *
+    * Unlike `drain()`, `step()` preserves `$this->batching` so callers managing
+    * multiplexed open streams can open, push, cancel and step streams incrementally.
+    *
+    * @param null|Closure():bool $Until Optional wake predicate evaluated on the caller stack/Fiber.
+    * @param null|int $deadlineNs Optional monotonic `hrtime(true)` deadline in nanoseconds.
+    *
+    * @return bool `true` when `$Until` became true; `false` when quiescent or deadline expired.
+    * @throws LogicException When re-entered from inside a streaming callback or called without a parking Fiber/bridge on an adopted reactor.
+    */
+   public function step (null|Closure $Until = null, null|int $deadlineNs = null): bool
+   {
+      if ($this->streaming > 0) {
+         throw new LogicException('Cannot re-enter HTTP_Client_CLI::step() from inside a streaming Receive or Send callback; use a separate client or resource.');
+      }
+
+      if ($Until !== null && $Until() === true) {
+         return true;
+      }
+
+      // ? A batch may have waited since its requests were dispatched
+      if ($this->batching && $this->pendingRequests !== []) {
+         $this->probe();
+      }
+
+      if ($this->pending() === false) {
+         return $Until !== null && $Until() === true;
+      }
+
+      $this->DialException = null;
+      $epoch = $this->streamingEpoch;
+      $wasStepping = ($this->flags & self::FLAG_STEPPING) !== 0;
+      $this->flags |= self::FLAG_STEPPING;
+
+      try {
+         // @ Adopted reactor: park the calling Fiber between readiness slices
+         if ($this->owned === false) {
+            return $this->parking($Until, $deadlineNs);
+         }
+
+         $deadlineTimer = 0;
+         if ($deadlineNs !== null) {
+            if ((int) hrtime(true) >= $deadlineNs) {
+               // @ Deliver already-queued streaming work once before reporting expiry
+               if ($this->service() && $Until !== null && $Until() === true) {
+                  return true;
+               }
+
+               return false;
+            }
+            $deadlineTimer = $this->Event->defer($deadlineNs, function (): void {
+               $this->signal();
+            });
+         }
+
+         try {
+            while ($this->pending()) {
+               if ($this->service()) {
+                  if ($Until !== null && $Until() === true) {
+                     return true;
+                  }
+                  continue;
+               }
+               if ($this->Queue !== []) {
+                  $queued = count($this->Queue);
+                  $this->promote();
+                  if ($this->DialException !== null) {
+                     break;
+                  }
+                  if ($Until !== null && $Until() === true) {
+                     return true;
+                  }
+                  if ($this->pending() === false) {
+                     break;
+                  }
+                  if (count($this->Queue) < $queued) {
+                     continue;
+                  }
+               }
+
+               if ($Until !== null && $Until() === true) {
+                  return true;
+               }
+               if ($deadlineNs !== null && (int) hrtime(true) >= $deadlineNs) {
+                  return false;
+               }
+
+               $this->Event->loop = true; // @phpstan-ignore-line (property on the Select/Poll impl)
+               if ($this->pending() === false) { // @phpstan-ignore identical.alwaysFalse (signal handler or timer may settle requests)
+                  $this->Event->loop = false; // @phpstan-ignore-line (property on the Select/Poll impl)
+                  break;
+               }
+               $this->flags |= self::FLAG_LOOPING;
+               try {
+                  $this->Event->loop();
+               }
+               finally {
+                  $this->flags &= ~self::FLAG_LOOPING;
+               }
+               if ($this->DialException !== null) {
+                  break;
+               }
+               if ($Until !== null && $Until() === true) {
+                  return true;
+               }
+            }
+
+            if ($this->DialException !== null) {
+               $Exception = $this->DialException;
+               $this->DialException = null;
+
+               throw $Exception;
+            }
+
+            if ($this->service() && $Until !== null && $Until() === true) {
+               return true;
+            }
+
+            $this->halt();
+
+            return $Until !== null && $Until() === true;
+         }
+         finally {
+            if ($deadlineTimer !== 0) {
+               $this->Event->cancel($deadlineTimer);
+            }
+         }
+      }
+      finally {
+         if ($this->streamingEpoch === $epoch) {
+            if ($wasStepping) {
+               $this->flags |= self::FLAG_STEPPING;
+            }
+            else {
+               $this->flags &= ~self::FLAG_STEPPING;
+            }
+         }
+      }
    }
 
    /**
@@ -5856,6 +6319,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                || $Request->Response->status === 'Invalid Response'
                || $Request->Response->status === 'Invalid Chunked Encoding'
                || $Request->Response->status === 'Request Header Fields Too Large'
+               || $Request->Response->status === 'HTTP/2 Required'
                || $Request->Response->status === 'Insecure Redirect'
                || $Request->Response->status === 'Redirect Failed'
                || $Request->Response->status === 'Redirect Refused'
@@ -6012,6 +6476,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     */
    protected function launch (null|object $Cargo = null)
    {
+      if (
+         $this->requireHTTP2
+         && $this->secure !== null
+         && $this->eventDriven === false
+         && ($this->secure['alpn_protocols'] ?? null) !== 'h2'
+      ) {
+         $this->secure['alpn_protocols'] = 'h2';
+      }
+
       $Guard = $this->Guard;
       if ($Guard === null) {
          return parent::launch($Cargo);
@@ -6275,12 +6748,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                return;
             }
-            $this->looping = true;
+            $this->flags |= self::FLAG_LOOPING;
             try {
                $this->Event->loop();
             }
             finally {
-               $this->looping = false;
+               $this->flags &= ~self::FLAG_LOOPING;
             }
             if ($this->DialException !== null) {
                $Exception = $this->DialException;
@@ -6319,12 +6792,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
                break;
             }
-            $this->looping = true;
+            $this->flags |= self::FLAG_LOOPING;
             try {
                $this->Event->loop();
             }
             finally {
-               $this->looping = false;
+               $this->flags &= ~self::FLAG_LOOPING;
             }
             if ($this->DialException !== null) {
                break;
@@ -6461,6 +6934,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
 
       $this->batching = false;
+      $this->flags &= ~self::FLAG_STEPPING;
       $this->wake();
    }
    /**
@@ -6482,7 +6956,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       $Notified = $this->Notified;
       $this->Notify = null;
       $this->Notified = null;
-      $this->woken = false;
+      $this->flags &= ~self::FLAG_WOKEN;
 
       if (is_resource($Notify)) {
          fclose($Notify);
@@ -6492,13 +6966,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
    }
    /**
-    * Park the calling Fiber until this client is quiescent (adopted reactor).
+    * Park the calling Fiber until this client is quiescent, `$Until` returns
+    * `true`, or `$deadlineNs` is reached (adopted reactor).
     *
     * Condition-first: every wake re-probes the live predicate — spurious wakes
     * are normal, and readiness, expiry and sibling wakeups are by design
     * indistinguishable (`Fiber::suspend()` always returns null).
+    *
+    * @param null|Closure():bool $Until Optional wake predicate (`step()`).
+    * @param null|int $deadlineNs Optional monotonic `hrtime(true)` deadline (`step()`).
+    *
+    * @return bool `true` when `$Until` became true; `false` otherwise.
     */
-   private function parking (): void
+   private function parking (null|Closure $Until = null, null|int $deadlineNs = null): bool
    {
       // ? The bridge and a current Fiber are the parking prerequisites
       if ($this->Wait === null) {
@@ -6509,6 +6989,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       }
       if ($this->Notify !== null) {
          throw new LogicException('A drain episode is already parked on this client.');
+      }
+
+      $Wait = $this->Wait;
+
+      // ? Fast-path: already-queued streaming chunks may satisfy `$Until` or settle
+      //   without allocating an episode notifier socketpair
+      if ($this->service()) {
+         if ($Until !== null && $Until() === true) {
+            return true;
+         }
+         if ($this->pending() === false) {
+            return false;
+         }
       }
 
       // ! Episode notifier — the Fiber waits on the read end; every reactor-
@@ -6522,13 +7015,19 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       stream_set_blocking($Notified, false);
       $this->Notify = $Notify;
       $this->Notified = $Notified;
-      $this->woken = false;
-      $Wait = $this->Wait;
+      $this->flags &= ~self::FLAG_WOKEN;
 
       $Readiness = Readiness::read($Notify, microtime(true));
+      $deadlineTimer = 0;
+
+      if ($deadlineNs !== null && (int) hrtime(true) < $deadlineNs) {
+         $deadlineTimer = $this->Event->defer($deadlineNs, function (): void {
+            $this->wake();
+         });
+      }
 
       try {
-         // @@ Park until quiescent
+         // @@ Park until quiescent, predicate matched, or deadline expired
          $stalled = 0;
          $starving = false;
          while ($this->pending()) {
@@ -6537,6 +7036,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             if ($this->service()) {
                $starving = false;
                $stalled = 0;
+               if ($Until !== null && $Until() === true) {
+                  return true;
+               }
                continue;
             }
 
@@ -6544,6 +7046,9 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             //   stack code enqueues instead of dialing (BG-13)
             $queued = count($this->Queue);
             $this->promote();
+            if ($Until !== null && $Until() === true) {
+               return true;
+            }
             if ($this->pending() === false) {
                break;
             }
@@ -6553,13 +7058,18 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
                continue;
             }
 
+            if ($deadlineNs !== null && (int) hrtime(true) >= $deadlineNs) {
+               return false;
+            }
+
             // ? Capacity starvation: a whole silent deadline elapsed and even
             //   a fresh promote() pass could not pair the queue with capacity
             //   while nothing is in flight or armed — fail the queue loud.
             //   Only a request without a timer needs it: limit() gave the others
             //   their response window, which ends the wait by its own name
             if (
-               $starving
+               $deadlineNs === null
+               && $starving
                && $this->pendingRequests === []
                && $this->pendingStreams === []
                && $this->Retries === []
@@ -6577,7 +7087,12 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
 
             // ! Parked waits always carry a finite deadline; the per-request
             //   windows are enforced by watch() timers on the host reactor
-            $deadline = microtime(true) + max(1.0, (float) $this->connectTimeout);
+            $waitSpan = max(1.0, (float) $this->connectTimeout);
+            if ($deadlineNs !== null) {
+               $remainingSec = max(0.001, ($deadlineNs - (int) hrtime(true)) / 1_000_000_000);
+               $waitSpan = min($waitSpan, $remainingSec);
+            }
+            $deadline = microtime(true) + $waitSpan;
             $before = hrtime(true);
             try {
                $Wait($Readiness->renew($deadline));
@@ -6603,11 +7118,15 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             while (($bytes = @fread($Notify, 8192)) !== '' && $bytes !== false) {
                $drained = true;
             }
-            $this->woken = false;
+            $this->flags &= ~self::FLAG_WOKEN;
+
+            if ($Until !== null && $Until() === true) {
+               return true;
+            }
 
             // ? Non-suspending-wait tripwire: a cancelled deferral makes the
             //   bridge return instantly forever — fail loud, never hot-spin
-            if ($waited < 100_000 && $drained === false) {
+            if ($waited < 100_000 && $drained === false && ($deadlineNs === null || (int) hrtime(true) < $deadlineNs)) {
                if (++$stalled >= 8) {
                   $this->Logger->log(
                      warning: 'Parked drain aborted: the wait bridge stopped suspending.@\\;'
@@ -6623,17 +7142,26 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             // ! Starvation candidate: the full deadline elapsed with no wake —
             //   judged only at the TOP of the next iteration, after promote()
             //   had a fresh chance to pair the queue with released capacity
-            $starving = ($drained === false && microtime(true) >= $deadline);
+            $starving = ($deadlineNs === null && $drained === false && microtime(true) >= $deadline);
          }
+
+         if ($this->service() && $Until !== null && $Until() === true) {
+            return true;
+         }
+
+         return $Until !== null && $Until() === true;
       }
       finally {
+         if ($deadlineTimer !== 0) {
+            $this->Event->cancel($deadlineTimer);
+         }
          // ? Only this episode's handles: an evicted Fiber unwinds here on
          //   collection, possibly after unpark() retired the pair and a later
          //   context parked a new one on this client
          if ($this->Notify === $Notify) {
             $this->Notify = null;
             $this->Notified = null;
-            $this->woken = false;
+            $this->flags &= ~self::FLAG_WOKEN;
          }
          if (is_resource($Notify)) {
             fclose($Notify);
@@ -6688,7 +7216,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
     *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
-    * @param array<string,string> $headers Additional headers.
+    * @param array<string,string|array<int,string>> $headers Additional headers.
     * @param mixed $body Request body (`string`, `array` for JSON, `Generator` for streamed upload, or `null`).
     * @param null|string $key Optional named streaming handler key registered via `on(Request\Events::*, ..., key: $key)`.
     *
@@ -6700,7 +7228,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
-      mixed $body = null,
+      #[SensitiveParameter] mixed $body = null,
       null|string $key = null
    ): self|Response
    {
@@ -6775,7 +7303,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          if ($origin === $this->origin) {
             $Cached->origin = $origin;
             $this->nextRequest = $Cached;
-            $this->fresh = true;
+            $this->flags |= self::FLAG_FRESH;
          }
          return $this;
       }
@@ -6828,7 +7356,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
          // ? Not for the origin configured meanwhile
          if ($origin === $this->origin) {
             $this->nextRequest = $Request;
-            $this->fresh = true;
+            $this->flags |= self::FLAG_FRESH;
             // ? With headers or a body, it is not what a later call without them asks for
             $this->cachedRequest = $headers === [] && $body === null ? $Request : null;
          }
@@ -6847,6 +7375,27 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       if ($effectiveIdle !== null) {
          $Request->Stream->idleTracked = true;
          $this->idleTracked++;
+      }
+
+      // ? Strict HTTP/2 enforcement: refuse cleartext without h2c or TLS with HTTP/2 disabled
+      if (
+         $this->requireHTTP2
+         && (
+            ($this->secure === null && $this->enableHTTP2 !== true)
+            || ($this->secure !== null && $this->enableHTTP2 === false)
+         )
+      ) {
+         $Request->Response->code = 0;
+         $Request->Response->status = 'HTTP/2 Required';
+         $Request->completed = true;
+         $Request->connectionState = 'idle';
+         $this->unwatch($Request);
+         $this->detach($Request);
+         if ($Request->Stream !== null) {
+            $Request->Stream->sourceEnded = true;
+         }
+
+         return $Request->Response;
       }
 
       // ? A redirect hop of another call holds the client at its target: not an origin of this
@@ -6932,13 +7481,13 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
             $this->Queue[] = $Request;
             // ! Queued requests are not dispatched yet: only the caller's absolute
             //   deadlines bound their wait for capacity, unless nothing is in flight
-            $this->watch($Request, queued: $this->starved === false);
+            $this->watch($Request, queued: ($this->flags & self::FLAG_STARVED) === 0);
             // ? Emptied by a signal handler since it was found full: no release will promote it
             if ($this->Pool->created < $this->Pool->max) {
                $this->promote();
             }
             // ? Asked here too: with a request in flight, a batch does not pay for the call
-            if ($this->starved || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
+            if (($this->flags & self::FLAG_STARVED) !== 0 || ($this->pendingRequests === [] && $this->pendingStreams === [])) {
                $this->limit();
             }
          }
@@ -6960,7 +7509,7 @@ class HTTP_Client_CLI extends TCP_Client_CLI implements HTTP
       if ($this->batching) {
          // ? Requests of an earlier batch wait with their windows open, and this one is in
          //   flight now. Without a batch, the drain below does it
-         if ($this->starved) {
+         if (($this->flags & self::FLAG_STARVED) !== 0) {
             $this->limit();
          }
 

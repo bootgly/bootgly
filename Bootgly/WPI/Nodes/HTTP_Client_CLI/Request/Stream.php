@@ -61,8 +61,10 @@ final class Stream
    public bool $delivered = false;
    /** Whether this response leg's body is being discarded (followed 3xx or `retryOn` status). */
    public bool $discarding = false;
-   /** Whether HTTP/1.1 `EVENT_READ` is paused above the high watermark. */
+   /** Whether HTTP/1.1 `EVENT_READ` is paused above high watermark, or HTTP/2 per-stream `$Sink` delivery & window replenishment is paused (`return 0`). */
    public bool $paused = false;
+   /** HTTP/2 inbound bytes accepted by `$Sink` with deferred stream `WINDOW_UPDATE` (`credit()`). */
+   public int $deferredAck = 0;
    /** Whether the wire response reached EOF and is awaiting remaining `$chunks` delivery. */
    public bool $eofPending = false;
    /** Whether `$Sink` is currently executing (possibly suspended on an embedded Fiber) for this request. */
@@ -106,7 +108,7 @@ final class Stream
     *
     * @var array<string,string|array<int,string>>
     */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    public array $pendingTrailers = [];
    /**
     * Redirect target already decided at the response head so `redirect()` never
@@ -148,6 +150,7 @@ final class Stream
       $this->undelivered = 0;
       $this->discarding = false;
       $this->paused = false;
+      $this->deferredAck = 0;
       $this->eofPending = false;
       $this->inSink = false;
       $this->headed = false;

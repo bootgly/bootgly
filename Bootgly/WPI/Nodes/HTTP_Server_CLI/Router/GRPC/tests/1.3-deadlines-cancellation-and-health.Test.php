@@ -56,22 +56,49 @@ return new Test(
          $sumFrame,
          extraHeaders: [['grpc-timeout', '0n']],
       );
+      // 1-arg `$fastUnary` sync handler exceeding `grpc-timeout` -> DEADLINE_EXCEEDED (4), within timeout -> OK (0)
+      $FastSlowReq = new EchoRequest;
+      $FastSlowReq->text = 'sync';
+      $FastSlowReq->delay = 45;
+      $rFastExpired = Harness::call(
+         $T0,
+         5,
+         '/benchmark.BenchmarkService/FastSlowUnary',
+         Wire::pack(Protobuf::encode($FastSlowReq)),
+         extraHeaders: [['grpc-timeout', '15m']],
+      );
+      $FastOkReq = new EchoRequest;
+      $FastOkReq->text = 'sync-ok';
+      $FastOkReq->delay = 0;
+      $rFastOk = Harness::call(
+         $T0,
+         7,
+         '/benchmark.BenchmarkService/FastSlowUnary',
+         Wire::pack(Protobuf::encode($FastOkReq)),
+         extraHeaders: [['grpc-timeout', '2S']],
+      );
       $T0->close();
 
       yield new Assertion(
-         description: 'Invalid grpc-timeout returns Trailers-Only INVALID_ARGUMENT (3) and 0n returns immediate DEADLINE_EXCEEDED (4)'
+         description: 'Invalid grpc-timeout returns INVALID_ARGUMENT (3), 0n & expired 1-arg fastUnary return DEADLINE_EXCEEDED (4), and in-budget fastUnary returns OK (0)'
       )
          ->expect([
             $rBadTimeout['headerFrames'],
             $rBadTimeout['headers']['grpc-status'] ?? '',
             $rZeroTimeout['headerFrames'],
             $rZeroTimeout['headers']['grpc-status'] ?? '',
+            $rFastExpired['headerFrames'],
+            $rFastExpired['headers']['grpc-status'] ?? '',
+            $rFastOk['trailers']['grpc-status'] ?? '',
          ])
          ->to->be([
             1,
             '3',
             1,
             '4',
+            1,
+            '4',
+            '0',
          ])
          ->assert();
 

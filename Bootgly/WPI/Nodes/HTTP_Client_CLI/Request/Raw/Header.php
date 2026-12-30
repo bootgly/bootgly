@@ -59,7 +59,7 @@ class Header
 
    // * Data
    /** @var array<string,string|array<int,string>> */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    public array $fields;
    #[Secret]
    public string $raw;
@@ -76,7 +76,7 @@ class Header
     *
     * @var array<string,string|array<int,string>>
     */
-   #[Secret(HTTP::SECRET_HEADERS)]
+   #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    private array $snapshot;
 
 
@@ -124,6 +124,97 @@ class Header
 
       $this->fields[$name] = $value;
       $this->keys[$lower] = $name;
+      $this->snapshot = $this->fields;
+      $this->built = false;
+   }
+
+   /**
+    * Validate and apply a bulk header map atomically in one pass (supports
+    * both single string values and non-empty lists of strings).
+    *
+    * @param array<string,string|array<int,string>> $headers
+    *
+    * @return void
+    *
+    * @throws InvalidArgumentException When any header name, value, or list is invalid.
+    */
+   public function apply (#[SensitiveParameter] array $headers): void
+   {
+      if ($headers === []) {
+         return;
+      }
+
+      $direct = static::class === self::class;
+
+      // ? Pass 1: validate every entry once before mutating `$this`
+      if ($direct) {
+         foreach ($headers as $name => $value) {
+            if ($name === '' || strspn($name, self::TCHAR) !== strlen($name)) {
+               throw new InvalidArgumentException("Invalid header name: {$name}");
+            }
+            if (is_string($value)) {
+               if (strcspn($value, self::CTL) !== strlen($value)) {
+                  throw new InvalidArgumentException('Invalid header value: contains CR/LF or control character');
+               }
+               continue;
+            }
+            if (is_array($value) === false || $value === []) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (runtime validation for untyped callers)
+               throw new InvalidArgumentException("Invalid header value for '{$name}': expected string or non-empty list of strings.");
+            }
+            foreach ($value as $item) {
+               if (is_string($item) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (runtime validation for untyped callers)
+                  throw new InvalidArgumentException("Invalid header value for '{$name}': expected string or non-empty list of strings.");
+               }
+               if (strcspn($item, self::CTL) !== strlen($item)) {
+                  throw new InvalidArgumentException('Invalid header value: contains CR/LF or control character');
+               }
+            }
+         }
+      }
+      else {
+         foreach ($headers as $name => $value) {
+            if (is_string($value)) {
+               $this->validate($name, $value);
+               continue;
+            }
+            if (is_array($value) === false || $value === []) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (runtime validation for untyped callers)
+               throw new InvalidArgumentException("Invalid header value for '{$name}': expected string or non-empty list of strings.");
+            }
+            foreach ($value as $item) {
+               if (is_string($item) === false) { // @phpstan-ignore function.alreadyNarrowedType, identical.alwaysFalse (runtime validation for untyped callers)
+                  throw new InvalidArgumentException("Invalid header value for '{$name}': expected string or non-empty list of strings.");
+               }
+               $this->validate($name, $item);
+            }
+         }
+      }
+
+      // @ Pass 2: reconcile once and commit directly with a single CoW snapshot update
+      if ($this->fields !== $this->snapshot) {
+         $this->reconcile();
+      }
+      $this->snapshot = [];
+
+      foreach ($headers as $name => $value) {
+         $lower = strtolower($name);
+         $existing = $this->keys[$lower] ?? null;
+         if ($existing !== null && $existing !== $name) {
+            unset($this->fields[$existing]);
+         }
+
+         if (is_array($value)) {
+            $list = [];
+            foreach ($value as $item) {
+               $list[] = $item;
+            }
+            $this->fields[$name] = isset($list[1]) ? $list : $list[0];
+         }
+         else {
+            $this->fields[$name] = $value;
+         }
+         $this->keys[$lower] = $name;
+      }
+
       $this->snapshot = $this->fields;
       $this->built = false;
    }
@@ -285,6 +376,29 @@ class Header
       $this->built = true;
 
       return $raw;
+   }
+
+   /**
+    * Validate header name and value against HTTP grammar (RFC 9110).
+    *
+    * @param string $name
+    * @param string $value
+    *
+    * @return void
+    *
+    * @throws InvalidArgumentException If name or value is invalid.
+    */
+   public static function check (string $name, #[SensitiveParameter] string $value): void
+   {
+      // @ RFC 9110: token = 1*tchar
+      if ($name === '' || strspn($name, self::TCHAR) !== strlen($name)) {
+         throw new InvalidArgumentException("Invalid header name: {$name}");
+      }
+
+      // @ RFC 9110: field-value must not contain CR, LF, NUL or C0/DEL CTLs (HTAB allowed)
+      if (strcspn($value, self::CTL) !== strlen($value)) {
+         throw new InvalidArgumentException('Invalid header value: contains CR/LF or control character');
+      }
    }
 
    /**

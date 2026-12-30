@@ -261,7 +261,7 @@ class HTTP extends Resource implements Scheduling
     *
     * @param string $method HTTP method.
     * @param string $URI Request URI.
-    * @param array<string,string> $headers Additional headers.
+    * @param array<string,string|array<int,string>> $headers Additional headers.
     * @param mixed $body Request body (`string`, `array` for JSON, `Generator` for streamed upload, or `null`).
     * @param null|string $key Optional named streaming handler key registered via `on()`.
     *
@@ -273,7 +273,7 @@ class HTTP extends Resource implements Scheduling
       string $method = 'GET',
       string $URI = '/',
       #[SensitiveParameter] array $headers = [],
-      mixed $body = null,
+      #[SensitiveParameter] mixed $body = null,
       null|string $key = null
    ): Response
    {
@@ -360,6 +360,82 @@ class HTTP extends Resource implements Scheduling
       }
 
       return $this;
+   }
+
+   /**
+    * Advance pending upstream I/O and streaming callbacks without leaving batch mode.
+    *
+    * @param null|Closure():bool $Until Optional wake predicate evaluated on the deferred Fiber.
+    * @param null|int $deadlineNs Optional monotonic `hrtime(true)` deadline in nanoseconds.
+    *
+    * @return bool `true` when `$Until` became true; `false` when quiescent or deadline expired.
+    * @throws LogicException When called outside a live deferred context, re-entered from a streaming callback, or while another context owns this resource.
+    */
+   public function step (null|Closure $Until = null, null|int $deadlineNs = null): bool
+   {
+      $this->own();
+
+      try {
+         return $this->Client->step($Until, $deadlineNs);
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->dispose();
+         }
+
+         throw $Throwable;
+      }
+   }
+
+   /**
+    * Wake and immediately pump outbound `$Source` bytes for an active streaming request.
+    *
+    * @param Response $Response The Response returned by `request()`.
+    *
+    * @return bool `true` when the request is active with an open `$Source`; `false` otherwise.
+    * @throws LogicException When called outside a live deferred context, re-entered from a streaming callback, or while another context owns this resource.
+    */
+   public function push (Response $Response): bool
+   {
+      $this->own();
+
+      try {
+         return $this->Client->push($Response);
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->dispose();
+         }
+
+         throw $Throwable;
+      }
+   }
+
+   /**
+    * Acknowledge consumed HTTP/2 inbound stream bytes and unpause per-stream
+    * `$Sink` delivery after `$Sink` returned `0` (backpressure credit).
+    *
+    * @param Response $Response The Response returned by `request()`.
+    * @param int $bytes Consumed bytes to credit back to the HTTP/2 stream receive window (`0` = all deferred bytes, `> 0` = explicit byte count).
+    *
+    * @return bool `true` when the request is active and credited/resumed; `false` otherwise.
+    * @throws InvalidArgumentException When `$bytes` is negative.
+    * @throws LogicException When called outside a live deferred context, re-entered from a streaming callback, or while another context owns this resource.
+    */
+   public function credit (Response $Response, int $bytes = 0): bool
+   {
+      $this->own();
+
+      try {
+         return $this->Client->credit($Response, $bytes);
+      }
+      catch (Throwable $Throwable) {
+         if ($Throwable instanceof Eviction) {
+            $this->Client->dispose();
+         }
+
+         throw $Throwable;
+      }
    }
 
    /**

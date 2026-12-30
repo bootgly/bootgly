@@ -430,20 +430,55 @@ final class GRPC
       }
 
       // @ 5. Ultra-hot zero-Fiber 1-arg uncompressed buffered Unary fast path (HttpArena D6)
+      //      Handles both untimed calls and inline `grpc-timeout` checks without Fiber overhead.
       $path = $Request->URI;
       if (
          $requestEncoding === null
          && $this->compress === false
-         && isSet($headers['grpc-timeout']) === false
          && isSet($this->fastUnary[$path])
          && ($Request->Body->streaming === false || $Request->Body->streamed === false)
       ) {
+         $fastDeadline = null;
+         if (isSet($headers['grpc-timeout'])) {
+            $rawTimeout = $headers['grpc-timeout'];
+            if (is_string($rawTimeout) === false) {
+               return $this->fail(
+                  $Response,
+                  new Status(Codes::InvalidArgument, 'Invalid grpc-timeout header.')
+               );
+            }
+
+            $timeout = Timeout::parse($rawTimeout);
+            if ($timeout === null) {
+               return $this->fail(
+                  $Response,
+                  new Status(Codes::InvalidArgument, 'Invalid grpc-timeout header.')
+               );
+            }
+            if ($timeout <= 0) {
+               return $this->fail(
+                  $Response,
+                  new Status(Codes::DeadlineExceeded, 'Deadline exceeded.')
+               );
+            }
+
+            $now = (int) hrtime(true);
+            $fastDeadline = $timeout >= PHP_INT_MAX - $now ? PHP_INT_MAX : $now + $timeout;
+         }
+
          [$reqClass, $resClass, $Handler, $maxReceive, $maxSend] = $this->fastUnary[$path];
 
          try {
             $payload = Wire::unpack($Request->Body->raw, $maxReceive, null);
             $RequestMessage = ProtobufWire::decode($payload, $reqClass, $maxReceive);
             $ResponseMessage = $Handler($RequestMessage);
+
+            if ($fastDeadline !== null && $fastDeadline < PHP_INT_MAX && (int) hrtime(true) >= $fastDeadline) {
+               return $this->fail(
+                  $Response,
+                  new Status(Codes::DeadlineExceeded, 'Deadline exceeded.')
+               );
+            }
 
             if (
                is_object($ResponseMessage) === false
