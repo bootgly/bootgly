@@ -33,8 +33,9 @@ use Bootgly\ABI\Resources\Cache\Config;
 /**
  * Cache driver contract.
  *
- * Concrete drivers (File, APCu, Shared-memory, Redis) implement one blocking
- * backend each. Keys arriving here are already namespaced by the Cache facade.
+ * Concrete drivers (APCu, Database, File, Memory, Redis, Shared-memory)
+ * implement one blocking backend each. Keys arriving here are already
+ * namespaced by the Cache facade.
  */
 abstract class Driver
 {
@@ -224,7 +225,7 @@ abstract class Driver
     * raising or handing back a half-built object.
     *
     * **When it runs differs by driver, and the difference is the guarantee.**
-    * `File`, `Redis` and `Shared` hand this method the stored bytes, so nothing
+    * `Database`, `File`, `Redis` and `Shared` hand this method the stored bytes, so nothing
     * is built until the allow-list has decided. `APCu` cannot: `apcu_fetch()`
     * deserializes inside the extension, which takes no options, so a record
     * planted as a live value has already been reconstructed by the time this

@@ -31,5 +31,7 @@ return new Suite(
       '3.4-postgresql_encoder_arrays',
       // # 1.6.0: MySQL/MariaDB partial-zero dates/datetimes stay raw strings across text and binary protocols
       '3.5-mysql_partial_zero_dates',
+      // # 1.7.0: Database cache driver live 3-engine contract, binary safety, multi-process races & fork-safety
+      '3.6-cache-database-live',
    ]
 );

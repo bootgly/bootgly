@@ -39,9 +39,49 @@ return new Test(
       $directory = Temporaries::reserve('cache-ttl-contract');
       $configs = [
          'memory' => ['driver' => 'memory'],
-         'file' => ['driver' => 'file', 'path' => $directory],
+         'file' => ['driver' => 'file', 'path' => "{$directory}/file"],
          'shared' => ['driver' => 'shared', 'segment' => random_int(10_000_000, 2_000_000_000)],
       ];
+      $SQLite = null;
+      if (extension_loaded('sqlite3')) {
+         $SQLite = new SQLite3(':memory:');
+         $SQLite->enableExceptions(true);
+         $SQLite->exec(
+            'CREATE TABLE "bootgly_cache" ('
+            . '"key_hash" TEXT NOT NULL PRIMARY KEY,'
+            . '"prefix" TEXT NOT NULL,'
+            . '"payload" TEXT NOT NULL,'
+            . '"tags" TEXT NOT NULL,'
+            . '"expires_at" INTEGER NOT NULL,'
+            . '"updated_at" INTEGER NOT NULL'
+            . ')'
+         );
+         $sqliteRunner = static function (string $SQL, array $parameters = []) use ($SQLite): array {
+            $Statement = $SQLite->prepare($SQL);
+            foreach ($parameters as $index => $parameter) {
+               $Statement->bindValue($index + 1, $parameter, is_int($parameter) ? SQLITE3_INTEGER : SQLITE3_TEXT);
+            }
+            $Result = $Statement->execute();
+            $rows = [];
+            if ($Result->numColumns() > 0) {
+               while (($row = $Result->fetchArray(SQLITE3_ASSOC)) !== false) {
+                  $rows[] = $row;
+               }
+            }
+            $Result->finalize();
+            $Statement->close();
+
+            return ['rows' => $rows, 'affected' => $SQLite->changes()];
+         };
+         $configs['database'] = [
+            'driver' => 'database',
+            'dialect' => 'sqlite',
+            'runner' => $sqliteRunner,
+         ];
+      }
+      else {
+         yield (new Assertion(description: 'database: not run here (ext-sqlite3)'))->skip();
+      }
       if (extension_loaded('apcu') && apcu_enabled()) {
          $configs['apcu'] = ['driver' => 'apcu'];
       }
@@ -178,6 +218,7 @@ return new Test(
       }
       finally {
          // ! Release
+         $SQLite?->close();
          remove_recursively($directory);
       }
    }

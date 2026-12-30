@@ -86,5 +86,7 @@ return new Suite(
       '5.18-redis-stale-socket-reconnect',
       // # 1.6.0: Cache::__construct() accepts an injected Driver without registry lookup
       '5.19-custom-driver-injection',
+      // # 1.7.0: Database cache driver (Atomic, 3-dialect SQLite/MySQL/PostgreSQL, H-CACHE-3, fork-safe factory)
+      '8.1-database-driver',
    ]
 );

@@ -16,6 +16,8 @@ use function assert;
 use function debug_zval_dump;
 use function function_exists;
 use function implode;
+use function ini_get;
+use function ini_set;
 use function ob_get_clean;
 use function ob_start;
 use function posix_geteuid;
@@ -23,6 +25,7 @@ use function print_r;
 use function str_contains;
 use function var_dump;
 use Closure;
+use InvalidArgumentException;
 use ReflectionClass;
 use ReflectionMethod;
 
@@ -30,6 +33,7 @@ use Bootgly\ABI\Debugging\Data\Vars\Dumper;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Drivers\Database;
 use Bootgly\ABI\Resources\Cache\Drivers\Redis;
 use Bootgly\ACI\Tests\Suite\Test;
 
@@ -142,8 +146,92 @@ return new Test(
       }
       $names = implode(', ', array_keys($marked));
       yield assert(
-         assertion: array_keys($marked) === ['password'] && $misplaced === [],
-         description: "Cache\Config marks only the stored password (marked: [{$names}])"
+         assertion: array_keys($marked) === ['password', 'Runner'] && $misplaced === [],
+         description: "Cache\Config marks only the stored password and Runner (marked: [{$names}])"
+      );
+
+      // @ Database driver & Config::$Runner redact closures capturing credentials/DSNs in dumps and traces (R1-03)
+      $dbSecret = 'SYNTH-CACHE-DB-RUNNER-DSN-987654321';
+      $DirectRunner = static function (string $SQL, array $parameters = []) use ($dbSecret): array {
+         return $dbSecret !== '' ? ['rows' => [], 'affected' => 0] : ['rows' => [], 'affected' => 0];
+      };
+      $FactoryRunner = static function () use ($dbSecret): Closure {
+         return static function (string $SQL, array $parameters = []) use ($dbSecret): array {
+            return $dbSecret !== '' ? ['rows' => [], 'affected' => 0] : ['rows' => [], 'affected' => 0];
+         };
+      };
+
+      $DbDirectConfig = new Config(['driver' => 'database', 'dialect' => 'sqlite', 'runner' => $DirectRunner]);
+      $DbDirectCache = new Cache($DbDirectConfig);
+      $DbFactoryConfig = new Config(['driver' => 'database', 'dialect' => 'sqlite', 'runner' => $FactoryRunner]);
+      $DbFactoryCache = new Cache($DbFactoryConfig);
+      // Populate Database::$Runner via lazy factory call before dumping
+      $DbFactoryCache->fetch('k');
+
+      $DbHolders = [
+         'Config(direct)' => $DbDirectConfig,
+         'Cache(direct)' => $DbDirectCache,
+         'Database(direct)' => $DbDirectCache->Driver,
+         'Config(factory)' => $DbFactoryConfig,
+         'Cache(factory)' => $DbFactoryCache,
+         'Database(factory)' => $DbFactoryCache->Driver,
+      ];
+      $dbLeaks = [];
+      $dbMissingMask = [];
+      foreach ($DbHolders as $label => $Holder) {
+         foreach ($Channels as $channel => $Channel) {
+            $output = $Channel($Holder);
+            if (str_contains($output, $dbSecret)) {
+               $dbLeaks[] = "{$label} {$channel}";
+            }
+            if (str_contains($output, Secret::MASK) === false) {
+               $dbMissingMask[] = "{$label} {$channel}";
+            }
+         }
+      }
+
+      // Check exception stack trace from Database::__construct() with full trace args enabled
+      $prevIgnore = ini_get('zend.exception_ignore_args');
+      $prevMax = ini_get('zend.exception_string_param_max_len');
+      ini_set('zend.exception_ignore_args', '0');
+      ini_set('zend.exception_string_param_max_len', '1000000');
+      $traceLeaked = false;
+      try {
+         new Cache(['driver' => 'database', 'dialect' => 'oracle', 'runner' => $FactoryRunner]);
+      }
+      catch (InvalidArgumentException $Exception) {
+         $traceDump = print_r($Exception->getTrace(), true)
+            . $Exception->getTraceAsString()
+            . $Dumper->dump($Exception->getTrace());
+         $traceLeaked = str_contains($traceDump, $dbSecret);
+      }
+      finally {
+         if ($prevIgnore !== false) {
+            ini_set('zend.exception_ignore_args', $prevIgnore);
+         }
+         if ($prevMax !== false) {
+            ini_set('zend.exception_string_param_max_len', $prevMax);
+         }
+      }
+
+      $DbMethod = new ReflectionMethod(Database::class, '__debugInfo');
+      $dbMarked = [];
+      foreach ((new ReflectionClass(Database::class))->getProperties() as $Property) {
+         if ($Property->getAttributes(Secret::class) !== []) {
+            $dbMarked[] = $Property->name;
+         }
+      }
+
+      yield assert(
+         assertion: $dbLeaks === []
+            && $dbMissingMask === []
+            && $traceLeaked === false
+            && $DbDirectConfig->Runner === $DirectRunner
+            && $DbDirectCache->Driver instanceof Database
+            && $DbMethod->getFileName() === $Trait->getFileName()
+            && $dbMarked === ['Runner'],
+         description: 'Database driver and Config::$Runner mask captured credentials across all debug channels and constructor traces (leaks: '
+            . implode(', ', $dbLeaks) . ')'
       );
    }
 );

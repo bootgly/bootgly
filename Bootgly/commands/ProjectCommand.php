@@ -281,7 +281,7 @@ class ProjectCommand extends Command
       'Increase the verbosity of the command' => ['-v', '-vv', '-vvv'],
       'Show help information' => ['--help', '-h'],
       'Server mode — foreground, interactive or monitor; the scaffold maps them (start)' => ['-f', '-i', '-m'],
-      'Generate a built-in table migration: queues or sessions (migrate)' => ['--template=NAME'],
+      'Generate a built-in table migration: cache, queues or sessions (migrate)' => ['--template=NAME'],
       'Preview returned SQL without executing it (seed)' => ['--dry-run'],
       'Keep following new records — unrelated to `start -f` (logs)' => ['-f', '--follow'],
       'Log filters and output shape (logs)' => ['--instance=<id>', '--channel=<channel>', '--level=<level>', '--since=<time>', '--json'],
@@ -1445,7 +1445,7 @@ class ProjectCommand extends Command
                if (is_bool($options['template']) || trim((string) $options['template']) === '') {
                   $Alert = new Alert($Output);
                   $Alert->Type::Failure->set();
-                  $Alert->message = 'Option @#cyan:--template@; requires a template name (queues or sessions).@.;';
+                  $Alert->message = 'Option @#cyan:--template@; requires a template name (cache, queues or sessions).@.;';
                   $Alert->render();
 
                   return false;
@@ -1457,6 +1457,7 @@ class ProjectCommand extends Command
             $name = $arguments[2] ?? null;
             if (($name === null || $name === '') && $template !== null) {
                $name = match ($template) {
+                  'cache' => 'create_bootgly_cache_table',
                   'queues' => 'create_bootgly_jobs_table',
                   'sessions' => 'create_bootgly_sessions_table',
                   default => $template,

@@ -17,6 +17,7 @@ use Bootgly\ABI\Data\Registry;
 use Bootgly\ABI\Resources\Cache\Config;
 use Bootgly\ABI\Resources\Cache\Driver;
 use Bootgly\ABI\Resources\Cache\Drivers\APCu;
+use Bootgly\ABI\Resources\Cache\Drivers\Database;
 use Bootgly\ABI\Resources\Cache\Drivers\File;
 use Bootgly\ABI\Resources\Cache\Drivers\Memory;
 use Bootgly\ABI\Resources\Cache\Drivers\Redis;
@@ -52,6 +53,7 @@ class Drivers extends Registry
       // ! Built-in drivers
       $this->map = [
          'apcu' => APCu::class,
+         'database' => Database::class,
          'file' => File::class,
          'memory' => Memory::class,
          'redis' => Redis::class,

@@ -90,7 +90,8 @@ return new Test(
             $Migrations->create('create_foo', 'unknown');
          }
          catch (InvalidArgumentException $Exception) {
-            $badTemplate = str_contains($Exception->getMessage(), 'Unsupported migration template: unknown');
+            $badTemplate = str_contains($Exception->getMessage(), 'Unsupported migration template: unknown')
+               && str_contains($Exception->getMessage(), 'Expected one of: cache, queues, sessions.');
          }
 
          yield assert(
@@ -98,31 +99,38 @@ return new Test(
             description: 'Migrations::create() refuses unknown templates'
          );
 
-         // # 3. Built-in templates (`queues`, `sessions`) compile cleanly on PostgreSQL, MySQL and SQLite and carry no framework license
+         // # 3. Built-in templates (`cache`, `queues`, `sessions`) compile cleanly on PostgreSQL, MySQL and SQLite and carry no framework license
          $genDir = "{$dir}/generated";
          $DB = new SQL(['driver' => 'sqlite', 'database' => "{$dir}/app.sqlite"]);
          $Runner = new Runner($DB, $genDir, "{$dir}/migrations.lock");
+         $cacheFile = $Runner->create('create_bootgly_cache_table', 'cache');
          $queuesFile = $Runner->create('create_bootgly_jobs_table', 'queues');
          $sessionsFile = $Runner->create('create_bootgly_sessions_table', 'sessions');
 
+         $cacheCode = (string) file_get_contents($cacheFile);
          $queuesCode = (string) file_get_contents($queuesFile);
          $sessionsCode = (string) file_get_contents($sessionsFile);
-         $noLicense = str_contains($queuesCode, 'Licensed under MIT') === false
+         $noLicense = str_contains($cacheCode, 'Licensed under MIT') === false
+            && str_contains($queuesCode, 'Licensed under MIT') === false
             && str_contains($sessionsCode, 'Licensed under MIT') === false;
 
+         $CacheMig = $Runner->Migrations->load($cacheFile);
          $QueuesMig = $Runner->Migrations->load($queuesFile);
          $SessionsMig = $Runner->Migrations->load($sessionsFile);
 
          $compiledAll = true;
          foreach (['pgsql', 'mysql', 'sqlite'] as $driver) {
             $Schema = (new SQL(['driver' => $driver]))->structure();
+            $cUp = $CacheMig->up($Schema);
+            $cDown = $CacheMig->down($Schema);
             $qUp = $QueuesMig->up($Schema);
             $qDown = $QueuesMig->down($Schema);
             $sUp = $SessionsMig->up($Schema);
             $sDown = $SessionsMig->down($Schema);
 
             if (
-               $qUp === null || $qDown === null || $sUp === null || $sDown === null
+               $cUp === null || $cDown === null || $qUp === null || $qDown === null || $sUp === null || $sDown === null
+               || str_contains($cUp->SQL, 'bootgly_cache') === false
                || str_contains($qUp->SQL, 'bootgly_jobs') === false
                || str_contains($sUp->SQL, 'bootgly_sessions') === false
             ) {
@@ -131,20 +139,27 @@ return new Test(
          }
 
          yield assert(
-            assertion: is_file($queuesFile)
+            assertion: is_file($cacheFile)
+               && is_file($queuesFile)
                && is_file($sessionsFile)
+               && str_contains(basename($cacheFile), '_create_bootgly_cache_table.php')
                && str_contains(basename($queuesFile), '_create_bootgly_jobs_table.php')
                && str_contains(basename($sessionsFile), '_create_bootgly_sessions_table.php')
                && $noLicense === true
                && $compiledAll === true,
-            description: 'Generated queues and sessions migrations carry no framework license and compile on PostgreSQL, MySQL and SQLite'
+            description: 'Generated cache, queues and sessions migrations carry no framework license and compile on PostgreSQL, MySQL and SQLite'
          );
 
-         // # 4. Both generated migrations run up() and down(2) cleanly on live SQLite
+         // # 4. All three generated migrations run up() and down(3) cleanly on live SQLite
          $applied = $Runner->up();
          $StatusUp = $Runner->report();
 
-         // Verify both tables accept rows immediately after up()
+         // Verify all three tables accept rows immediately after up()
+         $Op0 = $DB->query(
+            'INSERT INTO "bootgly_cache" ("key_hash", "prefix", "payload", "tags", "expires_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?)',
+            [str_repeat('c', 64), 'app:', 'eA==', '', 1_700_003_600, 1_700_000_000]
+         );
+         $DB->Pool->wait($Op0);
          $Op1 = $DB->query(
             'INSERT INTO "bootgly_jobs" ("queue", "status", "payload", "attempts", "available_at", "created_at") VALUES (?, ?, ?, ?, ?, ?)',
             ['default', 'ready', 'eA==', 0, 1_700_000_000, 1_700_000_000]
@@ -156,17 +171,18 @@ return new Test(
          );
          $DB->Pool->wait($Op2);
 
-         $reverted = $Runner->down(2);
+         $reverted = $Runner->down(3);
          $StatusDown = $Runner->report();
 
          yield assert(
-            assertion: count($applied) === 2
-               && count($StatusUp['applied']) === 2
+            assertion: count($applied) === 3
+               && count($StatusUp['applied']) === 3
+               && $Op0->error === null
                && $Op1->error === null
                && $Op2->error === null
-               && count($reverted) === 2
+               && count($reverted) === 3
                && $StatusDown['applied'] === [],
-            description: 'Both generated queues and sessions migrations run up and down cleanly on SQLite'
+            description: 'All three generated cache, queues and sessions migrations run up and down cleanly on SQLite'
          );
       }
       finally {

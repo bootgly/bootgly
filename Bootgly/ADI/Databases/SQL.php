@@ -12,9 +12,12 @@ namespace Bootgly\ADI\Databases;
 
 
 use function count;
+use function getmypid;
 use function is_numeric;
 use function is_string;
 use function microtime;
+use function spl_object_id;
+use function str_contains;
 use function str_starts_with;
 use function trim;
 use BackedEnum;
@@ -76,6 +79,15 @@ class SQL extends Database implements Awaiting, Querying
    //   length of that call — what a nested call nests on.
    /** @var WeakMap<object,Transaction> */
    private WeakMap $Transactions;
+   /** Process that constructed this facade: a fork inherits its pool and must not reuse it. */
+   private int $PID;
+   /**
+    * Pinned SQL facades inherited across a fork: kept alive so a child never
+    * destroys or closes (or TLS-shuts down) its parent's live socket.
+    *
+    * @var array<int,self>
+    */
+   private static array $Inherited = [];
    // ...
 
 
@@ -94,6 +106,7 @@ class SQL extends Database implements Awaiting, Querying
       $this->Written = new WeakMap;
       $this->Transactions = new WeakMap;
       $this->Models = new Models;
+      $this->PID = (int) getmypid();
 
       $Dialects = new Dialects;
       $this->Dialect = $Dialects->fetch($Config->driver);
@@ -200,7 +213,8 @@ class SQL extends Database implements Awaiting, Querying
    }
 
    /**
-    * Build a primary-pinned statement runner for `ACI\Locks` and `ACI\Queues`.
+    * Build a primary-pinned, fork-safe statement runner for `ABI\Resources\Cache`,
+    * `ACI\Locks` and `ACI\Queues`.
     *
     * Returns `Closure(string $SQL, array<int,mixed> $parameters): array{rows: array<int,array<string,mixed>>, affected: int}`
     * that runs every statement against the primary (`reading: false`), never a
@@ -210,6 +224,11 @@ class SQL extends Database implements Awaiting, Querying
     * (reusing this facade directly for in-memory SQLite, whose database is
     * private to its connection).
     *
+    * Fork-safe: when invoked in a child PID after `pcntl_fork()`, parks the
+    * inherited facade without closing its parent's socket and opens a fresh
+    * primary connection for the child process (except for `:memory:` / empty
+    * SQLite, which cannot be reopened across processes).
+    *
     * @return Closure(string,array<int,mixed>):array{rows:array<int,array<string,mixed>>,affected:int}
     */
    public function pin (bool $dedicated = true): Closure
@@ -217,40 +236,47 @@ class SQL extends Database implements Awaiting, Querying
       $Config = $this->SQLConfig;
       $inMemorySQLite = $Config->driver === 'sqlite'
          && ($Config->database === ':memory:' || $Config->database === '');
+      $PID = (int) getmypid();
+      $inherited = $this->PID !== $PID;
 
-      if ($dedicated && $inMemorySQLite === false) {
-         $Target = new self([
-            'driver' => $Config->driver,
-            'host' => $Config->host,
-            'port' => $Config->port,
-            'database' => $Config->database,
-            'username' => $Config->username,
-            'password' => $Config->password,
-            'timeout' => $Config->timeout,
-            'secure' => $Config->secure,
-            'pool' => ['min' => 0, 'max' => 1],
-            'replicas' => [],
-            'migrations' => $Config->migrations,
-            'statements' => $Config->statements,
-            'routing' => $Config->routing,
-            'datetime' => $Config->datetime,
-            'parameters' => $Config->parameters,
-         ]);
+      if ($inMemorySQLite === false && ($dedicated || $inherited)) {
+         if ($inherited) {
+            self::$Inherited[spl_object_id($this)] = $this;
+         }
+         $Target = self::reopen($Config, $dedicated);
       }
       else {
          $Target = $this;
       }
 
       // :
-      return static function (string $SQL, array $parameters = []) use ($Target): array {
+      return static function (string $SQL, array $parameters = []) use (&$Target, &$PID, $Config, $dedicated, $inMemorySQLite): array {
+         $currentPID = (int) getmypid();
+         if ($currentPID !== $PID) {
+            if ($inMemorySQLite === false) {
+               self::$Inherited[spl_object_id($Target)] = $Target;
+               $Target = self::reopen($Config, $dedicated);
+            }
+            $PID = $currentPID;
+         }
+
          $Operation = $Target->query(new Query($SQL, $parameters, reading: false));
 
          try {
             $Target->await($Operation);
          }
          catch (RuntimeException $Exception) {
-            if ($Operation->code !== null && is_numeric($Operation->code)) {
-               throw new RuntimeException($Exception->getMessage(), (int) $Operation->code, $Exception);
+            if ($Operation->code !== null && $Operation->code !== '') {
+               if (is_numeric($Operation->code)) {
+                  throw new RuntimeException($Exception->getMessage(), (int) $Operation->code, $Exception);
+               }
+
+               $message = $Exception->getMessage();
+               if (str_contains($message, "SQLSTATE[{$Operation->code}]") === false) {
+                  $message = "SQLSTATE[{$Operation->code}]: {$message}";
+               }
+
+               throw new RuntimeException($message, 0, $Exception);
             }
 
             throw $Exception;
@@ -263,6 +289,30 @@ class SQL extends Database implements Awaiting, Querying
             'affected' => $Result !== null ? $Result->affected : 0,
          ];
       };
+   }
+
+   /**
+    * Open a fresh primary-only SQL facade from a prepared configuration.
+    */
+   private static function reopen (Config $Config, bool $dedicated): self
+   {
+      return new self([
+         'driver' => $Config->driver,
+         'host' => $Config->host,
+         'port' => $Config->port,
+         'database' => $Config->database,
+         'username' => $Config->username,
+         'password' => $Config->password,
+         'timeout' => $Config->timeout,
+         'secure' => $Config->secure,
+         'pool' => $dedicated ? ['min' => 0, 'max' => 1] : $Config->pool,
+         'replicas' => [],
+         'migrations' => $Config->migrations,
+         'statements' => $Config->statements,
+         'routing' => $Config->routing,
+         'datetime' => $Config->datetime,
+         'parameters' => $Config->parameters,
+      ]);
    }
 
    /**

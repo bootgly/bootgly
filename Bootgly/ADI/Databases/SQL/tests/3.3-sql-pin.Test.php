@@ -13,8 +13,16 @@ namespace Bootgly\ADI\Databases\SQL\Tests\Pin;
 
 use function assert;
 use function count;
+use function function_exists;
+use function pcntl_fork;
+use function pcntl_waitpid;
+use function pcntl_wexitstatus;
+use function pcntl_wifexited;
+use function spl_object_id;
+use function str_contains;
 use Closure;
 use ReflectionFunction;
+use ReflectionProperty;
 use RuntimeException;
 
 use function Bootgly\ABI\remove_recursively;
@@ -155,24 +163,172 @@ return new Test(
          }
 
          $Recorder->failCode = '40P01';
-         $Recorder->failMessage = 'deadlock detected';
+         $Recorder->failMessage = 'impasse detectada';
          $nonNumericThrew = false;
          $nonNumericCode = -1;
+         $nonNumericMsg = '';
          try {
             $Runner('SELECT 1');
          }
          catch (RuntimeException $Exception) {
             $nonNumericThrew = true;
             $nonNumericCode = $Exception->getCode();
+            $nonNumericMsg = $Exception->getMessage();
          }
 
          yield assert(
             assertion: $numericCode === 1213
                && $numericMsg === 'Deadlock found'
                && $nonNumericThrew === true
-               && $nonNumericCode === 0,
-            description: 'SQL::pin() preserves numeric Operation::$code on RuntimeException and keeps non-numeric error codes safe'
+               && $nonNumericCode === 0
+               && str_contains($nonNumericMsg, 'SQLSTATE[40P01]: impasse detectada'),
+            description: 'SQL::pin() preserves numeric Operation::$code on RuntimeException and prefixes non-numeric SQLSTATE codes into the message for locale-independent detection'
          );
+
+         // # 6. Fork-safety: pinned runners (created before OR inside the forked child, dedicated or shared) reopen safely and preserve pool config; :memory: stays reusable
+         if (function_exists('pcntl_fork') && function_exists('pcntl_waitpid')) {
+            $InheritedProp = new ReflectionProperty(SQL::class, 'Inherited');
+            $forkResults = [];
+
+            foreach ([true, false] as $dedicated) {
+               $label = $dedicated ? 'dedicated' : 'shared';
+               $ForkDB = new SQL([
+                  'driver' => 'sqlite',
+                  'database' => "{$dir}/fork-{$label}.sqlite",
+                  'timeout' => 5.0,
+                  'pool' => ['min' => 2, 'max' => 6],
+               ]);
+               $ForkRunner = $ForkDB->pin(dedicated: $dedicated);
+               $ForkRunner('CREATE TABLE fork_items (id INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL)');
+               $ForkRunner('INSERT INTO fork_items (origin) VALUES (?)', ['parent-before']);
+
+               $ParentTarget = $extractTarget($ForkRunner);
+               $parentTargetId = $ParentTarget instanceof SQL ? spl_object_id($ParentTarget) : 0;
+               $beforeInherited = count((array) $InheritedProp->getValue());
+               $expectedPool = $dedicated ? ['min' => 0, 'max' => 1] : ['min' => 2, 'max' => 6];
+
+               $pid = pcntl_fork();
+               if ($pid === 0) {
+                  $before = $ForkRunner('SELECT origin FROM fork_items ORDER BY id ASC');
+                  $ForkRunner('INSERT INTO fork_items (origin) VALUES (?)', ['child-row']);
+                  $ChildTarget = $extractTarget($ForkRunner);
+                  $afterInherited = count((array) $InheritedProp->getValue());
+
+                  $ok = $ChildTarget instanceof SQL
+                     && spl_object_id($ChildTarget) !== $parentTargetId
+                     && $ChildTarget->SQLConfig->replicas === []
+                     && $ChildTarget->SQLConfig->pool === $expectedPool
+                     && $afterInherited === $beforeInherited + 1
+                     && count($before['rows']) === 1
+                     && ($before['rows'][0]['origin'] ?? null) === 'parent-before';
+                  exit($ok ? 0 : 1);
+               }
+
+               if ($pid > 0) {
+                  $status = 0;
+                  pcntl_waitpid($pid, $status);
+                  $childOk = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
+                  $ForkRunner('INSERT INTO fork_items (origin) VALUES (?)', ['parent-after']);
+                  $all = $ForkRunner('SELECT origin FROM fork_items ORDER BY id ASC');
+                  $origins = [];
+                  foreach ($all['rows'] as $row) {
+                     $origins[] = $row['origin'] ?? '';
+                  }
+                  $StillParentTarget = $extractTarget($ForkRunner);
+                  $forkResults[$label] = $childOk
+                     && $StillParentTarget instanceof SQL
+                     && spl_object_id($StillParentTarget) === $parentTargetId
+                     && $origins === ['parent-before', 'child-row', 'parent-after'];
+               }
+               else {
+                  $forkResults[$label] = false;
+               }
+            }
+
+            // # 6b. R1-02: calling $DB->pin(dedicated: false) AFTER pcntl_fork() on a parent-warmed SQL facade
+            $LazyDB = new SQL([
+               'driver' => 'sqlite',
+               'database' => "{$dir}/fork-lazy.sqlite",
+               'timeout' => 5.0,
+               'pool' => ['min' => 2, 'max' => 6],
+            ]);
+            $ParentWarm = $LazyDB->pin(dedicated: false);
+            $ParentWarm('CREATE TABLE lazy_items (id INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL)');
+            $ParentWarm('INSERT INTO lazy_items (origin) VALUES (?)', ['parent-warm']);
+            $lazyParentId = spl_object_id($LazyDB);
+            $beforeLazyInherited = count((array) $InheritedProp->getValue());
+
+            $pid = pcntl_fork();
+            if ($pid === 0) {
+               // Pin lazily INSIDE the child on the parent-constructed $LazyDB
+               $ChildLazyRunner = $LazyDB->pin(dedicated: false);
+               $ChildLazyTarget = $extractTarget($ChildLazyRunner);
+               $ChildLazyRunner('INSERT INTO lazy_items (origin) VALUES (?)', ['child-lazy']);
+               $afterLazyInherited = count((array) $InheritedProp->getValue());
+               // Calling pin() a second time in the child must not duplicate $LazyDB in $Inherited
+               $LazyDB->pin(dedicated: false);
+               $afterSecondPinInherited = count((array) $InheritedProp->getValue());
+
+               $ok = $ChildLazyTarget instanceof SQL
+                  && spl_object_id($ChildLazyTarget) !== $lazyParentId
+                  && $ChildLazyTarget->SQLConfig->replicas === []
+                  && $ChildLazyTarget->SQLConfig->pool === ['min' => 2, 'max' => 6]
+                  && $afterLazyInherited === $beforeLazyInherited + 1
+                  && $afterSecondPinInherited === $afterLazyInherited;
+               exit($ok ? 0 : 1);
+            }
+            if ($pid > 0) {
+               $status = 0;
+               pcntl_waitpid($pid, $status);
+               $childLazyOk = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
+               $ParentWarm('INSERT INTO lazy_items (origin) VALUES (?)', ['parent-after-lazy']);
+               $rows = $ParentWarm('SELECT origin FROM lazy_items ORDER BY id ASC')['rows'];
+               $origins = [];
+               foreach ($rows as $row) {
+                  $origins[] = $row['origin'] ?? '';
+               }
+               $forkResults['post_fork_pin'] = $childLazyOk
+                  && $origins === ['parent-warm', 'child-lazy', 'parent-after-lazy'];
+            }
+            else {
+               $forkResults['post_fork_pin'] = false;
+            }
+
+            // # 6c. :memory: SQLite reuses the original facade across pcntl_fork() without reopening an empty DB
+            $MemForkDB = new SQL(['driver' => 'sqlite', 'database' => ':memory:']);
+            $MemForkRunner = $MemForkDB->pin(dedicated: true);
+            $MemForkRunner('CREATE TABLE mem_items (v TEXT NOT NULL)');
+            $MemForkRunner('INSERT INTO mem_items (v) VALUES (?)', ['in-mem']);
+            $memId = spl_object_id($MemForkDB);
+
+            $pid = pcntl_fork();
+            if ($pid === 0) {
+               $seen = $MemForkRunner('SELECT v FROM mem_items')['rows'];
+               $MemChildTarget = $extractTarget($MemForkRunner);
+               $ok = $MemChildTarget === $MemForkDB
+                  && spl_object_id($MemChildTarget) === $memId
+                  && ($seen[0]['v'] ?? null) === 'in-mem';
+               exit($ok ? 0 : 1);
+            }
+            if ($pid > 0) {
+               $status = 0;
+               pcntl_waitpid($pid, $status);
+               $forkResults['memory_reuse'] = pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0;
+            }
+            else {
+               $forkResults['memory_reuse'] = false;
+            }
+
+            yield assert(
+               assertion: $forkResults === [
+                  'dedicated' => true,
+                  'shared' => true,
+                  'post_fork_pin' => true,
+                  'memory_reuse' => true,
+               ],
+               description: 'SQL::pin() is fork-safe before and after pcntl_fork() (dedicated, shared with pool preservation, post-fork lazy pin without duplicate parking, and :memory: reuse)'
+            );
+         }
       }
       finally {
          remove_recursively($dir);

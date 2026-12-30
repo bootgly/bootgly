@@ -91,6 +91,8 @@ class Config
    public const float DEFAULT_TIMEOUT = 5.0;
    public const bool DEFAULT_SECURE = false;
    public const bool DEFAULT_PERSISTENT = false;
+   public const string DEFAULT_DIALECT = 'pgsql';
+   public const string DEFAULT_TABLE = 'bootgly_cache';
 
    /**
     * Every option `__construct()` accepts — anything else is refused by name.
@@ -113,6 +115,9 @@ class Config
       'timeout',
       'secure',
       'persistent',
+      'dialect',
+      'table',
+      'runner',
       'clock'
    ];
 
@@ -126,11 +131,12 @@ class Config
    /**
     * Classes the cache is allowed to reconstruct from a stored record.
     *
-    * The `File`, `Redis` and `Shared` drivers decode records through a fail-closed
-    * `unserialize()` allow-list: each permits its own record wrapper, and no
-    * other class is reconstructed unless it is named here — so a tampered store
-    * cannot run an object-injection gadget while a record is being read. An
-    * object cached without being declared reads back as a miss, at any depth.
+    * The `Database`, `File`, `Redis` and `Shared` drivers decode records through
+    * a fail-closed `unserialize()` allow-list: each permits its own record
+    * wrapper, and no other class is reconstructed unless it is named here — so a
+    * tampered store cannot run an object-injection gadget while a record is
+    * being read. An object cached without being declared reads back as a miss,
+    * at any depth.
     *
     * A class that still has the old `Serializable` form alone writes a body by
     * rules only it knows: whatever reads like the name of a class in there must be
@@ -141,9 +147,9 @@ class Config
     * what gets built. Only code that runs in the same SAPI can write there; do
     * not share an APCu pool with code you do not trust.
     *
-    * Name the enums you cache here as well. `Shared` answers a miss for a value
-    * that holds an enum not named; the other drivers still restore one whose
-    * class is already loaded, and never load one for a record.
+    * Name the enums you cache here as well. `Database` and `Shared` answer a
+    * miss for a value that holds an enum not named; the other drivers still
+    * restore one whose class is already loaded, and never load one for a record.
     *
     * @var array<int,string>
     */
@@ -199,6 +205,27 @@ class Config
     * Whether the Redis connection is persistent across requests/processes.
     */
    public private(set) bool $persistent;
+   /**
+    * SQL dialect used by the Database driver (`pgsql`, `mysql`, `sqlite`).
+    */
+   public private(set) string $dialect;
+   /**
+    * Table name used by the Database driver.
+    */
+   public private(set) string $table;
+   /**
+    * Query runner (or zero-arg per-process runner factory) used by the Database driver.
+    *
+    * Accepts either a canonical statement runner
+    * `Closure(string $SQL, array<int,mixed> $parameters): array{rows: array<int,array<string,mixed>>, affected: int}`
+    * (such as `SQL::pin()`), or a zero-argument per-process factory `Closure(): Closure`
+    * returning that statement runner. Masked in debug dumps so closures capturing
+    * credentials or DSNs never leak.
+    *
+    * @var null|Closure
+    */
+   #[Secret]
+   public private(set) null|Closure $Runner;
    /**
     * The clock every TTL is read from — the `clock` option (a `Clock`, such as
     * the test double `Bootgly\ACI\Tests\Doubles\Fake\Clock`), or the system
@@ -260,6 +287,12 @@ class Config
             "Invalid cache option 'TTL': expected whole, non-negative seconds."
          );
       }
+      // ? Invalid runner — refuse a non-Closure value rather than silently dropping it to null
+      if (array_key_exists('runner', $config) && $config['runner'] !== null && ($config['runner'] instanceof Closure) === false) {
+         throw new InvalidArgumentException(
+            "Invalid cache option 'runner': expected a Closure or null."
+         );
+      }
 
       // !
       $defaultPrefix = Context::qualify(self::DEFAULT_PREFIX);
@@ -278,6 +311,9 @@ class Config
       $timeout = $config['timeout'] ?? self::DEFAULT_TIMEOUT;
       $secure = $config['secure'] ?? self::DEFAULT_SECURE;
       $persistent = $config['persistent'] ?? self::DEFAULT_PERSISTENT;
+      $dialect = $config['dialect'] ?? self::DEFAULT_DIALECT;
+      $table = $config['table'] ?? self::DEFAULT_TABLE;
+      $Runner = $config['runner'] ?? null;
       $clock = $config['clock'] ?? null;
 
       // * Config
@@ -299,6 +335,9 @@ class Config
       $this->timeout = is_scalar($timeout) ? (float) $timeout : self::DEFAULT_TIMEOUT;
       $this->secure = is_bool($secure) ? $secure : self::DEFAULT_SECURE;
       $this->persistent = is_bool($persistent) ? $persistent : self::DEFAULT_PERSISTENT;
+      $this->dialect = is_scalar($dialect) ? (string) $dialect : self::DEFAULT_DIALECT;
+      $this->table = is_scalar($table) ? (string) $table : self::DEFAULT_TABLE;
+      $this->Runner = $Runner instanceof Closure ? $Runner : null;
       // ! The `clock` option: a Clock, or (deprecated since 1.1.0, removed in
       //   2.0.0) a closure returning a Unix timestamp, read through `Clock::adapt()`
       //   as `(int) $clock()` — the reading it always had

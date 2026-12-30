@@ -20,6 +20,7 @@ return new Test(
    test: function () {
       // ! Each option, a value that cannot be confused with its default
       $Clock = static fn (): int => 1_700_000_000;
+      $Runner = static fn (string $SQL, array $parameters = []): array => ['rows' => [], 'affected' => 0];
       $options = [
          'driver' => ['memory', 'memory'],
          'prefix' => ['p:', 'p:'],
@@ -36,16 +37,20 @@ return new Test(
          'timeout' => [7, 7.0],
          'secure' => [true, true],
          'persistent' => [true, true],
+         'dialect' => ['sqlite', 'sqlite'],
+         'table' => ['custom_cache', 'custom_cache'],
+         'runner' => [$Runner, $Runner],
          'clock' => [$Clock, $Clock]
       ];
 
-      // @@ The key fills the property of the same name — all 16, none by luck
+      // @@ The key fills the property of the same name — all 19, none by luck
       foreach ($options as $option => [$value, $expected]) {
          $Config = new Config([$option => $value]);
+         $property = $option === 'runner' ? 'Runner' : $option;
 
          yield assert(
-            assertion: $Config->{$option} === $expected,
-            description: "`{$option}` fills the property of the same name"
+            assertion: $Config->{$property} === $expected,
+            description: "`{$option}` fills the property `{$property}`"
          );
       }
 
@@ -117,6 +122,25 @@ return new Test(
       yield assert(
          assertion: new Config(['TTL' => '9223372036854775807'])->TTL === PHP_INT_MAX,
          description: 'the digit string of PHP_INT_MAX is still whole seconds an int can hold'
+      );
+
+      // @ Explicit null runner is allowed; non-Closure runner values are refused by name
+      $runnerRefusals = 0;
+      foreach (['strlen', ['stdClass', 'foo'], 123, true] as $badRunner) {
+         try {
+            new Config(['runner' => $badRunner]);
+         }
+         catch (InvalidArgumentException $Exception) {
+            $runnerRefusals += (int) str_contains($Exception->getMessage(), "Invalid cache option 'runner'");
+         }
+      }
+      yield assert(
+         assertion: new Config(['runner' => null])->Runner === null
+            && $runnerRefusals === 4
+            && new Config()->dialect === 'pgsql'
+            && new Config()->table === 'bootgly_cache'
+            && new Config()->Runner === null,
+         description: '`runner` accepts null, refuses non-Closure values by name, and database defaults are pgsql / bootgly_cache / null'
       );
 
       // @ The configured default reaches the counters, not only the writes

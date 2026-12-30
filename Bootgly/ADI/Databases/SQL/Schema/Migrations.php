@@ -20,6 +20,7 @@ use function file_exists;
 use function fopen;
 use function fwrite;
 use function glob;
+use function implode;
 use function in_array;
 use function is_dir;
 use function is_link;
@@ -47,7 +48,7 @@ class Migrations
     *
     * @var list<string>
     */
-   public const array TEMPLATES = ['queues', 'sessions'];
+   public const array TEMPLATES = ['cache', 'queues', 'sessions'];
 
    // * Config
    public private(set) string $path;
@@ -104,9 +105,9 @@ class Migrations
    /**
     * Create one migration file stub and return its path.
     *
-    * When `$template` is given (`'queues'` or `'sessions'`), writes a portable
-    * table migration that runs up and down on PostgreSQL, MySQL and SQLite.
-    * Refuses to overwrite an existing migration file.
+    * When `$template` is given (`'cache'`, `'queues'` or `'sessions'`), writes
+    * a portable table migration that runs up and down on PostgreSQL, MySQL and
+    * SQLite. Refuses to overwrite an existing migration file.
     *
     * @throws InvalidArgumentException On an unsupported template or same-second slug collision.
     * @throws RuntimeException When the migration file cannot be written.
@@ -114,8 +115,9 @@ class Migrations
    public function create (string $name, null|string $template = null): string
    {
       if ($template !== null && in_array($template, self::TEMPLATES, true) === false) {
+         $expected = implode(', ', self::TEMPLATES);
          throw new InvalidArgumentException(
-            "Unsupported migration template: {$template}. Expected one of: queues, sessions."
+            "Unsupported migration template: {$template}. Expected one of: {$expected}."
          );
       }
 
@@ -192,6 +194,37 @@ class Migrations
     */
    private function render (null|string $template = null): string
    {
+      if ($template === 'cache') {
+         return <<<'PHP'
+<?php
+
+use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Keys;
+use Bootgly\ADI\Databases\SQL\Schema\Auxiliaries\Types;
+use Bootgly\ADI\Databases\SQL\Schema\Blueprint;
+use Bootgly\ADI\Databases\SQL\Schema\Migrating;
+use Bootgly\ADI\Databases\SQL\Schema\Migration;
+
+
+return new Migration(
+   Up: function (Migrating $Schema) {
+      return $Schema->create('bootgly_cache', function (Blueprint $Table): void {
+         $Table->add('key_hash', Types::Char)->limit(64)->constrain(Keys::Primary);
+         $Table->add('prefix', Types::String)->limit(128);
+         $Table->add('payload', Types::Text);
+         $Table->add('tags', Types::Text);
+         $Table->add('expires_at', Types::BigInteger);
+         $Table->add('updated_at', Types::BigInteger);
+         $Table->index(['prefix', 'expires_at'], name: 'bootgly_cache_prefix_expires_idx');
+         $Table->index(['expires_at'], name: 'bootgly_cache_expires_idx');
+      });
+   },
+   Down: function (Migrating $Schema) {
+      return $Schema->drop('bootgly_cache');
+   }
+);
+PHP;
+      }
+
       if ($template === 'queues') {
          return <<<'PHP'
 <?php

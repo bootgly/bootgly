@@ -128,5 +128,7 @@ return new Suite(
       '13.4-sql-lock-dryrun-and-schedule-failed',
       // # 1.6.0: ScheduleCommand logs exception class, file, and line with redaction/escaping (even on empty message)
       '5.3-schedule-error-context',
+      // # 1.7.0: migrate create --template=cache CLI generator
+      '13.5-migrate-cache-template',
    ]
 );
