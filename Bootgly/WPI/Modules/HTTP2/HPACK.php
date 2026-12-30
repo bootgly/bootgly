@@ -237,6 +237,7 @@ class HPACK
       'from' => true,
       'grpc-accept-encoding' => true,
       'grpc-encoding' => true,
+      'grpc-timeout' => true,
       'host' => true,
       'if-match' => true,
       'if-modified-since' => true,

@@ -280,9 +280,11 @@ class SQL extends Database implements Awaiting, Querying
          $Target->sensitive = true;
          try {
             $Operation = $Target->query(new Query($SQL, $parameters, reading: false));
-         }
-         finally {
             $Target->sensitive = false;
+         }
+         catch (Throwable $Throwable) {
+            $Target->sensitive = false;
+            throw $Throwable;
          }
          $Operation->sensitive = true;
 

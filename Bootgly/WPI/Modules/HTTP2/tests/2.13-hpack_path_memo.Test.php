@@ -245,5 +245,39 @@ return new Test(
          ->expect([$First->decode($block, 43), $First->overflow])
          ->to->be([[[':path', 'POISON']], false])
          ->assert();
+
+      // # PERF-1 (v1.7.0 D33): grpc-timeout is allowlisted in HPACK::MEMOIZABLE
+      //   so timed unary gRPC calls stay on Decoder_HTTP2::$memo & $syncHeads,
+      //   while never-indexed literals (0x10) still stay uncacheable ($generation === -1).
+      $Expand = Closure::bind(
+         static function (HPACK $Codec, string $raw, int $max, int &$gen): null|array {
+            return HPACK::expand($Codec, $raw, $max, $gen);
+         },
+         null,
+         HPACK::class
+      );
+      $MemoCodec = new HPACK;
+      $name = 'grpc-timeout';
+      $val = '30S';
+      // 0x00 = literal without indexing (cacheable), 0x10 = never indexed (uncacheable)
+      $cacheableBlock = "\x00" . chr(strlen($name)) . $name . chr(strlen($val)) . $val;
+      $neverIndexedBlock = "\x10" . chr(strlen($name)) . $name . chr(strlen($val)) . $val;
+
+      $genCacheable = -1;
+      $decodedCacheable = $Expand($MemoCodec, $cacheableBlock, 8192, $genCacheable);
+      $genNeverIndexed = -1;
+      $decodedNeverIndexed = $Expand($MemoCodec, $neverIndexedBlock, 8192, $genNeverIndexed);
+
+      yield new Assertion(
+         description: 'PERF-1: grpc-timeout literal-without-indexing is memoizable ($generation >= 0) while never-indexed stays uncacheable ($generation === -1)',
+      )
+         ->expect([
+            $decodedCacheable !== null && ($decodedCacheable[0][0] ?? '') === 'grpc-timeout' && ($decodedCacheable[0][1] ?? '') === '30S',
+            $genCacheable >= 0,
+            $decodedNeverIndexed !== null && ($decodedNeverIndexed[0][0] ?? '') === 'grpc-timeout' && ($decodedNeverIndexed[0][1] ?? '') === '30S',
+            $genNeverIndexed === -1,
+         ])
+         ->to->be([true, true, true, true])
+         ->assert();
    })
 );
