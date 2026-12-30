@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Modules\HTTP2;
 use function pack;
 use function strlen;
 use InvalidArgumentException;
+use SensitiveParameter;
 
 
 /**
@@ -33,7 +34,7 @@ final class Frame
     *
     * @throws InvalidArgumentException When `$payload` exceeds the 24-bit wire maximum (16,777,215 octets).
     */
-   public static function pack (int $type, int $flags, int $stream, string $payload = ''): string
+   public static function pack (int $type, int $flags, int $stream, #[SensitiveParameter] string $payload = ''): string
    {
       // ? RFC 9113 §4.1: Length is an unsigned 24-bit integer (max 2^24 - 1)
       $length = strlen($payload);

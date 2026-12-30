@@ -561,7 +561,7 @@ final class Wire
     *
     * @throws LogicException When async PCNTL is active without `pcntl_signal_dispatch()`.
     */
-   private static function feed (InflateContext $Context, string $chunk, int $flush): string|false
+   private static function feed (InflateContext $Context, #[SensitiveParameter] string $chunk, int $flush): string|false
    {
       $asyncEnabled = self::$asyncAvailable && pcntl_async_signals();
       if ($asyncEnabled && self::$dispatchAvailable === false) {

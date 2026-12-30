@@ -17,8 +17,11 @@ use function assert;
 use function count;
 use function fclose;
 use function function_exists;
+use function ini_get;
+use function ini_set;
 use function is_resource;
 use function json_decode;
+use function print_r;
 use function proc_close;
 use function proc_open;
 use function str_contains;
@@ -26,15 +29,22 @@ use function stream_get_contents;
 use function trim;
 use function var_export;
 use Closure;
+use InvalidArgumentException;
 use ReflectionFunction;
 use RuntimeException;
+use SensitiveParameter;
+use SensitiveParameterValue;
+use Throwable;
 
 use function Bootgly\ABI\remove_recursively;
+use Bootgly\ABI\Events\Emission;
+use Bootgly\ABI\Events\Emitter;
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\ACI\Tests\Temporaries;
 use Bootgly\ADI\Databases\SQL;
 use Bootgly\ADI\Databases\SQL\Builder;
 use Bootgly\ADI\Databases\SQL\Builder\Query;
+use Bootgly\ADI\Databases\SQL\Events;
 use Bootgly\ADI\Databases\SQL\Operation;
 
 
@@ -53,7 +63,9 @@ final class RecordingSQL extends SQL
       }
 
       if ($this->failCode !== null) {
-         $Op = new Operation(null, $query instanceof Query ? $query->SQL : '', $parameters);
+         $params = $query instanceof Query ? $query->parameters : $parameters;
+         $Op = new Operation(null, $query instanceof Query ? $query->SQL : '', $params);
+         $Op->rows = [['v' => $params[0] ?? '']];
          $Op->fail($this->failMessage ?? 'simulated error', $this->failCode);
 
          return $Op;
@@ -359,6 +371,238 @@ PHP;
                description: 'SQL::pin() is fork-safe before and after pcntl_fork() (dedicated, shared with pool preservation, post-fork lazy pin without duplicate parking, and :memory: reuse)'
             );
          }
+
+         // # 7. M1 (D33): SQL::pin() closure marks $parameters with #[SensitiveParameter] and redacts bind parameters from failing stack traces
+         $PinReflect = new ReflectionFunction($Runner);
+         $pinParam = $PinReflect->getParameters()[1] ?? null;
+         $pinAttrOk = $pinParam !== null
+            && $pinParam->getName() === 'parameters'
+            && $pinParam->getAttributes(SensitiveParameter::class) !== [];
+
+         $oldIgnore = ini_get('zend.exception_ignore_args');
+         $oldMaxLen = ini_get('zend.exception_string_param_max_len');
+         ini_set('zend.exception_ignore_args', '0');
+         ini_set('zend.exception_string_param_max_len', '1000000');
+         $pinTraceRedacted = false;
+         $prevChainRedacted = false;
+         $emptySqlRedacted = false;
+         $eventsRedacted = false;
+         $selectReturnedRealRow = false;
+         $afterNonSensitive = false;
+         try {
+            $pinSecret = 'SYNTH-SQL-PIN-BIND-SECRET-424242';
+            $FailDB = new SQL(['driver' => 'sqlite', 'database' => ':memory:']);
+            $FailRunner = $FailDB->pin();
+            $CaughtPin = null;
+            try {
+               $FailRunner('INSERT INTO missing_secret_table (v) VALUES (?)', [$pinSecret]);
+            }
+            catch (Throwable $E) {
+               $CaughtPin = $E;
+            }
+            if ($CaughtPin !== null) {
+               $hasSensitiveWrap = false;
+               $leakedInChain = false;
+               for ($Cur = $CaughtPin; $Cur !== null; $Cur = $Cur->getPrevious()) {
+                  foreach ($Cur->getTrace() as $frame) {
+                     foreach ($frame['args'] ?? [] as $arg) {
+                        if ($arg instanceof SensitiveParameterValue) {
+                           $hasSensitiveWrap = true;
+                        }
+                     }
+                  }
+                  if (
+                     str_contains($Cur->getTraceAsString(), $pinSecret)
+                     || str_contains(print_r($Cur->getTrace(), true), $pinSecret)
+                  ) {
+                     $leakedInChain = true;
+                  }
+               }
+               $pinTraceRedacted = $hasSensitiveWrap && $leakedInChain === false;
+            }
+
+            // Empty/whitespace SQL must fail before constructing Query so $parameters never leaks in InvalidArgumentException traces
+            $CaughtEmpty = null;
+            try {
+               $FailRunner('   ', [$pinSecret]);
+            }
+            catch (InvalidArgumentException $E) {
+               $CaughtEmpty = $E;
+            }
+            if ($CaughtEmpty !== null) {
+               $emptyHasWrap = false;
+               foreach ($CaughtEmpty->getTrace() as $frame) {
+                  foreach ($frame['args'] ?? [] as $arg) {
+                     if ($arg instanceof SensitiveParameterValue) {
+                        $emptyHasWrap = true;
+                     }
+                  }
+               }
+               $emptySqlRedacted = $emptyHasWrap
+                  && str_contains($CaughtEmpty->getTraceAsString(), $pinSecret) === false
+                  && str_contains(print_r($CaughtEmpty->getTrace(), true), $pinSecret) === false;
+            }
+
+            // Live SQLite Events::Executed, Events::Slow & Events::Failed listeners see sensitive=true with scrubbed parameters/rows
+            // while SELECT still returns the real row, and re-entrant / subsequent non-pin queries stay non-sensitive
+            $EventDB = new SQL(['driver' => 'sqlite', 'database' => ':memory:']);
+            $EventRunner = $EventDB->pin();
+            $EventRunner('CREATE TABLE pin_secrets (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+
+            /** @var list<Operation> $ExecutedOps */
+            $ExecutedOps = [];
+            /** @var list<Operation> $SlowOps */
+            $SlowOps = [];
+            /** @var list<Operation> $FailedOps */
+            $FailedOps = [];
+            $reentrantFired = false;
+            $ReentrantOp = null;
+            $OnExecuted = static function (Emission $Emission) use (&$ExecutedOps, &$reentrantFired, &$ReentrantOp, $EventDB): void {
+               $Op = $Emission->payload[0] ?? null;
+               if ($Op instanceof Operation) {
+                  $ExecutedOps[] = $Op;
+                  if ($reentrantFired === false) {
+                     $reentrantFired = true;
+                     $ReentrantOp = $EventDB->query('SELECT ? AS v', ['plain-reentrant']);
+                  }
+               }
+            };
+            $OnSlow = static function (Emission $Emission) use (&$SlowOps): void {
+               $Op = $Emission->payload[0] ?? null;
+               if ($Op instanceof Operation) {
+                  $SlowOps[] = $Op;
+               }
+            };
+            $OnFailed = static function (Emission $Emission) use (&$FailedOps): void {
+               $Op = $Emission->payload[0] ?? null;
+               if ($Op instanceof Operation) {
+                  $FailedOps[] = $Op;
+               }
+            };
+            $Emitter = Emitter::$Instance;
+            $oldSlow = Operation::$slow;
+            Operation::$slow = 1e-9;
+            $Emitter->listen(Events::Executed, $OnExecuted);
+            $Emitter->listen(Events::Slow, $OnSlow);
+            $Emitter->listen(Events::Failed, $OnFailed);
+            try {
+               $EventRunner('INSERT INTO pin_secrets (k, v) VALUES (?, ?)', ['k1', $pinSecret]);
+               $selectedSecret = $EventRunner('SELECT v FROM pin_secrets WHERE k = ?', ['k1']);
+               $selectReturnedRealRow = count($selectedSecret['rows']) === 1
+                  && ($selectedSecret['rows'][0]['v'] ?? null) === $pinSecret;
+
+               try {
+                  $EventRunner('INSERT INTO pin_secrets (k, v) VALUES (?, ?)', ['k1', $pinSecret]);
+               }
+               catch (RuntimeException) {
+               }
+            }
+            finally {
+               Operation::$slow = $oldSlow;
+               $Emitter->forget(Events::Executed, $OnExecuted);
+               $Emitter->forget(Events::Slow, $OnSlow);
+               $Emitter->forget(Events::Failed, $OnFailed);
+            }
+
+            $pinExecutedCount = 0;
+            $reentrantNonSensitive = false;
+            $allExecutedClean = true;
+            foreach ($ExecutedOps as $Op) {
+               if ($Op->SQL === 'SELECT ? AS v') {
+                  $reentrantNonSensitive = $Op->sensitive === false
+                     && $Op->parameters === ['plain-reentrant']
+                     && ($Op->rows[0]['v'] ?? null) === 'plain-reentrant';
+                  continue;
+               }
+               $pinExecutedCount++;
+               if (
+                  $Op->sensitive !== true
+                  || $Op->parameters !== []
+                  || $Op->rows !== []
+                  || ($Op->Result?->rows ?? []) !== []
+               ) {
+                  $allExecutedClean = false;
+               }
+            }
+            $allExecutedClean = $allExecutedClean && $pinExecutedCount === 2 && $reentrantNonSensitive && $ReentrantOp instanceof Operation && $ReentrantOp->sensitive === false;
+
+            $pinSlowCount = 0;
+            $allSlowClean = true;
+            foreach ($SlowOps as $Op) {
+               if ($Op->SQL === 'SELECT ? AS v') {
+                  continue;
+               }
+               $pinSlowCount++;
+               if (
+                  $Op->sensitive !== true
+                  || $Op->parameters !== []
+                  || $Op->rows !== []
+                  || ($Op->Result?->rows ?? []) !== []
+               ) {
+                  $allSlowClean = false;
+               }
+            }
+            $allSlowClean = $allSlowClean && $pinSlowCount === 2;
+
+            $allFailedClean = count($FailedOps) === 1;
+            foreach ($FailedOps as $Op) {
+               if (
+                  $Op->sensitive !== true
+                  || $Op->parameters !== []
+                  || $Op->rows !== []
+                  || ($Op->Result?->rows ?? []) !== []
+               ) {
+                  $allFailedClean = false;
+               }
+            }
+            $eventsRedacted = $allExecutedClean && $allSlowClean && $allFailedClean;
+
+            // Also verify re-wrapped SQLSTATE exception chain ($CaughtWrapped->getPrevious()) scrubs Operation::$parameters/$rows
+            // AND a subsequent non-pin query after a subclass override stays non-sensitive (finally reset)
+            $WrapRecorder = new RecordingSQL(['driver' => 'sqlite', 'database' => ':memory:']);
+            $WrapRecorder->failCode = '40P01';
+            $WrapRecorder->failMessage = 'deadlock';
+            $WrapRunner = $WrapRecorder->pin();
+            $CaughtWrapped = null;
+            try {
+               $WrapRunner('INSERT INTO cache (payload) VALUES (?)', [$pinSecret]);
+            }
+            catch (Throwable $E) {
+               $CaughtWrapped = $E;
+            }
+            if ($CaughtWrapped !== null && $CaughtWrapped->getPrevious() !== null) {
+               $wrapLeaked = false;
+               for ($Cur = $CaughtWrapped; $Cur !== null; $Cur = $Cur->getPrevious()) {
+                  if (
+                     str_contains($Cur->getTraceAsString(), $pinSecret)
+                     || str_contains(print_r($Cur->getTrace(), true), $pinSecret)
+                  ) {
+                     $wrapLeaked = true;
+                  }
+               }
+               $prevChainRedacted = $wrapLeaked === false;
+            }
+            $WrapRecorder->failCode = null;
+            $AfterOp = $WrapRecorder->query('SELECT ? AS v', ['plain-after']);
+            $afterNonSensitive = $AfterOp->sensitive === false
+               && $AfterOp->parameters === ['plain-after']
+               && ($AfterOp->rows[0]['v'] ?? null) === 'plain-after';
+         }
+         finally {
+            ini_set('zend.exception_ignore_args', (string) $oldIgnore);
+            ini_set('zend.exception_string_param_max_len', (string) $oldMaxLen);
+         }
+
+         yield assert(
+            assertion: $pinAttrOk === true
+               && $pinTraceRedacted === true
+               && $emptySqlRedacted === true
+               && $eventsRedacted === true
+               && $selectReturnedRealRow === true
+               && $prevChainRedacted === true
+               && $afterNonSensitive === true,
+            description: 'M1: SQL::pin() marks Operation::$sensitive before Pool::assign(), redacts Events::Executed/Slow/Failed payloads while preserving returned SELECT rows and non-pin sensitivity, rejects empty SQL before Query construction without trace leaks, and keeps bound secrets out of the full exception + getPrevious() chain'
+         );
       }
       finally {
          remove_recursively($dir);

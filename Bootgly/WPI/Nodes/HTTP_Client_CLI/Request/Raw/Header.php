@@ -149,6 +149,7 @@ class Header
       // ? Pass 1: validate every entry once before mutating `$this`
       if ($direct) {
          foreach ($headers as $name => $value) {
+            $name = (string) $name;
             if ($name === '' || strspn($name, self::TCHAR) !== strlen($name)) {
                throw new InvalidArgumentException("Invalid header name: {$name}");
             }
@@ -173,6 +174,7 @@ class Header
       }
       else {
          foreach ($headers as $name => $value) {
+            $name = (string) $name;
             if (is_string($value)) {
                $this->validate($name, $value);
                continue;
@@ -196,6 +198,7 @@ class Header
       $this->snapshot = [];
 
       foreach ($headers as $name => $value) {
+         $name = (string) $name;
          $lower = strtolower($name);
          $existing = $this->keys[$lower] ?? null;
          if ($existing !== null && $existing !== $name) {
@@ -337,6 +340,7 @@ class Header
       $keys = [];
 
       foreach ($this->fields as $key => $_) {
+         $key = (string) $key;
          $lower = strtolower($key);
          if (isSet($keys[$lower]) && $keys[$lower] !== $key) {
             unset($this->fields[$keys[$lower]]);

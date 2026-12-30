@@ -53,7 +53,7 @@ final class Stream
    public int $wireBytes = 0;
    /** Interim (1xx) HEADERS blocks received on this stream. */
    public int $interims = 0;
-   /** Consecutive non-END_STREAM empty/padding-only DATA frames received on this stream. */
+   /** Cumulative non-END_STREAM empty/padding-only DATA frames received on this stream. */
    public int $emptyData = 0;
    /** Accounted head bytes (all 1xx heads + final head + trailers) for `Session::$limit`. */
    public int $headBytes = 0;

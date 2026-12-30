@@ -21,6 +21,8 @@ use function strlen;
 use function strncmp;
 use Closure;
 use Generator;
+use InvalidArgumentException;
+use LogicException;
 use Throwable;
 use WeakMap;
 
@@ -1057,6 +1059,7 @@ class Encoder_Testing extends Encoders
                            && $Res->stream === false
                            && $Res->chunked === false
                            && $Res->encoded === false
+                           && $Res->trailers === []
                            && $Res->cacheable
                            && $Res->Protocol === null
                            && $Res->hints === ''
@@ -1671,16 +1674,19 @@ class Encoder_Testing extends Encoders
       try {
          // @ Encode HTTP Response
          $buffer = $Response->encode($Packages, $length);
-
-         // ? Route response cache opt-in — only unmediated handler wire is shared.
-         if ($Response->cache !== 0) {
-            if ($mediated === false && $mutated === false) {
-               $Response->stash($buffer);
-            }
-            else {
-               $Response->cache = 0;
-            }
-         }
+      }
+      catch (LogicException|InvalidArgumentException $Throwable) {
+         return Encoder_::contain(
+            $Throwable,
+            $Packages,
+            $Request,
+            $Response,
+            $Exchange,
+            $stream,
+            $isHTTP1,
+            $deferrals,
+            $length,
+         );
       }
       catch (Throwable $Throwable) {
          if (self::$deferrals !== $deferrals && $isHTTP1) {
@@ -1692,6 +1698,34 @@ class Encoder_Testing extends Encoders
          }
          $Exchange?->finish(null);
          throw $Throwable;
+      }
+
+      // ? Route response cache opt-in — only unmediated handler wire is shared.
+      if ($Response->cache !== 0) {
+         if ($mediated === false && $mutated === false) {
+            try {
+               $Response->stash($buffer);
+            }
+            catch (Throwable $Throwable) {
+               $Response->cache = 0;
+               try {
+                  Throwables::notify($Throwable, [
+                     'interface' => 'WPI',
+                     'phase' => 'Cache',
+                     'method' => $Request->method,
+                     'URI' => explode('?', $Request->URI, 2)[0],
+                     'peer' => $Request->peer,
+                  ]);
+               }
+               catch (Throwable $NotifyError) {
+                  Throwables::drop($NotifyError);
+               }
+               Throwables::drop($Throwable);
+            }
+         }
+         else {
+            $Response->cache = 0;
+         }
       }
 
       $Exchange?->finish($Response->code);

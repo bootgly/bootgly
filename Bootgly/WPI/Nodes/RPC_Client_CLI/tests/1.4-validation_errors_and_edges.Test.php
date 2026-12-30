@@ -18,9 +18,12 @@ use function fclose;
 use function fread;
 use function fwrite;
 use function hrtime;
+use function json_decode;
 use function pcntl_fork;
 use function pcntl_waitpid;
 use function posix_kill;
+use function restore_error_handler;
+use function set_error_handler;
 use function str_contains;
 use function str_repeat;
 use function stream_set_blocking;
@@ -33,6 +36,7 @@ use function strrpos;
 use function substr;
 use function unpack;
 use function usleep;
+use ErrorException;
 use InvalidArgumentException;
 use LogicException;
 use ReflectionMethod;
@@ -48,6 +52,7 @@ use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Modules\HTTP2\Settings;
+use Bootgly\WPI\Nodes\HTTP_Client_CLI\Request\Raw\Header as ClientHeader;
 use Bootgly\WPI\Nodes\RPC_Client_CLI;
 use Bootgly\WPI\Nodes\RPC_Client_CLI\Stream;
 use Bootgly\WPI\Nodes\RPC_Client_CLI\Tests\ChunkRequest;
@@ -665,6 +670,49 @@ return new Test(
             && $errCaught
             && $limitsRestored,
          description: 'maxReceiveSize=PHP_INT_MAX clamps cleanly without overflow and call() restores maxResponseBytes/maxWireBytes after throwing'
+      );
+
+      // # 9. M2 (D33): Valid all-digit gRPC Metadata keys ('123', '456-bin') round-trip cleanly with zero PHP warnings
+      $NumMeta = (new Metadata)
+         ->set('123', 'abc')
+         ->set('456-bin', "\x01\x02");
+      $NumEcho = new EchoRequest;
+      $NumEcho->text = 'numeric-meta';
+      $NumClient = new RPC_Client_CLI(URL: Harness::URL_H2C, timeout: 5);
+      $numWarnings = 0;
+      set_error_handler(static function (int $severity, string $message, string $file, int $line) use (&$numWarnings): never {
+         $numWarnings++;
+         throw new ErrorException($message, 0, $severity, $file, $line);
+      });
+      $numCallDecoded = null;
+      $numOpenDecoded = null;
+      $headerApplyOk = false;
+      try {
+         $NumCallReply = $NumClient->call('/rpc.TestService/EchoMeta', $NumEcho, EchoReply::class, Metadata: $NumMeta);
+         $numCallDecoded = json_decode($NumCallReply->Message->text, true);
+
+         $NumOpenReply = $NumClient->open('/rpc.TestService/EchoMeta', EchoReply::class, $NumEcho, $NumMeta)->wait();
+         $numOpenDecoded = json_decode($NumOpenReply->Message->text, true);
+
+         $Hdr = new ClientHeader;
+         $Hdr->apply(['123' => 'abc', '456-bin' => 'AQI=']);
+         $headerApplyOk = $Hdr->get('123') === 'abc'
+            && $Hdr->get('456-bin') === 'AQI='
+            && str_contains($Hdr->build(), "123: abc\r\n");
+      }
+      finally {
+         restore_error_handler();
+         $NumClient->close();
+      }
+
+      yield assert(
+         assertion: $numWarnings === 0
+            && ($numCallDecoded['num'] ?? null) === 'abc'
+            && ($numCallDecoded['numBin'] ?? null) === '0102'
+            && ($numOpenDecoded['num'] ?? null) === 'abc'
+            && ($numOpenDecoded['numBin'] ?? null) === '0102'
+            && $headerApplyOk,
+         description: 'M2: All-digit ASCII (123) and binary (456-bin) gRPC Metadata keys round-trip via call(), open(), and Header::apply() with zero PHP warnings'
       );
    }
 );

@@ -539,5 +539,143 @@ return new Test(
             && ($WireUnterm->done[$wUntermCont]['status'] ?? null) === 'Response Too Large',
          description: 'HTTP/2 Session::$wireLimit enforces cumulative wire bytes across buffered, streamed, padded/priority HEADERS, HPACK DTSU, unterminated HEADERS/CONTINUATION floods (preserving HPACK sync), 0-byte DATA floods, 1xx, declared content-length, and trailers'
       );
+
+      // @ H2 (D33): non-consecutive padded empty-DATA amplification & paused-stream WINDOW_UPDATE bypass
+      // (a) 200-cycle `(64 × 255B-padded empty DATA + 1 × 255B-padded 1B DATA)` on paused streaming Session
+      //     (wireLimit=0, limit=0, streaming=true, 0 acknowledge() calls):
+      //     MUST emit ZERO WINDOW_UPDATE frames while paused and abort well before 1 MiB, preserving sibling stream.
+      $Amp = new Session;
+      $Amp->limit = 0;
+      $Amp->wireLimit = 0;
+      $settle($Amp);
+      $ampId = $Amp->open('POST', 'https', 'example.com', '/rpc.Svc/Stream', [], streaming: true);
+      $sibId = $Amp->open('GET', 'https', 'example.com', '/sibling', [], streaming: true);
+      $Amp->feed(
+         Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $ampId, HPACK::encode([[':status', '200']]))
+         . Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $sibId, HPACK::encode([[':status', '200']])),
+         0
+      );
+      $Amp->outbox = '';
+
+      $paddedEmpty = Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_PADDED, $ampId, "\xFF" . str_repeat("\x00", 255));
+      $paddedOne = Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_PADDED, $ampId, "\xFF" . 'A' . str_repeat("\x00", 255));
+      $cycle = str_repeat($paddedEmpty, 64) . $paddedOne;
+
+      $ampWireFed = 0;
+      $ampPausedWU = 0;
+      for ($c = 0; $c < 200 && isSet($Amp->Streams[$ampId]); $c++) {
+         $Amp->feed($cycle, 0);
+         $ampWireFed += strlen($cycle);
+         foreach ($parse($Amp->outbox) as $f) {
+            if ($f['type'] === HTTP2::FRAME_WINDOW_UPDATE && $f['stream'] === $ampId) {
+               $ampPausedWU++;
+            }
+         }
+         $Amp->outbox = '';
+      }
+      // Sibling stream still completes cleanly after attacker stream aborted
+      $Amp->feed(Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $sibId, 'sib-ok'), 0);
+
+      // (b) Pure padded 1-byte DATA flood (0 empty frames) on paused streaming Session:
+      //     emits ZERO stream WINDOW_UPDATE frames and hits FlowControl exhaustion at 65,536 bytes!
+      $PadPaused = new Session;
+      $PadPaused->limit = 0;
+      $PadPaused->wireLimit = 0;
+      $settle($PadPaused);
+      $ppId = $PadPaused->open('POST', 'https', 'example.com', '/rpc.Svc/Paused', [], streaming: true);
+      $PadPaused->feed(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $ppId, HPACK::encode([[':status', '200']])), 0);
+      $PadPaused->outbox = '';
+      $ppFrame = Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_PADDED, $ppId, "\xFF" . 'B' . str_repeat("\x00", 255));
+      $ppWireFed = 0;
+      $ppStreamWU = 0;
+      $ppAlive = true;
+      for ($i = 0; $i < 300 && $ppAlive; $i++) {
+         $ppAlive = $PadPaused->feed($ppFrame, 0);
+         $ppWireFed += strlen($ppFrame);
+         foreach ($parse($PadPaused->outbox) as $f) {
+            if ($f['type'] === HTTP2::FRAME_WINDOW_UPDATE && $f['stream'] === $ppId) {
+               $ppStreamWU++;
+            }
+         }
+         $PadPaused->outbox = '';
+      }
+
+      // (c) Pure padded 1-byte DATA flood on ACTIVE (acknowledging) streaming Session:
+      //     aborts fail-closed with EnhanceYourCalm ('Control Flood') well before 1 MiB!
+      $PadActive = new Session;
+      $PadActive->limit = 0;
+      $PadActive->wireLimit = 0;
+      $settle($PadActive);
+      $paId = $PadActive->open('POST', 'https', 'example.com', '/rpc.Svc/Active', [], streaming: true);
+      $PadActive->feed(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $paId, HPACK::encode([[':status', '200']])), 0);
+      $PadActive->outbox = '';
+      $paFrame = Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_PADDED, $paId, "\xFF" . 'C' . str_repeat("\x00", 255));
+      $paWireFed = 0;
+      for ($i = 0; $i < 300 && isSet($PadActive->Streams[$paId]); $i++) {
+         $PadActive->feed($paFrame, 0);
+         $paWireFed += strlen($paFrame);
+         if (isSet($PadActive->Streams[$paId])) {
+            $PaStream = $PadActive->Streams[$paId];
+            $PaStream->chunks = [];
+            $PadActive->acknowledge($paId, 1, backlog: 0);
+         }
+         $PadActive->outbox = '';
+      }
+
+      // (d) Legitimate padded DATA frames (80 × 1024B payload + 128B padding) with normal acknowledge() succeed 100%
+      $Legit = new Session;
+      $Legit->limit = 0;
+      $Legit->wireLimit = 0;
+      $settle($Legit);
+      $lgId = $Legit->open('POST', 'https', 'example.com', '/rpc.Svc/Legit', [], streaming: true);
+      $Legit->feed(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, $lgId, HPACK::encode([[':status', '200']])), 0);
+      $Legit->outbox = '';
+      $lgChunk = str_repeat('L', 1024);
+      $lgPad = str_repeat("\x00", 128);
+      $lgAssembled = '';
+      $lgStreamWU = 0;
+      for ($i = 0; $i < 80; $i++) {
+         $flags = HTTP2::FLAG_PADDED | ($i === 79 ? HTTP2::FLAG_END_STREAM : 0);
+         $Legit->feed(Frame::pack(HTTP2::FRAME_DATA, $flags, $lgId, "\x80" . $lgChunk . $lgPad), 0);
+         if (isSet($Legit->Streams[$lgId])) {
+            $LgStream = $Legit->Streams[$lgId];
+            foreach ($LgStream->chunks as $piece) {
+               $lgAssembled .= $piece;
+            }
+            $LgStream->chunks = [];
+            $Legit->acknowledge($lgId, 1024, backlog: 0);
+         }
+         foreach ($parse($Legit->outbox) as $f) {
+            if ($f['type'] === HTTP2::FRAME_WINDOW_UPDATE && $f['stream'] === $lgId) {
+               $lgStreamWU++;
+            }
+         }
+         $Legit->outbox = '';
+      }
+      if (isSet($Legit->done[$lgId]['chunks'])) {
+         foreach ($Legit->done[$lgId]['chunks'] as $piece) {
+            $lgAssembled .= $piece;
+         }
+      }
+
+      yield assert(
+         assertion: $ampPausedWU === 0
+            && $ampWireFed < 1_048_576
+            && ($Amp->done[$ampId]['error'] ?? null) === Errors::EnhanceYourCalm
+            && ($Amp->done[$ampId]['status'] ?? null) === 'Control Flood'
+            && ($Amp->done[$sibId]['error'] ?? null) === null
+            && ($Amp->done[$sibId]['chunks'] ?? []) === ['sib-ok']
+            && $ppStreamWU === 0
+            && $ppAlive === false
+            && $PadPaused->error === Errors::FlowControl
+            && $ppWireFed < 100_000
+            && $paWireFed < 100_000
+            && ($PadActive->done[$paId]['error'] ?? null) === Errors::EnhanceYourCalm
+            && ($PadActive->done[$paId]['status'] ?? null) === 'Control Flood'
+            && ($Legit->done[$lgId]['error'] ?? null) === null
+            && strlen($lgAssembled) === 81_920
+            && $lgStreamWU >= 2,
+         description: 'H2: paused streaming Session emits zero stream WINDOW_UPDATEs on padded floods, aborts non-consecutive empty/padding amplification fail-closed well below 1 MiB, and delivers legitimate padded streams cleanly'
+      );
    }
 );

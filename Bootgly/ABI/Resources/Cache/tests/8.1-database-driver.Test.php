@@ -29,8 +29,11 @@ use function function_exists;
 use function hash;
 use function implode;
 use function in_array;
+use function ini_get;
+use function ini_set;
 use function is_int;
 use function is_resource;
+use function print_r;
 use function proc_close;
 use function proc_open;
 use function serialize;
@@ -47,12 +50,16 @@ use Closure;
 use Exception;
 use InvalidArgumentException;
 use PDOException;
+use ReflectionParameter;
 use RuntimeException;
+use SensitiveParameter;
 use SQLite3;
 use Throwable;
 
 use function Bootgly\ABI\remove_recursively;
+use Bootgly\ABI\Debugging\Data\Vars\Dumper;
 use Bootgly\ABI\Resources\Cache;
+use Bootgly\ABI\Resources\Cache\Driver;
 use Bootgly\ABI\Resources\Cache\Drivers\Database;
 use Bootgly\ACI\Tests\Doubles\Fake\Clock;
 use Bootgly\ACI\Tests\Suite\Test;
@@ -1301,6 +1308,113 @@ PHP;
                && $badFactoryRefused === true
                && $forkVerified === true,
             description: 'Zero-arg per-process runner factory initializes lazily per PID, refuses non-Closure returns, deduplicates inherited runners across repeated fork failures, and keeps parent intact'
+         );
+
+         // # M1 (D33): SensitiveParameter annotations & live failing SQLite stack-trace redaction
+         $sensitiveMatrix = [
+            [Database::class, 'store', 'value'],
+            [Database::class, 'create', 'value'],
+            [Database::class, 'swap', 'expected'],
+            [Database::class, 'swap', 'value'],
+            [Database::class, 'evict', 'expected'],
+            [Database::class, 'replace', 'expectedPayload'],
+            [Database::class, 'replace', 'newPayload'],
+            [Database::class, 'remove', 'expectedPayload'],
+            [Database::class, 'execute', 'parameters'],
+            [Database::class, 'unpack', 'payload'],
+            [Database::class, 'weigh', 'value'],
+            [Database::class, 'encode', 'value'],
+            [Cache::class, 'store', 'value'],
+            [Cache::class, 'create', 'value'],
+            [Cache::class, 'swap', 'expected'],
+            [Cache::class, 'swap', 'value'],
+            [Cache::class, 'evict', 'expected'],
+            [Driver::class, 'decode', 'bytes'],
+         ];
+         $attrsOk = true;
+         foreach ($sensitiveMatrix as [$cls, $method, $param]) {
+            if ((new ReflectionParameter([$cls, $method], $param))->getAttributes(SensitiveParameter::class) === []) {
+               $attrsOk = false;
+               break;
+            }
+         }
+
+         $oldIgnore = ini_get('zend.exception_ignore_args');
+         $oldMaxLen = ini_get('zend.exception_string_param_max_len');
+         ini_set('zend.exception_ignore_args', '0');
+         ini_set('zend.exception_string_param_max_len', '1000000');
+         $traceRedactedOk = false;
+         $controlLeaked = false;
+         $TraceHandle = null;
+         try {
+            $secret = 'SYNTH-CACHE-DB-SECRET-VALUE-987654321';
+            $secretB64 = base64_encode(serialize(['v' => $secret]));
+            $Dumper = new Dumper('plain');
+
+            // Positive control: unmarked frame shows secret
+            try {
+               (static function (string $s): never {
+                  throw new RuntimeException('unmarked-control');
+               })($secret);
+            }
+            catch (RuntimeException $Control) {
+               $controlLeaked = str_contains($Control->getTraceAsString(), $secret);
+            }
+
+            // Failing SQLite handle (table dropped -> prepare() fails on every write)
+            [$TraceHandle, $TraceRunner] = $makeSQLite("{$dir}/trace.sqlite");
+            $TraceHandle->exec('DROP TABLE "bootgly_cache"');
+            $RedactedRunner = static function (string $SQL, #[SensitiveParameter] array $parameters = []) use ($TraceRunner): array {
+               return $TraceRunner($SQL, $parameters);
+            };
+            $TraceCache = new Cache([
+               'driver' => 'database',
+               'dialect' => 'sqlite',
+               'runner' => $RedactedRunner,
+            ]);
+
+            $traceRedactedOk = true;
+            foreach ([
+               static fn () => $TraceCache->store('k1', $secret),
+               static fn () => $TraceCache->create('k2', $secret),
+               static fn () => $TraceCache->swap('k3', $secret, $secret),
+               static fn () => $TraceCache->evict('k4', $secret),
+            ] as $op) {
+               $Caught = null;
+               try {
+                  $op();
+               }
+               catch (Throwable $E) {
+                  $Caught = $E;
+               }
+               if ($Caught === null) {
+                  $traceRedactedOk = false;
+                  break;
+               }
+               $asString = $Caught->getTraceAsString();
+               $asPrint = print_r($Caught->getTrace(), true);
+               $asDump = $Dumper->dump($Caught->getTrace());
+               if (
+                  str_contains($asString, $secret) || str_contains($asString, $secretB64)
+                  || str_contains($asPrint, $secret) || str_contains($asPrint, $secretB64)
+                  || str_contains($asDump, $secret) || str_contains($asDump, $secretB64)
+               ) {
+                  $traceRedactedOk = false;
+                  break;
+               }
+            }
+         }
+         finally {
+            $TraceHandle?->close();
+            ini_set('zend.exception_ignore_args', (string) $oldIgnore);
+            ini_set('zend.exception_string_param_max_len', (string) $oldMaxLen);
+         }
+
+         yield assert(
+            assertion: $attrsOk === true
+               && $controlLeaked === true
+               && $traceRedactedOk === true,
+            description: 'M1: Cache and Database cache driver annotate all secret-carrying parameters with #[SensitiveParameter] and keep raw values & base64 payloads out of failing SQLite stack traces'
          );
       }
       finally {

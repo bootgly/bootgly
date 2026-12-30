@@ -3834,7 +3834,33 @@ class Response extends Server\Response
                         self::close($Response);
                      }
 
-                     $buffer = $Response->encode($Package, $length);
+                     try {
+                        $buffer = $Response->encode($Package, $length);
+                     }
+                     catch (LogicException $EncodeError) {
+                        // ? Parity with Encoder_::contain(): HTTP/1.0 trailer
+                        //   mismatch answers 505 with Connection: close and
+                        //   skips Catcher::respond() / Throwables::notify()
+                        //   (no error-log amplification from hostile probes).
+                        if (
+                           $Snapshot !== null
+                           && $Snapshot->stream === 0
+                           && $Snapshot->protocol === 'HTTP/1.0'
+                           && $Response->trailers !== []
+                           && $EncodeError::class === LogicException::class
+                        ) {
+                           $Response->trailers = [];
+                           $Response->cache = 0;
+                           $Response->code(505);
+                           $closing = true;
+                           $buffer = "HTTP/1.0 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                           $length = strlen($buffer);
+                           Throwables::drop($EncodeError);
+                        }
+                        else {
+                           throw $EncodeError;
+                        }
+                     }
 
                      if ($Response->cache !== 0 && $pressured === false) {
                         $Response->stash($buffer);

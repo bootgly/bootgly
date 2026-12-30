@@ -105,5 +105,35 @@ return new Test(
          ->expect(bin2hex(substr(Frame::pack(HTTP2::FRAME_HEADERS, HTTP2::FLAG_END_HEADERS, 4294967295, "\x82"), 5, 4)))
          ->to->be('7fffffff')
          ->assert();
+
+      // @ L3 (D33): Frame::pack($payload) carries #[SensitiveParameter] and keeps payload secrets out of exception traces
+      $PayloadParam = new ReflectionParameter([Frame::class, 'pack'], 'payload');
+      $hasSensitive = $PayloadParam->getAttributes(SensitiveParameter::class) !== [];
+      $oldIgnore = ini_get('zend.exception_ignore_args');
+      $oldMaxLen = ini_get('zend.exception_string_param_max_len');
+      ini_set('zend.exception_ignore_args', '0');
+      ini_set('zend.exception_string_param_max_len', '1000000');
+      $traceRedacted = false;
+      try {
+         $secretMarker = 'SYNTH-H2-FRAME-PAYLOAD-SECRET';
+         $oversize = $secretMarker . str_repeat('x', 16777216 - strlen($secretMarker));
+         try {
+            Frame::pack(HTTP2::FRAME_DATA, 0, 1, $oversize);
+         }
+         catch (InvalidArgumentException $E) {
+            $traceRedacted = str_contains($E->getTraceAsString(), $secretMarker) === false;
+         }
+         unset($oversize);
+      }
+      finally {
+         ini_set('zend.exception_ignore_args', (string) $oldIgnore);
+         ini_set('zend.exception_string_param_max_len', (string) $oldMaxLen);
+      }
+      yield new Assertion(
+         description: 'L3: Frame::pack($payload) annotates $payload with #[SensitiveParameter] and redacts secrets from traces',
+      )
+         ->expect([$hasSensitive, $traceRedacted])
+         ->to->be([true, true])
+         ->assert();
    })
 );

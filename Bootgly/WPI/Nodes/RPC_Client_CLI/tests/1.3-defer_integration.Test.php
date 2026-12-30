@@ -11,11 +11,18 @@
 namespace Bootgly\WPI\Nodes\RPC_Client_CLI\tests;
 
 
+use const STREAM_SHUT_RDWR;
 use function assert;
 use function fclose;
 use function fwrite;
+use function hrtime;
 use function json_decode;
+use function json_encode;
+use function stream_set_timeout;
 use function stream_socket_client;
+use function stream_socket_shutdown;
+use function strlen;
+use function substr;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\RPC\GRPC\Codes;
@@ -107,30 +114,73 @@ return new Test(
 
       // # 6. Outer HTTP client disconnect mid-flight cancels upstream call(), open(), and pre-defer-constructed clients cleanly
       //      and never throws LogicException when cancel()/close() run inside evicted defer() finally blocks (R1-08)
-      $disconnectAndVerify = static function (string $path, string $startedKey, string $cleanedKey): bool {
-         Harness::control('/test/reset');
-         $Sock = @stream_socket_client('tcp://127.0.0.1:' . Harness::PORT_H2C, $errno, $errstr, 3.0);
-         if ($Sock === false) {
+      $diag = [];
+      $disconnectAndVerify = static function (string $path, string $startedKey, string $cleanedKey) use (&$diag): bool {
+         $reset = Harness::control('/test/reset');
+         if (($reset['ok'] ?? false) !== true) {
+            $diag[$path] = ['phase' => 'reset', 'reset' => $reset];
+
             return false;
          }
-         @fwrite($Sock, "GET {$path} HTTP/1.1\r\nHost: 127.0.0.1:" . Harness::PORT_H2C . "\r\n\r\n");
+
+         $Sock = @stream_socket_client('tcp://127.0.0.1:' . Harness::PORT_H2C, $errno, $errstr, 5.0);
+         if ($Sock === false) {
+            $diag[$path] = ['phase' => 'connect', 'errno' => $errno, 'errstr' => $errstr];
+
+            return false;
+         }
+         stream_set_timeout($Sock, 5);
+
+         $req = "GET {$path} HTTP/1.1\r\nHost: 127.0.0.1:" . Harness::PORT_H2C . "\r\n\r\n";
+         $written = 0;
+         $total = strlen($req);
+         while ($written < $total) {
+            $n = @fwrite($Sock, substr($req, $written));
+            if ($n === false || $n === 0) {
+               @fclose($Sock);
+               $diag[$path] = ['phase' => 'write', 'written' => $written, 'total' => $total];
+
+               return false;
+            }
+            $written += $n;
+         }
+
+         $t0 = hrtime(true);
          $started = Harness::poll(
             static fn (): array => Harness::measure(),
             static fn (array $m): bool => ($m[$startedKey] ?? 0) >= 1 && ($m['slowStarted'] ?? 0) >= 1,
-            timeout: 3.0,
+            timeout: 6.0,
+            stepUs: 25_000,
          );
+         $startMs = (int) ((hrtime(true) - $t0) / 1_000_000);
+
+         @stream_socket_shutdown($Sock, STREAM_SHUT_RDWR);
          @fclose($Sock);
 
+         $t1 = hrtime(true);
          $after = Harness::poll(
             static fn (): array => Harness::measure(),
             static fn (array $m): bool => ($m[$cleanedKey] ?? 0) >= 1 && ($m['slowCancelled'] ?? 0) >= 1,
-            timeout: 3.0,
+            timeout: 6.0,
+            stepUs: 25_000,
          );
+         $cancelMs = (int) ((hrtime(true) - $t1) / 1_000_000);
 
-         return ($started['slowStarted'] ?? 0) >= 1
+         $ok = ($started[$startedKey] ?? 0) >= 1
+            && ($started['slowStarted'] ?? 0) >= 1
             && ($after[$cleanedKey] ?? 0) >= 1
             && ($after['slowCancelled'] ?? 0) >= 1
             && ($after['slowCompleted'] ?? 0) === 0;
+         if ($ok === false) {
+            $diag[$path] = [
+               'startMs' => $startMs,
+               'cancelMs' => $cancelMs,
+               'started' => $started,
+               'after' => $after,
+            ];
+         }
+
+         return $ok;
       };
 
       $evictCallOk = $disconnectAndVerify('/defer/cancel', 'deferCancelStarted', 'deferCancelCleaned');
@@ -150,6 +200,7 @@ return new Test(
             && $c6 === 200
             && ($j6['result'] ?? null) === 42,
          description: 'Outer disconnect cancels call(), open(), and pre-defer clients cleanly with safe finally cancel()/close()'
+            . ($diag !== [] ? ' diag=' . json_encode($diag) : '')
       );
    }
 );

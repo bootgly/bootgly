@@ -199,6 +199,8 @@ final class Session
    private int $framed = 0;
    /** @var array<int,int> Stream IDs with outbound DATA awaiting transport write confirmation (`streamId => framed offset`). */
    private array $uploading = [];
+   /** @var array<int,int> Cumulative DATA padding octets per active stream (populated lazily on `FLAG_PADDED`). */
+   private array $padBytes = [];
    /** Spare stream capacity (pool protocol-awareness hook). */
    public int $capacity {
       get => ($this->closing || $this->error !== null || $this->next > 0x7fffffff)
@@ -304,7 +306,7 @@ final class Session
          $size += strlen($name) + strlen($value) + 32;
       }
       foreach ($fields as $name => $value) {
-         $name = strtolower($name);
+         $name = strtolower((string) $name);
          // ? Connection-specific fields are forbidden in HTTP/2 (RFC 9113 §8.2.2)
          if (isSet(self::FORBIDDEN[$name])) {
             continue;
@@ -708,6 +710,7 @@ final class Session
                }
 
                // ? Padding stripping
+               $padOctets = 0;
                if (($flags & HTTP2::FLAG_PADDED) !== 0) {
                   if ($payload === 0) {
                      return $this->fail(Errors::Protocol);
@@ -716,18 +719,11 @@ final class Session
                   if ($padding + 1 > $payload) {
                      return $this->fail(Errors::Protocol);
                   }
-                  $data = substr($data, 1, $payload - 1 - $padding);
+                  $padOctets = $padding + 1;
+                  $data = substr($data, 1, $payload - $padOctets);
                }
 
                $dataLen = strlen($data);
-               // ? Cap consecutive empty / padding-only DATA frames without END_STREAM (CVE-2019-9518 / Control Flood)
-               if ($dataLen > 0) {
-                  $Stream->emptyData = 0;
-               }
-               else if (($flags & HTTP2::FLAG_END_STREAM) === 0 && ++$Stream->emptyData > 64) {
-                  $this->reset($stream, Errors::EnhanceYourCalm, 'Control Flood');
-                  break;
-               }
                $Stream->received += $dataLen;
                // ? Cumulative wire-byte cap (9-octet frame header + full wire payload including padding, before END_STREAM)
                if ($this->wireLimit > 0) {
@@ -737,14 +733,36 @@ final class Session
                      break;
                   }
                }
+               // ? Cap cumulative empty / padding-only DATA frames without END_STREAM
+               //   proportional to real payload progress (CVE-2019-9518 / non-consecutive Control Flood)
+               if (
+                  $dataLen === 0
+                  && ($flags & HTTP2::FLAG_END_STREAM) === 0
+                  && ++$Stream->emptyData > 64 + ($Stream->received >> 14)
+               ) {
+                  $this->reset($stream, Errors::EnhanceYourCalm, 'Control Flood');
+                  break;
+               }
+               // ? Cap cumulative DATA padding overhead relative to real payload bytes
+               if ($padOctets > 0) {
+                  $padTotal = ($this->padBytes[$stream] ?? 0) + $padOctets;
+                  $this->padBytes[$stream] = $padTotal;
+                  $padCap = $Stream->received > (PHP_INT_MAX >> 2)
+                     ? PHP_INT_MAX
+                     : $Stream->received * 4;
+                  if ($padTotal > max(65_536, $padCap)) {
+                     $this->reset($stream, Errors::EnhanceYourCalm, 'Control Flood');
+                     break;
+                  }
+               }
                if ($Stream->tracked && ($dataLen > 0 || ($flags & HTTP2::FLAG_END_STREAM) !== 0)) {
                   $this->progressed[$stream] = true;
                }
 
                if ($Stream->streaming) {
-                  // @ Streamed sink: queue chunk without replenishing its data octets
-                  //   yet — stream window waits for `acknowledge()` on consumption.
-                  //   Padding octets never reach `$Sink`, so credit them immediately.
+                  // @ Streamed sink: queue chunk without replenishing stream window yet —
+                  //   both data and padding octets wait for `acknowledge()` on consumption
+                  //   so a paused stream emits zero stream WINDOW_UPDATE frames.
                   if ($dataLen > 0) {
                      $Stream->chunks[] = $data;
                      $Stream->undelivered += $dataLen;
@@ -766,18 +784,8 @@ final class Session
                      break;
                   }
 
-                  $padOctets = $payload - $dataLen;
                   if ($padOctets > 0) {
                      $Stream->pending += $padOctets;
-                     if ($Stream->pending >= self::$replenish) {
-                        if ($this->answer(Frame::pack(
-                           HTTP2::FRAME_WINDOW_UPDATE, 0, $stream, pack('N', $Stream->pending)
-                        )) === false) {
-                           return $this->fail(Errors::EnhanceYourCalm, 'Control Flood');
-                        }
-                        $Stream->supply += $Stream->pending;
-                        $Stream->pending = 0;
-                     }
                   }
                }
                else {
@@ -1125,6 +1133,9 @@ final class Session
                   'status' => null
                ];
                unset($this->Streams[$stream], $this->uploading[$stream]);
+               if ($this->padBytes !== []) {
+                  unset($this->padBytes[$stream]);
+               }
                if ($this->updated !== []) {
                   unset($this->updated[$stream]);
                }
@@ -1174,6 +1185,9 @@ final class Session
                         'status' => null
                      ];
                      unset($this->Streams[$id], $this->uploading[$id], $this->updated[$id], $this->credited[$id], $this->progressed[$id]);
+                     if ($this->padBytes !== []) {
+                        unset($this->padBytes[$id]);
+                     }
                      $this->opened--;
                   }
                }
@@ -1232,6 +1246,9 @@ final class Session
          'status' => $status
       ];
       unset($this->Streams[$stream], $this->uploading[$stream]);
+      if ($this->padBytes !== []) {
+         unset($this->padBytes[$stream]);
+      }
       if ($this->updated !== []) {
          unset($this->updated[$stream]);
       }
@@ -1646,6 +1663,9 @@ final class Session
       }
       $this->done[$stream] = $record;
       unset($this->Streams[$stream], $this->uploading[$stream]);
+      if ($this->padBytes !== []) {
+         unset($this->padBytes[$stream]);
+      }
       if ($this->updated !== []) {
          unset($this->updated[$stream]);
       }
@@ -1780,6 +1800,7 @@ final class Session
       $this->Streams = [];
       $this->opened = 0;
       $this->uploading = [];
+      $this->padBytes = [];
 
       // :
       return false;

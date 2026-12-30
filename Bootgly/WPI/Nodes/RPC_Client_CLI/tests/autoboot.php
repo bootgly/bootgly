@@ -164,6 +164,8 @@ return new Suite(
             $tags = $Context->Metadata->all('x-tag');
             $bins = $Context->Metadata->all('x-data-bin');
             $auth = $Context->Metadata->get('authorization') ?? '';
+            $numAscii = $Context->Metadata->get('123');
+            $numBinRaw = $Context->Metadata->get('456-bin');
 
             if ($Context->Metadata->get('x-want-gzip') === '1') {
                $Context->compress = true;
@@ -189,6 +191,8 @@ return new Suite(
                   $bins[1] ?? '' ? bin2hex($bins[1]) : '',
                ],
                'auth' => $auth,
+               'num' => $numAscii,
+               'numBin' => $numBinRaw !== null ? bin2hex($numBinRaw) : null,
             ]);
             $Reply->index = $Request->count;
 
@@ -535,10 +539,10 @@ return new Suite(
                $Response->defer(static function (Response $Response) use (&$stats): void {
                   $stats['deferCancelStarted']++;
                   try {
-                     $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 10, Response: $Response);
+                     $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 15, Response: $Response);
                      $Req = new EchoRequest;
                      $Req->text = 'slow';
-                     $Req->delay = 3000;
+                     $Req->delay = 10000;
                      $Reply = $Client->call('/rpc.TestService/SlowUnary', $Req, EchoReply::class);
                      $Response->JSON->send(['done' => $Reply->Message->text]);
                   }
@@ -568,12 +572,12 @@ return new Suite(
             yield $Router->route('/defer/evict-open', static function (Request $Request, Response $Response) use (&$stats): Response {
                $Response->defer(static function (Response $Response) use (&$stats): void {
                   $stats['deferEvictOpenStarted']++;
-                  $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 10, Response: $Response);
+                  $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 15, Response: $Response);
                   $Stream = null;
                   try {
                      $Req = new EchoRequest;
                      $Req->text = 'evict-open';
-                     $Req->delay = 3000;
+                     $Req->delay = 10000;
                      $Stream = $Client->open('/rpc.TestService/SlowUnary', EchoReply::class, $Req);
                      $Reply = $Stream->wait();
                      $Response->JSON->send(['done' => $Reply->Message->text]);
@@ -634,13 +638,13 @@ return new Suite(
 
             yield $Router->route('/defer/constructed-before', static function (Request $Request, Response $Response) use (&$stats): Response {
                // R1-08: construct BEFORE $Response->defer(...) so lazy Cancellation observer attaches inside defer()
-               $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 10, Response: $Response);
+               $Client = new RPC_Client_CLI(Harness::URL_H2C, timeout: 15, Response: $Response);
                $Response->defer(static function (Response $Response) use ($Client, &$stats): void {
                   $stats['deferPreStarted']++;
                   try {
                      $Req = new EchoRequest;
                      $Req->text = 'pre-constructed';
-                     $Req->delay = 3000;
+                     $Req->delay = 10000;
                      $Reply = $Client->call('/rpc.TestService/SlowUnary', $Req, EchoReply::class);
                      $Response->JSON->send(['done' => $Reply->Message->text]);
                   }

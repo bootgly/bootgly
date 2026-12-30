@@ -23,6 +23,7 @@ use function substr_count;
 use function unserialize;
 use ErrorException;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 use TypeError;
 
@@ -242,7 +243,7 @@ abstract class Driver
     *
     * @param string $bytes The serialized record bytes.
     */
-   protected function decode (string $bytes): mixed
+   protected function decode (#[SensitiveParameter] string $bytes): mixed
    {
       $options = self::NAMELESS;
       // ? A lone text is read as text, whatever it holds

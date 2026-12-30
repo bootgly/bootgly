@@ -23,6 +23,7 @@ use function trim;
 use BackedEnum;
 use Closure;
 use Fiber;
+use InvalidArgumentException;
 use RuntimeException;
 use SensitiveParameter;
 use Stringable;
@@ -73,6 +74,8 @@ class SQL extends Database implements Awaiting, Querying
    // * Metadata
    private null|Schema $Schema = null;
    private int $replica = 0;
+   /** One-shot flag set by `pin()` so `query()` marks the `Operation` sensitive before `$Pool->assign()` runs. */
+   private bool $sensitive = false;
    /** @var WeakMap<object,float> */
    private WeakMap $Written;
    // ! The transaction each context has open through transact(), for the
@@ -128,12 +131,18 @@ class SQL extends Database implements Awaiting, Querying
     */
    public function query (string|Builder|Query $query, array $parameters = [], null|object $Scope = null): Operation
    {
+      $sensitive = $this->sensitive;
+      $this->sensitive = false;
+
       if (is_string($query) && $this->ReplicaPools === []) {
          if (trim($query) === '') {
-            throw new \InvalidArgumentException('SQL cannot be empty.');
+            throw new InvalidArgumentException('SQL cannot be empty.');
          }
 
          $Operation = new Operation(null, $query, $parameters, $this->Pool->Config->timeout);
+         if ($sensitive) {
+            $Operation->sensitive = true;
+         }
          $this->Pool->assign($Operation);
 
          return $Operation;
@@ -145,6 +154,9 @@ class SQL extends Database implements Awaiting, Querying
       //   would keep a destroyed request, and its sessions, until a GC run.
       $Pool = $this->route($Normalized, $this->resolve($Scope));
       $Operation = new Operation(null, $Normalized->SQL, $Normalized->parameters, $Pool->Config->timeout);
+      if ($sensitive) {
+         $Operation->sensitive = true;
+      }
 
       if ($Pool !== $this->Pool && $Normalized->reading) {
          $Operation->FallbackPool = $this->Pool;
@@ -251,7 +263,11 @@ class SQL extends Database implements Awaiting, Querying
       }
 
       // :
-      return static function (string $SQL, array $parameters = []) use (&$Target, &$PID, $Config, $dedicated, $inMemorySQLite): array {
+      return static function (string $SQL, #[SensitiveParameter] array $parameters = []) use (&$Target, &$PID, $Config, $dedicated, $inMemorySQLite): array {
+         if (trim($SQL) === '') {
+            throw new InvalidArgumentException('SQL cannot be empty.');
+         }
+
          $currentPID = (int) getmypid();
          if ($currentPID !== $PID) {
             if ($inMemorySQLite === false) {
@@ -261,20 +277,34 @@ class SQL extends Database implements Awaiting, Querying
             $PID = $currentPID;
          }
 
-         $Operation = $Target->query(new Query($SQL, $parameters, reading: false));
+         $Target->sensitive = true;
+         try {
+            $Operation = $Target->query(new Query($SQL, $parameters, reading: false));
+         }
+         finally {
+            $Target->sensitive = false;
+         }
+         $Operation->sensitive = true;
 
          try {
             $Target->await($Operation);
          }
          catch (RuntimeException $Exception) {
-            if ($Operation->code !== null && $Operation->code !== '') {
-               if (is_numeric($Operation->code)) {
-                  throw new RuntimeException($Exception->getMessage(), (int) $Operation->code, $Exception);
+            $code = $Operation->code;
+            $Operation->parameters = [];
+            $Operation->rows = [];
+            if ($Operation->Result !== null) {
+               $Operation->Result->rows = [];
+            }
+
+            if ($code !== null && $code !== '') {
+               if (is_numeric($code)) {
+                  throw new RuntimeException($Exception->getMessage(), (int) $code, $Exception);
                }
 
                $message = $Exception->getMessage();
-               if (str_contains($message, "SQLSTATE[{$Operation->code}]") === false) {
-                  $message = "SQLSTATE[{$Operation->code}]: {$message}";
+               if (str_contains($message, "SQLSTATE[{$code}]") === false) {
+                  $message = "SQLSTATE[{$code}]: {$message}";
                }
 
                throw new RuntimeException($message, 0, $Exception);

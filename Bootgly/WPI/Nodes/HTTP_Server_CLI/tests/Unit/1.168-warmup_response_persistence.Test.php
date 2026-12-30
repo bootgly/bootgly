@@ -285,6 +285,7 @@ Emitter::\$Instance->listen(RequestEvents::Received, static function () use (&\$
    \$UsesProp = new ReflectionProperty(View::class, 'uses');
    \$ContentProp = new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'content');
    \$FilesProp = new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'files');
+   \$RelaxedProp = new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'relaxed');
    file_put_contents('{$probe1}', json_encode([
       'code' => \$Res->code,
       'sent' => \$Res->sent,
@@ -293,6 +294,8 @@ Emitter::\$Instance->listen(RequestEvents::Received, static function () use (&\$
       'cache' => \$Res->cache,
       'cacheable' => \$Res->cacheable,
       'deferred' => \$Res->deferred,
+      'trailers' => \$Res->trailers,
+      'relaxed' => \$RelaxedProp->getValue(\$Res),
       'content' => \$ContentProp->getValue(\$Res),
       'files' => \$FilesProp->getValue(\$Res),
       'bodyRaw' => \$Res->Body->raw,
@@ -315,6 +318,8 @@ Emitter::\$Instance->listen(RequestEvents::Received, static function () use (&\$
    \$Response->View->export(['secret' => 'warmup-secret']);
    \$Response->stream = true;
    \$Response->cache = 60;
+   \$Response->trailers = ['x-warmup' => 'leak'];
+   (new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'relaxed'))->setValue(\$Response, true);
    \$Response->guard();
    \$Response->append('pre-yield-secret');
 
@@ -349,6 +354,7 @@ PHP);
                || str_contains($head, 'X-Warmup-App: bootgly') === false
                || str_contains($head, 'X-Tmp:')
                || str_contains($head, 'tmp=leak')
+               || str_contains($raw, 'x-warmup')
                || $body !== '<html><body><p>oi</p></body></html>'
             ) {
                $h1Ok = false;
@@ -376,6 +382,8 @@ PHP);
             && ($received1['stream'] ?? null) === false
             && ($received1['cache'] ?? null) === 0
             && ($received1['deferred'] ?? null) === false
+            && ($received1['trailers'] ?? null) === []
+            && ($received1['relaxed'] ?? null) === false
             && ($received1['content'] ?? null) === ''
             && ($received1['files'] ?? null) === []
             && ($received1['bodyRaw'] ?? null) === ''
@@ -440,9 +448,12 @@ Emitter::\$Instance->listen(RequestEvents::Received, static function () use (&\$
    }
    \$captured = true;
    \$Res = HTTP_Server_CLI::\$Response;
+   \$RelaxedProp = new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'relaxed');
    file_put_contents('{$probeAbort}', json_encode([
       'sent' => \$Res->sent,
       'touches' => \$Res->touches,
+      'trailers' => \$Res->trailers,
+      'relaxed' => \$RelaxedProp->getValue(\$Res),
       'sameHeader' => \$Res->Header === \$CapturedHeader,
       'hasBadDef' => isSet(\$Res->Resources->definitions['BadDef']),
       'hasBadMount' => isSet(\$Res->Resources->resources['BadMount']),
@@ -460,6 +471,8 @@ Emitter::\$Instance->listen(RequestEvents::Received, static function () use (&\$
       \$Response->mount(new class extends Resource {
          public function __construct () { parent::__construct(persistent: true); }
       }, 'BadMount');
+      \$Response->trailers = ['x-warmup-abort' => 'leak'];
+      (new ReflectionProperty(HTTP_Server_CLI\\Response::class, 'relaxed'))->setValue(\$Response, true);
       {$abortAction}
    }
 
@@ -480,6 +493,7 @@ PHP);
                      str_contains($head, '200 OK') === false
                      || str_contains($head, 'X-Pre: keep') === false
                      || str_contains($head, 'X-Bad:')
+                     || str_contains($raw, 'x-warmup-abort')
                      || $body !== '<factory><p>oi</p></factory>'
                   ) {
                      $abortOk = false;
@@ -495,6 +509,8 @@ PHP);
                is_array($receivedAbort) === false
                || ($receivedAbort['sent'] ?? null) !== false
                || ($receivedAbort['touches'] ?? null) !== 0
+               || ($receivedAbort['trailers'] ?? null) !== []
+               || ($receivedAbort['relaxed'] ?? null) !== false
                || ($receivedAbort['sameHeader'] ?? null) !== true
                || ($receivedAbort['hasBadDef'] ?? null) !== false
                || ($receivedAbort['hasBadMount'] ?? null) !== false

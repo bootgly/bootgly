@@ -345,5 +345,7 @@ return new Suite(
       '1.169-view_share_defer_and_resources_rollback',
       // # 1.7.0 (Phase 6b): DEC-16 sibling upload survival, DEC-18 late trailers, per-stream gRPC tune(), buffered HTTP/2 trailers (D6), and Stream::end() Trailers-Only
       '1.170-http2_phase6b_prerequisites',
+      // # 1.7.0 (Phase 10): D33 H1 encode-exception containment (live worker survival) & L2 trailer-aware 404/capture/replay
+      '1.171-phase10_security_remediation',
    ]
 );

@@ -44,6 +44,7 @@ use InvalidArgumentException;
 use PDOException;
 use ReflectionFunction;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
@@ -197,7 +198,7 @@ class Database extends Driver implements Atomic
    /**
     * @param array<int,string> $tags
     */
-   public function store (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+   public function store (string $key, #[SensitiveParameter] mixed $value, int $TTL = 0, array $tags = []): bool
    {
       $now = $this->now;
       $expires = self::expire($now, $TTL);
@@ -248,7 +249,7 @@ class Database extends Driver implements Atomic
    /**
     * @param array<int,string> $tags
     */
-   public function create (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+   public function create (string $key, #[SensitiveParameter] mixed $value, int $TTL = 0, array $tags = []): bool
    {
       $now = $this->now;
       $expires = self::expire($now, $TTL);
@@ -334,8 +335,8 @@ class Database extends Driver implements Atomic
     */
    public function swap (
       string $key,
-      mixed $expected,
-      mixed $value,
+      #[SensitiveParameter] mixed $expected,
+      #[SensitiveParameter] mixed $value,
       int $TTL = 0,
       array $tags = [],
    ): bool
@@ -386,7 +387,7 @@ class Database extends Driver implements Atomic
       return false;
    }
 
-   public function evict (string $key, mixed $expected): bool
+   public function evict (string $key, #[SensitiveParameter] mixed $expected): bool
    {
       // ? NAN is never strictly identical to any value (including itself)
       if (is_float($expected) && is_nan($expected)) {
@@ -773,9 +774,9 @@ class Database extends Driver implements Atomic
     */
    private function replace (
       string $hash,
-      string $expectedPayload,
+      #[SensitiveParameter] string $expectedPayload,
       string $prefix,
-      string $newPayload,
+      #[SensitiveParameter] string $newPayload,
       string $encodedTags,
       int $expires,
       int $now,
@@ -839,7 +840,7 @@ class Database extends Driver implements Atomic
    /**
     * Atomically delete one live row matching `$expectedPayload`.
     */
-   private function remove (string $hash, string $expectedPayload, int $now): bool
+   private function remove (string $hash, #[SensitiveParameter] string $expectedPayload, int $now): bool
    {
       $table = $this->table;
 
@@ -915,7 +916,7 @@ class Database extends Driver implements Atomic
     *
     * @return array{rows:array<int,array<string,mixed>>,affected:int}
     */
-   private function execute (string $SQL, array $parameters = []): array
+   private function execute (string $SQL, #[SensitiveParameter] array $parameters = []): array
    {
       $Runner = $this->resolve();
 
@@ -985,7 +986,7 @@ class Database extends Driver implements Atomic
     *
     * @return array{0:bool,1:mixed}
     */
-   private function unpack (mixed $payload): array
+   private function unpack (#[SensitiveParameter] mixed $payload): array
    {
       if (is_string($payload) === false || $payload === '') {
          return [false, null];
@@ -1099,7 +1100,7 @@ class Database extends Driver implements Atomic
     * Whether the serialized envelope of `$value` uniquely proves PHP `===`
     * equality and cannot match any float, object, enum or corrupt record.
     */
-   private static function weigh (mixed $value, int $levels = 8): bool
+   private static function weigh (#[SensitiveParameter] mixed $value, int $levels = 8): bool
    {
       // ?:
       if (is_array($value) === false) {
@@ -1124,7 +1125,7 @@ class Database extends Driver implements Atomic
    /**
     * Wrap and encode a value for portable `TEXT` storage.
     */
-   private static function encode (mixed $value): string
+   private static function encode (#[SensitiveParameter] mixed $value): string
    {
       return base64_encode(serialize(['v' => $value]));
    }

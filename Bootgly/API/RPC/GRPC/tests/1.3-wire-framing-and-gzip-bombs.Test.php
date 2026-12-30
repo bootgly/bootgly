@@ -25,6 +25,8 @@ use function str_repeat;
 use function strlen;
 use function substr;
 use InvalidArgumentException;
+use ReflectionParameter;
+use SensitiveParameter;
 
 use Bootgly\ACI\Tests\Suite\Test;
 use Bootgly\API\RPC\GRPC\Codes;
@@ -469,6 +471,14 @@ return new Test(
       yield assert(
          assertion: $floodCode === Codes::Internal,
          description: 'Wire::inflate() rejects zero-output FNAME/header overhead floods with Status(Internal)'
+      );
+
+      // # L3 (D33): Wire::feed($chunk) carries #[SensitiveParameter]
+      $feedChunkAttr = (new ReflectionParameter([Wire::class, 'feed'], 'chunk'))
+         ->getAttributes(SensitiveParameter::class) !== [];
+      yield assert(
+         assertion: $feedChunkAttr === true,
+         description: 'L3: Wire::feed($chunk) annotates $chunk with #[SensitiveParameter]'
       );
    }
 );

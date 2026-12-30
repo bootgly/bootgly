@@ -2821,6 +2821,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
 
                            $Target->source = null;
                            $Target->type = null;
+                           $Target->trailers = [];
                            $Target->cache = 0;
                            $Target->cacheable = true;
                            $Target->cacheGeneration = Cache::$generation;
@@ -2840,6 +2841,7 @@ class HTTP_Server_CLI extends TCP_Server_CLI implements HTTP, Server
                            $Target->processed = true;
                            $Target->sent = false;
                            $Target->deferred = false;
+                           $Target->relaxed = false;
                            if ($Target->committed || $Target->opening) {
                               $Target->opening = false;
                               $Target->committed = false;

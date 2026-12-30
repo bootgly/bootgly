@@ -130,7 +130,7 @@ class Cache
     * @throws RuntimeException When the driver's backend fails.
     * @param array<int,string> $tags
     */
-   public function store (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+   public function store (string $key, #[SensitiveParameter] mixed $value, int $TTL = 0, array $tags = []): bool
    {
       $TTL = $this->derive($TTL);
 
@@ -147,7 +147,7 @@ class Cache
     * @throws RuntimeException When the driver's backend fails.
     * @param array<int,string> $tags
     */
-   public function create (string $key, mixed $value, int $TTL = 0, array $tags = []): bool
+   public function create (string $key, #[SensitiveParameter] mixed $value, int $TTL = 0, array $tags = []): bool
    {
       $TTL = $this->derive($TTL);
 
@@ -166,8 +166,8 @@ class Cache
     */
    public function swap (
       string $key,
-      mixed $expected,
-      mixed $value,
+      #[SensitiveParameter] mixed $expected,
+      #[SensitiveParameter] mixed $value,
       int $TTL = 0,
       array $tags = [],
    ): bool
@@ -183,7 +183,7 @@ class Cache
       );
    }
 
-   public function evict (string $key, mixed $expected): bool
+   public function evict (string $key, #[SensitiveParameter] mixed $expected): bool
    {
       return $this->Driver->evict("{$this->prefix}{$key}", $expected);
    }

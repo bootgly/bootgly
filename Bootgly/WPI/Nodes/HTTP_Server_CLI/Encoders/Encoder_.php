@@ -28,6 +28,8 @@ use function strtolower;
 use function substr;
 use Closure;
 use Generator;
+use InvalidArgumentException;
+use LogicException;
 use Throwable;
 use WeakMap;
 
@@ -91,6 +93,8 @@ class Encoder_ extends Encoders
    private static bool $admittedStream = false;
    private static bool $admittedChunked = false;
    private static bool $admittedEncoded = false;
+   /** @var array<string,string|array<int,string>> */
+   private static array $admittedTrailers = [];
    // # Whether this request's replay already restored the cached representation
    //   into the response (see adopt()).
    private static bool $adopted = false;
@@ -201,6 +205,7 @@ class Encoder_ extends Encoders
          $Response->stream,
          $Response->chunked,
          $Response->encoded,
+         $Response->trailers,
          // ! `preset` is worker-persistent config, normally written once at
          //   boot — but it serializes into every response, so a middleware that
          //   writes one after $Next changes THIS response too. Omitting it let a
@@ -970,6 +975,7 @@ class Encoder_ extends Encoders
             self::$admittedStream = $Res->stream;
             self::$admittedChunked = $Res->chunked;
             self::$admittedEncoded = $Res->encoded;
+            self::$admittedTrailers = $Res->trailers;
             return $Res;
          }
 
@@ -1008,6 +1014,7 @@ class Encoder_ extends Encoders
          $beforeStream = false;
          $beforeChunked = false;
          $beforeEncoded = false;
+         $beforeTrailers = [];
          $beforeCacheable = true;
          $beforeProtocol = null;
          $beforeHints = '';
@@ -1018,6 +1025,7 @@ class Encoder_ extends Encoders
             $beforeStream = $Res->stream;
             $beforeChunked = $Res->chunked;
             $beforeEncoded = $Res->encoded;
+            $beforeTrailers = $Res->trailers;
             $beforeCacheable = $Res->cacheable;
             $beforeProtocol = $Res->Protocol;
             $beforeHints = $Res->hints;
@@ -1065,6 +1073,7 @@ class Encoder_ extends Encoders
                   && $Res->stream === $beforeStream
                   && $Res->chunked === $beforeChunked
                   && $Res->encoded === $beforeEncoded
+                  && $Res->trailers === $beforeTrailers
                   && $Res->cacheable === $beforeCacheable
                   && $Res->Protocol === $beforeProtocol
                   && $Res->hints === $beforeHints
@@ -1075,6 +1084,7 @@ class Encoder_ extends Encoders
                   && $Res->stream === false
                   && $Res->chunked === false
                   && $Res->encoded === false
+                  && $Res->trailers === []
                   && $Res->cacheable
                   && $Res->Protocol === null
                   && $Res->hints === ''
@@ -1417,6 +1427,7 @@ class Encoder_ extends Encoders
          self::$admittedStream = false;
          self::$admittedChunked = false;
          self::$admittedEncoded = false;
+         self::$admittedTrailers = [];
          self::$adopted = false;
          self::$handled = [];
          self::$mutated = false;
@@ -1578,6 +1589,7 @@ class Encoder_ extends Encoders
          self::$admittedStream = false;
          self::$admittedChunked = false;
          self::$admittedEncoded = false;
+         self::$admittedTrailers = [];
          self::$adopted = false;
          self::$handled = [];
          self::$mutated = false;
@@ -1722,6 +1734,7 @@ class Encoder_ extends Encoders
             self::$admittedStream = false;
             self::$admittedChunked = false;
             self::$admittedEncoded = false;
+            self::$admittedTrailers = [];
             self::$adopted = false;
             self::$handled = [];
             self::$mutated = false;
@@ -1967,6 +1980,7 @@ class Encoder_ extends Encoders
                self::$admittedStream = false;
                self::$admittedChunked = false;
                self::$admittedEncoded = false;
+               self::$admittedTrailers = [];
                self::$adopted = false;
                self::$handled = [];
                self::$mutated = false;
@@ -2164,6 +2178,7 @@ class Encoder_ extends Encoders
             && $Response->stream === self::$admittedStream
             && $Response->chunked === self::$admittedChunked
             && $Response->encoded === self::$admittedEncoded
+            && $Response->trailers === self::$admittedTrailers
          ) {
             $length = strlen(self::$wire);
             $Exchange?->finish($Response->code);
@@ -2277,28 +2292,23 @@ class Encoder_ extends Encoders
       try {
          // @ Encode HTTP Response
          $buffer = $Response->encode($Packages, $length);
-
-         // ? Route response cache opt-in — store the built wire bytes (never
-         //   stash a response carrying a pressure-injected `Connection: close`)
-         if ($Response->cache !== 0 && $pressured === false) {
-            // ! Any mediated lifecycle is per-request by policy. Raw final wire
-            //   cannot retain source/precedence ownership for Received listeners,
-            //   generic middleware or Handled output, so only an unmediated
-            //   handler representation may enter the shared route cache.
-            if (
-               self::$mediated === false // @phpstan-ignore identical.alwaysTrue, booleanAnd.alwaysFalse
-               && self::$mutated === false // @phpstan-ignore identical.alwaysTrue
-            ) {
-               $Response->stash($buffer);
-            }
-            else {
-               $Response->cache = 0;
-            }
-         }
+      }
+      catch (LogicException|InvalidArgumentException $Throwable) {
+         return self::contain(
+            $Throwable,
+            $Packages,
+            $Request,
+            $Response,
+            $Exchange,
+            $stream,
+            $isHTTP1,
+            $deferrals,
+            $length,
+         );
       }
       catch (Throwable $Throwable) {
-         // ! No final wire exists if adoption, serialization or cache
-         //   preparation fails. Close accounting without inventing a status
+         // ! No final wire exists if an unexpected Throwable escapes
+         //   serialization. Close accounting without inventing a status
          //   and preserve the caller-visible Throwable contract.
          if (self::$deferrals !== $deferrals && $isHTTP1) {
             self::$Tainted ??= new WeakMap;
@@ -2309,6 +2319,42 @@ class Encoder_ extends Encoders
          }
          $Exchange?->finish(null);
          throw $Throwable;
+      }
+
+      // ? Route response cache opt-in — store the built wire bytes (never
+      //   stash a response carrying a pressure-injected `Connection: close`)
+      if ($Response->cache !== 0 && $pressured === false) {
+         // ! Any mediated lifecycle is per-request by policy. Raw final wire
+         //   cannot retain source/precedence ownership for Received listeners,
+         //   generic middleware or Handled output, so only an unmediated
+         //   handler representation may enter the shared route cache.
+         if (
+            self::$mediated === false // @phpstan-ignore identical.alwaysTrue, booleanAnd.alwaysFalse
+            && self::$mutated === false // @phpstan-ignore identical.alwaysTrue
+         ) {
+            try {
+               $Response->stash($buffer);
+            }
+            catch (Throwable $Throwable) {
+               $Response->cache = 0;
+               try {
+                  Throwables::notify($Throwable, [
+                     'interface' => 'WPI',
+                     'phase' => 'Cache',
+                     'method' => $Request->method,
+                     'URI' => explode('?', $Request->URI, 2)[0],
+                     'peer' => $Request->peer,
+                  ]);
+               }
+               catch (Throwable $NotifyError) {
+                  Throwables::drop($NotifyError);
+               }
+               Throwables::drop($Throwable);
+            }
+         }
+         else {
+            $Response->cache = 0;
+         }
       }
 
       // @ Commit only after the final representation is serializable.
@@ -2401,6 +2447,117 @@ class Encoder_ extends Encoders
       if ($Packages->Template === null) {
          $Request->shed();
       }
+
+      // :
+      return $buffer;
+   }
+
+   /**
+    * Contain an encode-time contract/validation failure (`LogicException` /
+    * `InvalidArgumentException`, e.g. HTTP/1.0 trailers or malformed trailer
+    * fields) into a bounded error response without terminating the worker.
+    *
+    * Outlined from `encode()` so the hot path stays compact for the tracing JIT
+    * and `Encoder_Testing` shares the exact same containment contract.
+    *
+    * @param int<0, max>|null $length
+    * @param-out int<0, max> $length
+    */
+   public static function contain (
+      Throwable $Throwable,
+      TCPPackages $Packages,
+      Request $Request,
+      Response $Response,
+      null|Exchange $Exchange,
+      int $stream,
+      bool $isHTTP1,
+      int $deferrals,
+      null|int &$length,
+   ): string
+   {
+      if (self::$bound === false) {
+         self::bind();
+      }
+
+      // ? Pure HTTP/1.0 trailer version mismatch answers 505 without error-log
+      //   amplification from unauthenticated hostile probes; every other
+      //   encode/trailer validation failure reports once and answers 500.
+      $unsupported = $isHTTP1
+         && $Request->protocol === 'HTTP/1.0'
+         && $Response->trailers !== []
+         && $Throwable::class === LogicException::class;
+      $Response->trailers = [];
+      $Response->cache = 0;
+
+      if ($unsupported === false) {
+         try {
+            Throwables::notify($Throwable, [
+               'interface' => 'WPI',
+               'phase' => 'Encode',
+               'method' => $Request->method,
+               'URI' => explode('?', $Request->URI, 2)[0],
+               'peer' => $Request->peer,
+            ]);
+         }
+         catch (Throwable $NotifyError) {
+            Throwables::drop($NotifyError);
+         }
+      }
+      Throwables::drop($Throwable);
+
+      if ($isHTTP1 === false) {
+         $H2 = $Packages->decoded;
+         if ($H2 instanceof Decoder_HTTP2) {
+            $Exchange?->finish(500);
+            $H2->deny($stream, 500);
+            if ($Packages->Template === null) {
+               $Request->shed();
+            }
+            if (
+               $Packages->rejected
+               || $Packages->Connection->status > Connections::STATUS_ESTABLISHED
+               || $Packages->lingering > 0
+            ) {
+               $length = 0;
+
+               return '';
+            }
+            $raw = $H2->outbox;
+            $H2->outbox = '';
+            $length = strlen($raw);
+
+            return $raw;
+         }
+
+         $Exchange?->finish(null);
+         if ($Packages->Template === null) {
+            $Request->shed();
+         }
+         $length = 0;
+
+         return '';
+      }
+
+      $status = $unsupported ? 505 : 500;
+      $Exchange?->finish($status);
+      $Packages->closeAfterWrite = true;
+      if (self::$deferrals !== $deferrals) {
+         self::$Tainted ??= new WeakMap;
+         self::$Tainted[$Request] = true;
+      }
+      if ($Packages->decoded === $Request) {
+         $Packages->decoded = null;
+      }
+      if ($Packages->Template === null) {
+         $Request->shed();
+      }
+
+      $buffer = $unsupported
+         ? "HTTP/1.0 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+         : ($Request->protocol === 'HTTP/1.0'
+            ? "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            : "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      $length = strlen($buffer);
 
       // :
       return $buffer;

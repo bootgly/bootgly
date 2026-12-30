@@ -688,6 +688,7 @@ final class RPC_Client_CLI
       // @ Export application metadata (stripping transport-owned, pseudo-, and reserved `grpc-*` fields)
       if ($Metadata !== null && $Metadata->empty === false) {
          foreach ($Metadata->export() as $name => $value) {
+            $name = (string) $name;
             if (
                $name === ''
                || $name[0] === ':'
