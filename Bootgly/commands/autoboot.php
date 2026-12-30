@@ -8,7 +8,6 @@ return [
 
    new TestCommand,
    new LintCommand,
-   new ProtoCommand,
 
    new ProjectsCommand,
    new ProjectCommand,
