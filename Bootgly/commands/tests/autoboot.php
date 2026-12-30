@@ -130,5 +130,7 @@ return new Suite(
       '5.3-schedule-error-context',
       // # 1.7.0: migrate create --template=cache CLI generator
       '13.5-migrate-cache-template',
+      // # 1.7.0: proto3 schema reader, validator & PHP codegen CLI (`bootgly proto`)
+      '15.1-proto-command',
    ]
 );

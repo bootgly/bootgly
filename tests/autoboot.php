@@ -329,5 +329,8 @@ return new Suites(
       // # 1.7.0: WPI/Nodes/RPC_Client_CLI — live gRPC over HTTP/2 client transport
       //   (appended last to keep every suite index above stable)
       'Bootgly/WPI/Nodes/RPC_Client_CLI/tests/',
+      // # 1.7.0: ABI/Data/Protobuf/Proto — pure-PHP proto3 parser, resolver & PHP codegen
+      //   (appended last to keep every suite index above stable)
+      'Bootgly/ABI/Data/Protobuf/Proto/tests/',
    ]
 );
