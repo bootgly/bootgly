@@ -637,7 +637,7 @@ PHP;
             $splitBufs[$sid] = ($splitBufs[$sid] ?? '') . $fr['payload'];
          }
          else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-            $splitDone[$sid] = Harness::decode($fr['payload'])['grpc-status'] ?? '';
+            $splitDone[$sid] = Harness::decode($fr['payload'], $fr['fields'] ?? null)['grpc-status'] ?? '';
          }
       }
       $splitExact = count($splitDone) === 10;
@@ -682,7 +682,7 @@ PHP;
             $rstBufs[$sid] = ($rstBufs[$sid] ?? '') . $fr['payload'];
          }
          else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-            $rstDone[$sid] = Harness::decode($fr['payload'])['grpc-status'] ?? '';
+            $rstDone[$sid] = Harness::decode($fr['payload'], $fr['fields'] ?? null)['grpc-status'] ?? '';
          }
       }
       $rstExact = count($rstDone) === 5 && isSet($rstDone[$cancelledSid]) === false;
@@ -749,14 +749,14 @@ PHP;
             continue;
          }
          if ($sid === 9 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-            $clBadRst = (Harness::decode($fr['payload'])[':status'] ?? '') !== '200';
+            $clBadRst = (Harness::decode($fr['payload'], $fr['fields'] ?? null)[':status'] ?? '') !== '200';
             continue;
          }
          if ($fr['type'] === HTTP2::FRAME_DATA) {
             $clBufs[$sid] = ($clBufs[$sid] ?? '') . $fr['payload'];
          }
          else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-            $clDone[$sid] = Harness::decode($fr['payload'])['grpc-status'] ?? '';
+            $clDone[$sid] = Harness::decode($fr['payload'], $fr['fields'] ?? null)['grpc-status'] ?? '';
          }
       }
       $ClClient->close();

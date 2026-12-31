@@ -69,6 +69,7 @@ use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Errors;
 use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
+use Bootgly\WPI\Modules\HTTP2\HPACK\Table;
 use Bootgly\WPI\Modules\HTTP2\Settings;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI as Server;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
@@ -226,6 +227,30 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    private const int FLAG_INLINE_CONSUMED    = 1 << 58;
    private const int FLAG_MEMO_NO_INLINE     = 1 << 59;
    private const int FLAG_SYNC_HEADS         = 1 << 60;
+   // @ Packed `$refusals` bit layout (64-bit int; preserves exact 76 backed slots / 1,280 B bin):
+   //   bits 0..31  = post-retire stream refusals (`0..2^32-1`),
+   //   bits 32..39 = per-block CONTINUATION frame count (`0..255`, cap 64),
+   //   bit 40      = `FLAG_TABLE_PENDING` (peer changed `SETTINGS_HEADER_TABLE_SIZE` while `$Outbound === null`),
+   //   bits 41..52 = interval minimum `SETTINGS_HEADER_TABLE_SIZE` capped to `0..2048`,
+   //   bit 53      = `FLAG_TABLE_ZERO` (active outbound table ceiling is `0` while `$Outbound === null`),
+   //   bit 54      = `FLAG_TABLE_CAPPED` (peer decoder already signaled `Table::MAX_SIZE` while `$Outbound === null`),
+   //   bits 55..56 = `RESPONDED` count (`0..3`) within the current second,
+   //   bits 57..62 = `RESPONDED_SEC` (`time() & 0x3F`, 6-bit second stamp; promotes
+   //                 on the 4th response in the same wall-clock second so 1–3-request
+   //                 short connections and steady `<= 2 req/s` keep-alives stay 0 B
+   //                 even under second-boundary pacing jitter).
+   private const int REFUSAL_MASK            = 0xFFFF_FFFF;
+   private const int CONTINUATION_SHIFT      = 32;
+   private const int CONTINUATION_MASK       = 0xFF;
+   private const int FLAG_TABLE_PENDING      = 1 << 40;
+   private const int TABLE_MIN_SHIFT         = 41;
+   private const int TABLE_MIN_MASK          = 0xFFF;
+   private const int FLAG_TABLE_ZERO         = 1 << 53;
+   private const int FLAG_TABLE_CAPPED       = 1 << 54;
+   private const int RESPONDED_SHIFT         = 55;
+   private const int RESPONDED_MASK          = 0x3;
+   private const int RESPONDED_SEC_SHIFT     = 57;
+   private const int RESPONDED_SEC_MASK      = 0x3F;
 
    // * Config
    /** @var int<0, 4294967295> Advertised + enforced SETTINGS_MAX_CONCURRENT_STREAMS */
@@ -420,7 +445,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    // # Packed post-settle control-frame rate window (`($window << 16) | $count`, H-HSC-18)
    private int $controlFrame;
    private int $emptyWindow;
-   private int $continuations;
+   /** Lazily allocated outbound HPACK dynamic encoder table (`null` while idle / disabled). */
+   public private(set) null|Table $Outbound = null;
    // # Packed counters & flags: bits 0..15 `emptyCount`, bits 16..47 `retiredFrames`,
    //   bit 48 `FLAG_EXACT` (`static::class === self::class`), bit 49 `FLAG_WATCH_DIRTY`,
    //   bit 50 `FLAG_HAS_MORE`, bit 51 `FLAG_READ_MORE`, bit 52 `FLAG_PUMPING`,
@@ -578,7 +604,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->refusals = 0;
       $this->controlFrame = 0;
       $this->emptyWindow = 0;
-      $this->continuations = 0;
+      $this->Outbound = null;
       $this->counters = static::class === self::class ? self::FLAG_EXACT : 0;
       $this->weighCache = -1;
       $this->syncStream = 0;
@@ -1325,7 +1351,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
                $this->expected = $stream;
                $this->fragments = $data;
-               $this->continuations = 0;
+               $this->refusals &= ~(self::CONTINUATION_MASK << self::CONTINUATION_SHIFT);
                break;
 
             case self::FRAME_CONTINUATION:
@@ -1335,7 +1361,10 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                }
 
                // ? Per-block CONTINUATION frame count cap (bounds empty-frame floods)
-               if (++$this->continuations > self::MAX_CONTINUATIONS) {
+               $continuations = (($this->refusals >> self::CONTINUATION_SHIFT) & self::CONTINUATION_MASK) + 1;
+               $this->refusals = ($this->refusals & ~(self::CONTINUATION_MASK << self::CONTINUATION_SHIFT))
+                  | (($continuations & self::CONTINUATION_MASK) << self::CONTINUATION_SHIFT);
+               if ($continuations > self::MAX_CONTINUATIONS) {
                   return $this->fail($Package, Errors::EnhanceYourCalm, 'too many CONTINUATION frames');
                }
 
@@ -1365,7 +1394,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                // ?: Block complete?
                if (($flags & self::FLAG_END_HEADERS) !== 0) {
                   $this->expected = 0;
-                  $this->continuations = 0;
+                  $this->refusals &= ~(self::CONTINUATION_MASK << self::CONTINUATION_SHIFT);
                   $block = $this->fragments;
                   $this->fragments = '';
                   $trailed = $this->trailing;
@@ -1471,6 +1500,17 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                $error = $this->Remote->parse($data);
                if ($error !== null) {
                   return $this->fail($Package, $error, 'invalid SETTINGS');
+               }
+               // @ Propagate peer SETTINGS_HEADER_TABLE_SIZE updates in exact
+               //   intra-frame order so RFC 7541 §4.2 interval minimums are preserved.
+               if ($data !== '') {
+                  for ($settingsOffset = 0, $settingsLen = strlen($data); $settingsOffset < $settingsLen; $settingsOffset += 6) {
+                     if ($data[$settingsOffset] === "\x00" && $data[$settingsOffset + 1] === "\x01") {
+                        /** @var array{1: int<0, 4294967295>} $tablePair */
+                        $tablePair = unpack('N', $data, $settingsOffset + 2);
+                        $this->tune($tablePair[1]);
+                     }
+                  }
                }
                $delta = $this->Remote->window - $window;
                if ($delta !== 0 && $this->RawStreams !== []) {
@@ -2109,7 +2149,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->counters &= ~self::FLAG_SYNC_HEADS;
       $this->memoBlock = '';
       $this->memo = null;
-      $this->continuations = 0;
+      $this->Outbound = null;
       if ($this->reclaimable && $this->Package !== null) {
          $this->unmark($this->Package);
       }
@@ -2382,7 +2422,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          //    no later GOAWAY may name it.
          if ($this->retired) {
             $this->peak = $stream;
-            if (++$this->refusals > max(1, static::$streams)) {
+            $refusals = ($this->refusals & self::REFUSAL_MASK) + 1;
+            $this->refusals = ($this->refusals & ~self::REFUSAL_MASK) | ($refusals & self::REFUSAL_MASK);
+            if ($refusals > max(1, static::$streams)) {
                return $this->fail($Package, Errors::EnhanceYourCalm, 'post-retire stream flood');
             }
             $this->reset($stream, Errors::RefusedStream);
@@ -3076,7 +3118,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
 
          if ($this->retired) {
             $this->peak = $stream;
-            if (++$this->refusals > max(1, static::$streams)) {
+            $refusals = ($this->refusals & self::REFUSAL_MASK) + 1;
+            $this->refusals = ($this->refusals & ~self::REFUSAL_MASK) | ($refusals & self::REFUSAL_MASK);
+            if ($refusals > max(1, static::$streams)) {
                return $this->fail($Package, Errors::EnhanceYourCalm, 'post-retire stream flood');
             }
             $this->reset($stream, Errors::RefusedStream);
@@ -3778,7 +3822,9 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          }
       }
       if ($this->retired) {
-         if (++$this->refusals > max(1, static::$streams)) {
+         $refusals = ($this->refusals & self::REFUSAL_MASK) + 1;
+         $this->refusals = ($this->refusals & ~self::REFUSAL_MASK) | ($refusals & self::REFUSAL_MASK);
+         if ($refusals > max(1, static::$streams)) {
             return $this->fail($Package, Errors::EnhanceYourCalm, 'post-retire stream flood');
          }
          $this->reset($stream, Errors::RefusedStream);
@@ -4817,7 +4863,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
          self::FRAME_HEADERS,
          self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
          $stream,
-         HPACK::encode($fields)
+         $this->prepend() . HPACK::encode($fields)
       );
 
       // @ RST only when the peer may still send on the stream — after our
@@ -5386,7 +5432,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                if ($hasTrailers) {
                   $trailersBlock = $Stream->trailers;
                   $Stream->trailers = null;
-                  $parts[] = self::trail($stream, $trailersBlock, $limit);
+                  $parts[] = $this->trail($stream, $trailersBlock, $limit);
                }
                continue;
             }
@@ -5457,7 +5503,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                if ($hasTrailers) {
                   $trailersBlock = $Stream->trailers;
                   $Stream->trailers = null;
-                  $parts[] = self::trail($stream, $trailersBlock, $limit);
+                  $parts[] = $this->trail($stream, $trailersBlock, $limit);
                }
                continue;
             }
@@ -5631,7 +5677,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
             if ($hasTrailers) {
                $trailersBlock = $Stream->trailers;
                $Stream->trailers = null;
-               $parts[] = self::trail($stream, $trailersBlock, $limit);
+               $parts[] = $this->trail($stream, $trailersBlock, $limit);
             }
          }
       }
@@ -5650,7 +5696,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       ) {
          $trailersBlock = $Stream->trailers;
          $Stream->trailers = null;
-         $parts[] = self::trail($stream, $trailersBlock, $limit);
+         $parts[] = $this->trail($stream, $trailersBlock, $limit);
       }
 
       // @ Compact consumed backlog prefix once per drain() once it crosses
@@ -5993,7 +6039,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
                   self::FRAME_HEADERS,
                   self::FLAG_END_HEADERS | self::FLAG_END_STREAM,
                   $id,
-                  HPACK::encode([[':status', '408']])
+                  $this->prepend() . HPACK::encode([[':status', '408']])
                );
             }
             $this->outbox .= Frame::pack(
@@ -6547,7 +6593,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       $this->counters &= ~self::FLAG_SYNC_HEADS;
       $this->memoBlock = '';
       $this->memo = null;
-      $this->continuations = 0;
+      $this->Outbound = null;
       if ($this->reclaimable && $this->Package !== null) {
          $this->unmark($this->Package);
       }
@@ -7516,11 +7562,181 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    }
 
    /**
+    * Flush any pending RFC 7541 §4.2 / §6.3 Dynamic Table Size Update prefix
+    * ahead of a context-free outbound header block (`deny()`, `expire()`,
+    * `drain()` trailers, `103` hints, `SSE`, `Writer`).
+    *
+    * @internal
+    */
+   public function prepend (): string
+   {
+      if ($this->Outbound !== null) {
+         return $this->Outbound->flush();
+      }
+      if (($this->refusals & self::FLAG_TABLE_PENDING) === 0) {
+         return '';
+      }
+
+      $min = ($this->refusals >> self::TABLE_MIN_SHIFT) & self::TABLE_MIN_MASK;
+      $target = $this->Remote->table > Table::MAX_SIZE ? Table::MAX_SIZE : $this->Remote->table;
+      $wasZero = ($this->refusals & self::FLAG_TABLE_ZERO) !== 0;
+      $this->refusals &= ~(self::FLAG_TABLE_PENDING | (self::TABLE_MIN_MASK << self::TABLE_MIN_SHIFT));
+
+      if ($target === 0) {
+         $this->refusals = ($this->refusals & ~self::FLAG_TABLE_CAPPED) | self::FLAG_TABLE_ZERO;
+
+         return "\x20";
+      }
+
+      $effectiveMin = ($wasZero && $min === 0) ? $target : $min;
+      if ($target === Table::MAX_SIZE) {
+         $this->refusals = ($this->refusals & ~self::FLAG_TABLE_ZERO) | self::FLAG_TABLE_CAPPED;
+
+         return Table::announce($effectiveMin, $target);
+      }
+
+      $this->refusals &= ~(self::FLAG_TABLE_ZERO | self::FLAG_TABLE_CAPPED);
+      $Out = new Table($target, pending: $effectiveMin);
+      $this->Outbound = $Out;
+
+      return $Out->flush();
+   }
+
+   /**
+    * Lazily equip `$this->Outbound` on active connections (`0 B` extra when
+    * idle, under `SETTINGS_HEADER_TABLE_SIZE=0`, or on 1–3-request short
+    * connections and steady `<= 2 req/s` keep-alives whose peer advertises
+    * `>= MAX_SIZE`, even under second-boundary pacing jitter; peers advertising
+    * `1..MAX_SIZE-1` allocate on the first response so their smaller ceiling is
+    * tracked immediately). Returns any pending RFC 7541 §6.3 Dynamic Table Size
+    * Update prefix that must be prepended to a context-free block (`''` once
+    * `$this->Outbound` is equipped or when no size update is pending).
+    *
+    * @internal
+    */
+   public function equip (): string
+   {
+      if ($this->Outbound !== null) {
+         return '';
+      }
+
+      $refusals = $this->refusals;
+      if (($refusals & self::FLAG_TABLE_PENDING) === 0 && ($refusals & self::FLAG_TABLE_ZERO) !== 0) {
+         return '';
+      }
+
+      $nowSec = time() & self::RESPONDED_SEC_MASK;
+      $responded = ($refusals >> self::RESPONDED_SHIFT) & self::RESPONDED_MASK;
+      $prevSec = ($refusals >> self::RESPONDED_SEC_SHIFT) & self::RESPONDED_SEC_MASK;
+      $inSec = ($responded > 0 && $prevSec === $nowSec) ? $responded : 0;
+
+      if (($refusals & self::FLAG_TABLE_PENDING) !== 0) {
+         $min = ($refusals >> self::TABLE_MIN_SHIFT) & self::TABLE_MIN_MASK;
+         $target = $this->Remote->table > Table::MAX_SIZE ? Table::MAX_SIZE : $this->Remote->table;
+         $wasZero = ($refusals & self::FLAG_TABLE_ZERO) !== 0;
+         $next = $inSec < 3 ? $inSec + 1 : 3;
+         $this->refusals = ($refusals & ~(
+            self::FLAG_TABLE_PENDING
+            | (self::TABLE_MIN_MASK << self::TABLE_MIN_SHIFT)
+            | (self::RESPONDED_MASK << self::RESPONDED_SHIFT)
+            | (self::RESPONDED_SEC_MASK << self::RESPONDED_SEC_SHIFT)
+         )) | ($next << self::RESPONDED_SHIFT) | ($nowSec << self::RESPONDED_SEC_SHIFT);
+
+         if ($target === 0) {
+            $this->refusals = ($this->refusals & ~self::FLAG_TABLE_CAPPED) | self::FLAG_TABLE_ZERO;
+
+            return "\x20";
+         }
+
+         $effectiveMin = ($wasZero && $min === 0) ? $target : $min;
+         if ($inSec < 3 && $target === Table::MAX_SIZE) {
+            $this->refusals = ($this->refusals & ~self::FLAG_TABLE_ZERO) | self::FLAG_TABLE_CAPPED;
+
+            return Table::announce($effectiveMin, $target);
+         }
+
+         $this->refusals &= ~(self::FLAG_TABLE_ZERO | self::FLAG_TABLE_CAPPED);
+         $this->Outbound = new Table($target, pending: $effectiveMin);
+
+         return '';
+      }
+
+      // @ Promote on the 4th response within the same wall-clock second so
+      //   1–3-request short connections and steady `<= 2 req/s` keep-alives
+      //   stay zero-allocation even under second-boundary pacing jitter.
+      if ($inSec < 3) {
+         $this->refusals = ($refusals & ~(
+            (self::RESPONDED_MASK << self::RESPONDED_SHIFT)
+            | (self::RESPONDED_SEC_MASK << self::RESPONDED_SEC_SHIFT)
+         )) | (($inSec + 1) << self::RESPONDED_SHIFT) | ($nowSec << self::RESPONDED_SEC_SHIFT);
+
+         return '';
+      }
+
+      $target = $this->Remote->table > Table::MAX_SIZE ? Table::MAX_SIZE : $this->Remote->table;
+      if ($target === 0) {
+         $this->refusals = ($this->refusals & ~self::FLAG_TABLE_CAPPED) | self::FLAG_TABLE_ZERO;
+
+         return '';
+      }
+
+      $cappedAlready = ($this->refusals & self::FLAG_TABLE_CAPPED) !== 0;
+      $this->refusals &= ~self::FLAG_TABLE_CAPPED;
+      $this->Outbound = new Table($target, pending: $cappedAlready ? -1 : $target);
+
+      return '';
+   }
+
+   /**
+    * Apply a peer `SETTINGS_HEADER_TABLE_SIZE` value without allocating
+    * `$Outbound` on idle connections.
+    */
+   private function tune (int $size): void
+   {
+      if ($this->Outbound !== null) {
+         $this->Outbound->resize($size);
+
+         return;
+      }
+
+      $capped = $size > Table::MAX_SIZE ? Table::MAX_SIZE : $size;
+      if (($this->refusals & self::FLAG_TABLE_PENDING) !== 0) {
+         $prevMin = ($this->refusals >> self::TABLE_MIN_SHIFT) & self::TABLE_MIN_MASK;
+         if ($capped < $prevMin) {
+            $this->refusals = ($this->refusals & ~(self::TABLE_MIN_MASK << self::TABLE_MIN_SHIFT))
+               | ($capped << self::TABLE_MIN_SHIFT);
+         }
+
+         return;
+      }
+
+      if (($this->refusals & self::FLAG_TABLE_ZERO) !== 0) {
+         $needsUpdate = $capped !== 0;
+      }
+      else if (($this->refusals & self::FLAG_TABLE_CAPPED) !== 0) {
+         $needsUpdate = $capped !== Table::MAX_SIZE;
+      }
+      else {
+         $needsUpdate = $size < 4096;
+      }
+
+      if ($needsUpdate) {
+         $this->refusals = ($this->refusals & ~(self::TABLE_MIN_MASK << self::TABLE_MIN_SHIFT))
+            | self::FLAG_TABLE_PENDING
+            | ($capped << self::TABLE_MIN_SHIFT);
+      }
+   }
+
+   /**
     * Pack an encoded HPACK trailer block as HEADERS(END_STREAM) plus any
     * CONTINUATION frames sized to the peer frame limit.
     */
-   private static function trail (int $stream, string $block, int $limit): string
+   private function trail (int $stream, string $block, int $limit): string
    {
+      $prefix = $this->prepend();
+      if ($prefix !== '') {
+         $block = "{$prefix}{$block}";
+      }
       $size = strlen($block);
       if ($size <= $limit) {
          return Frame::pack(

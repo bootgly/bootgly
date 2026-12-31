@@ -34,9 +34,9 @@ require_once __DIR__ . '/Client.php';
 return new Test(
    description: 'It should serve live HTTP/2 server streaming (early 401 curl + 100x zero-churn, full-duplex + trailers, sibling isolation, BodyParser, DEC-5)',
    test: new Assertions(Case: function (): Generator {
-      $Decode = static function (string $block): array {
+      $Decode = static function (array $frame): array {
          $map = [];
-         foreach ((new HPACK)->decode($block, PHP_INT_MAX) ?? [] as [$n, $v]) {
+         foreach ($frame['fields'] ?? [] as [$n, $v]) {
             if (isSet($map[$n])) {
                if (is_array($map[$n]) === false) {
                   $map[$n] = [$map[$n]];
@@ -117,7 +117,7 @@ return new Test(
             continue;
          }
          if ($fr['type'] === HTTP2::FRAME_HEADERS) {
-            $earlyStatus = (string) ($Decode($fr['payload'])[':status'] ?? '');
+            $earlyStatus = (string) ($Decode($fr)[':status'] ?? '');
          }
          else if ($fr['type'] === HTTP2::FRAME_DATA) {
             $earlyBody .= $fr['payload'];
@@ -144,7 +144,7 @@ return new Test(
             break;
          }
          if ($fr['stream'] === 3 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-            $nextStatus = (string) ($Decode($fr['payload'])[':status'] ?? '');
+            $nextStatus = (string) ($Decode($fr)[':status'] ?? '');
          }
       }
       $Early->close();
@@ -192,7 +192,7 @@ return new Test(
                continue;
             }
             if ($fr['type'] === HTTP2::FRAME_HEADERS) {
-               $hdrs = $Decode($fr['payload']);
+               $hdrs = $Decode($fr);
                if (($hdrs[':status'] ?? '') === '401') {
                   $sawHead = true;
                }
@@ -274,7 +274,7 @@ return new Test(
             break;
          }
          if ($fr['stream'] === 1 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-            $gotEarlyHead = ($Decode($fr['payload'])[':status'] ?? '') === '200'
+            $gotEarlyHead = ($Decode($fr)[':status'] ?? '') === '200'
                && ($fr['flags'] & HTTP2::FLAG_END_STREAM) === 0;
          }
          else if ($fr['stream'] === 1 && $fr['type'] === HTTP2::FRAME_DATA) {
@@ -302,7 +302,7 @@ return new Test(
             $restBody .= $fr['payload'];
          }
          else if ($fr['stream'] === 1 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-            $respTrailers = $Decode($fr['payload']);
+            $respTrailers = $Decode($fr);
             $ended = ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0;
          }
       }
@@ -388,7 +388,7 @@ return new Test(
             break;
          }
          if ($fr['stream'] === 7 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-            $limitStatus = (string) ($Decode($fr['payload'])[':status'] ?? '');
+            $limitStatus = (string) ($Decode($fr)[':status'] ?? '');
          }
       }
 

@@ -228,7 +228,7 @@ return new Test(
                $sibData .= $fr['payload'];
             }
             else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-               $tr = Harness::decode($fr['payload']);
+               $tr = Harness::decode($fr['payload'], $fr['fields'] ?? null);
                $sibStatus = (string) ($tr['grpc-status'] ?? '');
                $sibDone = true;
             }
@@ -238,7 +238,7 @@ return new Test(
             $unaryData[$sid] = ($unaryData[$sid] ?? '') . $fr['payload'];
          }
          else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-            $tr = Harness::decode($fr['payload']);
+            $tr = Harness::decode($fr['payload'], $fr['fields'] ?? null);
             if (($tr['grpc-status'] ?? '') === '0') {
                $unaryOk++;
             }
@@ -283,7 +283,7 @@ return new Test(
             $s1Data .= $fr['payload'];
          }
          else if ($fr['type'] === HTTP2::FRAME_HEADERS && ($fr['flags'] & HTTP2::FLAG_END_STREAM) !== 0) {
-            $s1Trailers = Harness::decode($fr['payload']);
+            $s1Trailers = Harness::decode($fr['payload'], $fr['fields'] ?? null);
             $s1Done = true;
          }
       }

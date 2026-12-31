@@ -1666,8 +1666,14 @@ return new Test(
          $resetEncoderCache();
          [$ConnE, $sE, $cE] = $makePair();
          $H2E = new Decoder_HTTP2;
-         (new ReflectionProperty(Decoder_HTTP2::class, 'Package'))->setValue($H2E, $ConnE);
          $ConnE->decoded = $H2E;
+         // ! Feed real wire SETTINGS_HEADER_TABLE_SIZE=0 so section C exercises the static context-free 1-frame prefix cache
+         $zeroWireE = HTTP2::PREFACE . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, pack('nN', 1, 0));
+         $H2E->decode($ConnE, $zeroWireE, strlen($zeroWireE));
+         $H2E->outbox = '';
+         if ($H2E->prepend() !== "\x20") {
+            throw new RuntimeException('Expected \\x20 Dynamic Table Size Update after wire SETTINGS_HEADER_TABLE_SIZE=0.');
+         }
 
          $decodeHeaderMap = static function (string $payload): array {
             $pairs = (new HPACK)->decode($payload, 16_384) ?? [];

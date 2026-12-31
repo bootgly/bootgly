@@ -71,7 +71,7 @@ return new Test(
             ])
          ));
 
-         // @@ Until this stream ends: HPACK blocks are context-free
+         // @@ Until this stream ends: Client decodes HPACK blocks in wire order
          $fields = [];
          $body = '';
          $data = 0;
@@ -96,7 +96,7 @@ return new Test(
             }
 
             if ($frame['type'] === HTTP2::FRAME_HEADERS) {
-               foreach ((new HPACK)->decode($frame['payload'], PHP_INT_MAX) ?? [] as [$name, $value]) {
+               foreach ($frame['fields'] ?? [] as [$name, $value]) {
                   $fields[$name][] = $value;
                }
             }

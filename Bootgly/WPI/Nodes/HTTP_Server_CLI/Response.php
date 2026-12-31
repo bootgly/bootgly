@@ -1243,7 +1243,7 @@ class Response extends Server\Response
 
          // ! Flush pending control frames in the same write — the outbox
          //   piggybacks on the next response write, which would defeat "early"
-         $block = Encoder_HTTP2::compress(103, $lines, null);
+         $block = $H2->prepend() . Encoder_HTTP2::compress(103, $lines, null);
          $buffer = $H2->outbox
             . Encoder_HTTP2::pack($Request->stream, $block, $H2->Remote->frame);
          $H2->outbox = '';

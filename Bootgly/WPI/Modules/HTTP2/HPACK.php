@@ -15,15 +15,18 @@ use const PHP_INT_MAX;
 use function chr;
 use function count;
 use function ord;
+use function str_ends_with;
 use function strlen;
 use function strpbrk;
 use function strspn;
 use function substr;
 use function substr_compare;
+use SensitiveParameter;
 
 use Bootgly\ABI\Debugging\Data\Vars\Redactable;
 use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
 use Bootgly\WPI\Modules\HTTP2\HPACK\Huffman;
+use Bootgly\WPI\Modules\HTTP2\HPACK\Table;
 
 
 /**
@@ -33,7 +36,9 @@ use Bootgly\WPI\Modules\HTTP2\HPACK\Huffman;
  * with eviction, table-size updates and Huffman-coded string literals.
  *
  * Encoding is deliberately context-free: indexed / literal-without-indexing
- * against the static table only — no dynamic-table insertions and no Huffman.
+ * against the static table only (plus Never-Indexed `0x10..0x1f` literals per
+ * RFC 7541 §6.2.3 / §7.1.3 for credential/sensitive fields in `Table::SENSITIVE`
+ * and `*-bin` metadata) — no dynamic-table insertions and no Huffman.
  * Encoded blocks therefore do not depend on connection state and can be
  * cached and replayed across streams and connections.
  *
@@ -116,80 +121,10 @@ class HPACK
       ['via', ''],
       ['www-authenticate', '']
    ];
-   // @ Full-match map ("name\x00value" → static index) for encoding.
-   //   NUL is written as \x00 — a bare \0 before a digit would parse as an
-   //   octal escape (e.g. "\0200" is chr(16) . '0', not NUL . '200').
-   protected const array PAIRS = [
-      ":method\x00GET" => 2,
-      ":method\x00POST" => 3,
-      ":path\x00/" => 4,
-      ":path\x00/index.html" => 5,
-      ":scheme\x00http" => 6,
-      ":scheme\x00https" => 7,
-      ":status\x00200" => 8,
-      ":status\x00204" => 9,
-      ":status\x00206" => 10,
-      ":status\x00304" => 11,
-      ":status\x00400" => 12,
-      ":status\x00404" => 13,
-      ":status\x00500" => 14,
-      "accept-encoding\x00gzip, deflate" => 16
-   ];
-   // @ Name-match map (name → first static index) for encoding.
-   protected const array NAMES = [
-      ':authority' => 1,
-      ':method' => 2,
-      ':path' => 4,
-      ':scheme' => 6,
-      ':status' => 8,
-      'accept-charset' => 15,
-      'accept-encoding' => 16,
-      'accept-language' => 17,
-      'accept-ranges' => 18,
-      'accept' => 19,
-      'access-control-allow-origin' => 20,
-      'age' => 21,
-      'allow' => 22,
-      'authorization' => 23,
-      'cache-control' => 24,
-      'content-disposition' => 25,
-      'content-encoding' => 26,
-      'content-language' => 27,
-      'content-length' => 28,
-      'content-location' => 29,
-      'content-range' => 30,
-      'content-type' => 31,
-      'cookie' => 32,
-      'date' => 33,
-      'etag' => 34,
-      'expect' => 35,
-      'expires' => 36,
-      'from' => 37,
-      'host' => 38,
-      'if-match' => 39,
-      'if-modified-since' => 40,
-      'if-none-match' => 41,
-      'if-range' => 42,
-      'if-unmodified-since' => 43,
-      'last-modified' => 44,
-      'link' => 45,
-      'location' => 46,
-      'max-forwards' => 47,
-      'proxy-authenticate' => 48,
-      'proxy-authorization' => 49,
-      'range' => 50,
-      'referer' => 51,
-      'refresh' => 52,
-      'retry-after' => 53,
-      'server' => 54,
-      'set-cookie' => 55,
-      'strict-transport-security' => 56,
-      'transfer-encoding' => 57,
-      'user-agent' => 58,
-      'vary' => 59,
-      'via' => 60,
-      'www-authenticate' => 61
-   ];
+   // @ Full-match map ("name\x00value" → static index) for encoding (shared with `HPACK\Table`).
+   protected const array PAIRS = Table::PAIRS;
+   // @ Name-match map (name → first static index) for encoding (shared with `HPACK\Table`).
+   protected const array NAMES = Table::NAMES;
 
    // @ Request-head classification codes for `expand()` / `Decoder_HTTP2`
    private const int CLASS_UNMEMOIZABLE = -1;
@@ -597,12 +532,14 @@ class HPACK
     * Encode ordered [name, value] pairs as a context-free header block.
     *
     * Names must already be lowercase. Indexed representation for full static
-    * matches; literal-without-indexing otherwise. No dynamic-table state is
-    * created or referenced, so the output is cacheable and replayable.
+    * matches; Never-Indexed literals (`0x10..0x1f`, RFC 7541 §6.2.3 / §7.1.3)
+    * for credential/sensitive fields (`Table::SENSITIVE`) and `*-bin` metadata;
+    * literal-without-indexing otherwise. No dynamic-table state is created or
+    * referenced, so the output is cacheable and replayable.
     *
     * @param array<int, array{0: string, 1: string}> $fields
     */
-   public static function encode (array $fields): string
+   public static function encode (#[SensitiveParameter] array $fields): string
    {
       // !
       $block = '';
@@ -616,13 +553,19 @@ class HPACK
             continue;
          }
 
-         // ?: Name-only static match → literal without indexing, indexed name
+         // ? Credential/sensitive fields and `*-bin` → Never Indexed (RFC 7541 §6.2.3)
+         $first = (
+            isSet(Table::SENSITIVE[$name])
+            || (strlen($name) >= 4 && str_ends_with($name, '-bin'))
+         ) ? 0x10 : 0x00;
+
+         // ?: Name-only static match → literal without/never indexing, indexed name
          $index = self::NAMES[$name] ?? null;
          if ($index !== null) {
-            $block .= self::write($index, 4, 0x00);
+            $block .= self::write($index, 4, $first);
          }
          else {
-            $block .= "\x00" . self::write(strlen($name), 7, 0x00) . $name;
+            $block .= chr($first) . self::write(strlen($name), 7, 0x00) . $name;
          }
 
          $block .= self::write(strlen($value), 7, 0x00) . $value;

@@ -668,6 +668,7 @@ return new Test(
          $Conn1->reading($Sock1);
          $wireMulti = $drain($Peer1);
          [$framesMulti, $exactMulti] = $parseFrames($wireMulti);
+         $Codec1->decode($framesMulti[0]['payload'] ?? '', 16_384);
          $multiData = '';
          $multiDataCount = 0;
          foreach ($framesMulti as $fr) {
@@ -689,7 +690,7 @@ return new Test(
          $Conn1->reading($Sock1);
          $wireHead = $drain($Peer1);
          [$framesHead, $exactHead] = $parseFrames($wireHead);
-         $headFields = (new HPACK(4096))->decode($framesHead[0]['payload'] ?? '', 16_384) ?? [];
+         $headFields = $Codec1->decode($framesHead[0]['payload'] ?? '', 16_384) ?? [];
          $headCL = '';
          foreach ($headFields as [$n, $v]) {
             if ($n === 'content-length') {
@@ -811,10 +812,19 @@ return new Test(
          // ==================================================================
          [$Conn2, $Sock2, $Peer2, $H22] = $newH2('10.43.2.1');
          // Warm HPACK
+         $Codec2 = new HPACK(4096);
+         $syncCodec2 = static function (string $wire) use ($parseFrames, $Codec2): void {
+            [$frames] = $parseFrames($wire);
+            foreach ($frames as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                  $Codec2->decode($fr['payload'], 16_384);
+               }
+            }
+         };
          $fWarm2 = $headersFrame(1, 'GET', '/w2', [], true);
          $H22->decode($Conn2, $fWarm2, strlen($fWarm2));
          $len = null;
-         Encoder_HTTP2::frame(new Response(code: 200, body: 'w'), 200, HTTP_Server_CLI::$Request, [], $Conn2, $len);
+         $syncCodec2(Encoder_HTTP2::frame(new Response(code: 200, body: 'w'), 200, HTTP_Server_CLI::$Request, [], $Conn2, $len));
          $baseLedger2 = TCP_Server_CLI::$pendingBytes;
 
          $matResults = [];
@@ -841,7 +851,7 @@ return new Test(
          };
          fwrite($Peer2, $headersFrame(3, 'GET', '/mat-index', [], true));
          $Conn2->reading($Sock2);
-         $drain($Peer2);
+         $syncCodec2($drain($Peer2));
 
          // 2a-https: 3-tuple $syncMeta materializes scheme='https' on encrypted connection
          [$Conn2s, , , $H22s] = $newH2('10.43.2.2', encrypted: true);
@@ -871,7 +881,7 @@ return new Test(
          };
          fwrite($Peer2, $headersFrame(5, 'GET', '/mat-count', [], true));
          $Conn2->reading($Sock2);
-         $drain($Peer2);
+         $syncCodec2($drain($Peer2));
 
          // 2c: foreach ($H2->Streams ...)
          SAPI::$Handler = static function (Request $Req, Response $Res) use ($H22, $RawStreamsProp, $SyncStreamProp, &$matResults): Response {
@@ -888,7 +898,7 @@ return new Test(
          };
          fwrite($Peer2, $headersFrame(7, 'GET', '/mat-foreach', [], true));
          $Conn2->reading($Sock2);
-         $drain($Peer2);
+         $syncCodec2($drain($Peer2));
 
          // 2d: Response::defer()
          $deferSawMat = false;
@@ -902,6 +912,7 @@ return new Test(
          fwrite($Peer2, $headersFrame(9, 'GET', '/mat-defer', [], true));
          $Conn2->reading($Sock2);
          $wireDefer = $drain($Peer2);
+         $syncCodec2($wireDefer);
          $matResults['defer'] = $deferSawMat
             && str_contains($wireDefer, 'deferred-ok')
             && $H22->opened === 0
@@ -922,9 +933,8 @@ return new Test(
          $Conn2->reading($Sock2);
          $wireHint = $drain($Peer2);
          [$framesHint, $exactHint] = $parseFrames($wireHint);
-         $HintCodec = new HPACK(4096);
-         $h103 = $HintCodec->decode($framesHint[0]['payload'] ?? '', 16_384) ?? [];
-         $h200 = $HintCodec->decode($framesHint[1]['payload'] ?? '', 16_384) ?? [];
+         $h103 = $Codec2->decode($framesHint[0]['payload'] ?? '', 16_384) ?? [];
+         $h200 = $Codec2->decode($framesHint[1]['payload'] ?? '', 16_384) ?? [];
          $matResults['earlyHints'] = $hintMat
             && $exactHint
             && ($h103[0] ?? null) === [':status', '103']

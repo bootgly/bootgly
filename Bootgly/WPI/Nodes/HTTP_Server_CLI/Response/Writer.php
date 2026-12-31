@@ -210,7 +210,7 @@ final class Writer implements Disconnecting, Resuming
          }
 
          $trailersOnly = $trailers !== [];
-         $block = Encoder_HTTP2::compress($code, $Header->raw, null, $headOnly ? [] : $trailers);
+         $block = $H2->prepend() . Encoder_HTTP2::compress($code, $Header->raw, null, $headOnly ? [] : $trailers);
          $limit = max(1, $H2->Remote->frame);
 
          // ?: HEAD or Trailers-Only finishes at the header block (END_STREAM on HEADERS)
@@ -244,10 +244,12 @@ final class Writer implements Disconnecting, Resuming
                );
             }
             self::drop($H2, $released);
+            if (self::check($Connection)) {
+               $H2->outbox = "{$outbox}{$head}{$H2->outbox}";
+            }
             $Stream->close();
 
             if (self::check($Connection)) {
-               $H2->outbox = "{$outbox}{$head}{$H2->outbox}";
                self::park($H2, true);
                if (self::check($Connection) && $H2->outbox !== '') {
                   $raw = $H2->outbox;
@@ -257,6 +259,9 @@ final class Writer implements Disconnecting, Resuming
                else {
                   $H2->outbox = '';
                }
+            }
+            else {
+               $H2->outbox = '';
             }
             $this->hold($H2, $Connection);
             return;
@@ -544,6 +549,12 @@ final class Writer implements Disconnecting, Resuming
          $outbox = $H2->outbox;
          $H2->outbox = '';
          $limit = max(1, $H2->Remote->frame);
+         if ($trailerBlock !== null) {
+            $resizePrefix = $H2->prepend();
+            if ($resizePrefix !== '') {
+               $trailerBlock = "{$resizePrefix}{$trailerBlock}";
+            }
+         }
          $frames = $trailerBlock !== null
             ? Encoder_HTTP2::pack($this->stream, $trailerBlock, $limit, HTTP2::FLAG_END_STREAM)
             : Frame::pack(HTTP2::FRAME_DATA, HTTP2::FLAG_END_STREAM, $this->stream, '');
@@ -564,10 +575,12 @@ final class Writer implements Disconnecting, Resuming
          }
          $sent = self::take($H2, $this->stream);
          self::drop($H2, $released);
+         if (self::check($Connection)) {
+            $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
+         }
          $Stream->close();
 
          if (self::check($Connection)) {
-            $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
             self::park($H2, true, false, $sent);
             if (self::check($Connection) && $H2->outbox !== '') {
                $raw = $H2->outbox;
@@ -577,6 +590,9 @@ final class Writer implements Disconnecting, Resuming
             else {
                $H2->outbox = '';
             }
+         }
+         else {
+            $H2->outbox = '';
          }
          $this->hold($H2, $Connection);
 

@@ -70,7 +70,7 @@ return new Test(
                   ? "SETTINGS #{$stream} {$flags} size={$size}"
                   : "SETTINGS #{$stream} {$flags}";
             case HTTP2::FRAME_HEADERS:
-               $fields = (new HPACK)->decode($payload, PHP_INT_MAX);
+               $fields = $frame['fields'] ?? null;
                if ($fields === null) {
                   // :
                   return "HEADERS #{$stream} {$flags} undecodable";

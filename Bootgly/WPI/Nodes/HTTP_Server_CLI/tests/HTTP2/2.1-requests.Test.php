@@ -13,9 +13,14 @@ use Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2\Client;
 return new Test(
    description: 'It should serve routed GET/POST/HEAD requests over h2c prior knowledge',
    test: new Assertions(Case: function (): Generator {
-      // @ Helper: decode a response HEADERS payload into a fields map
+      // @ Helper: decode a response HEADERS frame into a fields map
       $decode = static function (null|array $frame): array {
-         $pairs = (new HPACK)->decode($frame['payload'] ?? '', PHP_INT_MAX) ?? [];
+         if ($frame === null) {
+            return [];
+         }
+         $pairs = array_key_exists('fields', $frame)
+            ? ($frame['fields'] ?? [])
+            : ((new HPACK)->decode($frame['payload'] ?? '', PHP_INT_MAX) ?? []);
          $map = [];
          foreach ($pairs as [$name, $value]) {
             $map[$name] = $value;

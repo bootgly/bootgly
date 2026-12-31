@@ -161,9 +161,9 @@ return new Test(
          return $frames;
       };
 
-      $decodeMap = static function (string $block): array {
+      $decodeMap = static function (string $block, null|HPACK $Codec = null): array {
          $map = [];
-         foreach ((new HPACK)->decode($block, PHP_INT_MAX) ?? [] as [$n, $v]) {
+         foreach (($Codec ?? new HPACK)->decode($block, PHP_INT_MAX) ?? [] as [$n, $v]) {
             if (isSet($map[$n])) {
                if (is_array($map[$n]) === false) {
                   $map[$n] = [$map[$n]];
@@ -638,15 +638,19 @@ return new Test(
          );
          $Conn4->reading($Sock4);
          $wire4 = $drain($Peer4);
+         $Dec4 = new HPACK(4096);
          $byStream4 = [];
          foreach ($parseFrames($wire4) as $fr) {
+            if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+               $fr['decoded'] = $decodeMap($fr['payload'], $Dec4);
+            }
             $byStream4[$fr['stream']][] = $fr;
          }
 
          // Stream 1: HEADERS(no END_STREAM, no CL) + DATA(flags=0) + HEADERS(END_STREAM, grpc-status=0)
          $s1f = $byStream4[1] ?? [];
-         $s1Head = isset($s1f[0]) ? $decodeMap($s1f[0]['payload']) : [];
-         $s1Trail = isset($s1f[2]) ? $decodeMap($s1f[2]['payload']) : [];
+         $s1Head = $s1f[0]['decoded'] ?? [];
+         $s1Trail = $s1f[2]['decoded'] ?? [];
          $unaryOk = count($s1f) === 3
             && $s1f[0]['type'] === HTTP2::FRAME_HEADERS
             && ($s1f[0]['flags'] & HTTP2::FLAG_END_STREAM) === 0
@@ -661,7 +665,7 @@ return new Test(
 
          // Stream 3 (normal HTTP between two gRPC calls): MUST have content-length: 13 and DATA(END_STREAM)
          $s3f = $byStream4[3] ?? [];
-         $s3Head = isset($s3f[0]) ? $decodeMap($s3f[0]['payload']) : [];
+         $s3Head = $s3f[0]['decoded'] ?? [];
          $cacheIsoNormalOk = count($s3f) === 2
             && ($s3Head['content-length'] ?? '') === '13'
             && ($s3f[1]['flags'] & HTTP2::FLAG_END_STREAM) !== 0
@@ -669,14 +673,14 @@ return new Test(
 
          // Stream 5 (second gRPC after normal HTTP): still NO content-length + trailing grpc-status=0
          $s5f = $byStream4[5] ?? [];
-         $s5Head = isset($s5f[0]) ? $decodeMap($s5f[0]['payload']) : [];
+         $s5Head = $s5f[0]['decoded'] ?? [];
          $cacheIsoGrpcOk = count($s5f) === 3
             && isSet($s5Head['content-length']) === false
             && ($s5f[2]['flags'] & HTTP2::FLAG_END_STREAM) !== 0;
 
          // Stream 7 (Buffered Trailers-Only): EXACTLY 1 HEADERS(END_HEADERS | END_STREAM) frame, no CL, no DATA
          $s7f = $byStream4[7] ?? [];
-         $s7Head = isset($s7f[0]) ? $decodeMap($s7f[0]['payload']) : [];
+         $s7Head = $s7f[0]['decoded'] ?? [];
          $trailersOnlyBufOk = count($s7f) === 1
             && $s7f[0]['type'] === HTTP2::FRAME_HEADERS
             && ($s7f[0]['flags'] & HTTP2::FLAG_END_STREAM) !== 0
@@ -699,7 +703,7 @@ return new Test(
             }
          }
          $s9Last = $s9f[count($s9f) - 1] ?? null;
-         $s9Trail = $s9Last !== null ? $decodeMap($s9Last['payload']) : [];
+         $s9Trail = $s9Last['decoded'] ?? [];
          $multiFrameOk = $s9DataBytes === 40_000
             && $s9DataHadEnd === false
             && $s9Last !== null
@@ -1826,18 +1830,30 @@ return new Test(
             $len = null;
             return Encoder_HTTP2::frame($Res, 200, $Req, [], $Conn11, $len);
          };
-         $emitTrailerTest(1, ['grpc-status' => '12', 'grpc-message' => 'unimplemented']);
+         $Dec11 = new HPACK;
+         $wire11_1 = $emitTrailerTest(1, ['grpc-status' => '12', 'grpc-message' => 'unimplemented']);
          $cachedAfterErr = $CachedTrailersProp->getValue();
-         $emitTrailerTest(3, ['grpc-status-details-bin' => 'YmFk']);
+         $wire11_3 = $emitTrailerTest(3, ['grpc-status-details-bin' => 'YmFk']);
          $cachedAfterBin = $CachedTrailersProp->getValue();
-         $emitTrailerTest(5, ['x-api-key' => 'secret-k']);
+         $wire11_5 = $emitTrailerTest(5, ['x-api-key' => 'secret-k']);
          $cachedAfterSecret = $CachedTrailersProp->getValue();
          $wireSingleA = $emitTrailerTest(7, ['a' => '1']);
          $cachedAfterSingleA = $CachedTrailersProp->getValue();
          $wireMultiA = $emitTrailerTest(9, ['a' => ['1', '2']]);
          $cachedAfterMultiA = $CachedTrailersProp->getValue();
-         $Dec11 = new HPACK;
+         foreach ([$wire11_1, $wire11_3, $wire11_5] as $w11) {
+            foreach ($parseFrames($w11) as $f11) {
+               if ($f11['type'] === HTTP2::FRAME_HEADERS) {
+                  $Dec11->decode($f11['payload'], 16384);
+               }
+            }
+         }
          $singleAFrames = $parseFrames($wireSingleA);
+         foreach ($singleAFrames as $f11) {
+            if ($f11['type'] === HTTP2::FRAME_HEADERS) {
+               $Dec11->decode($f11['payload'], 16384);
+            }
+         }
          $multiAFrames = $parseFrames($wireMultiA);
          $multiAFields = isset($multiAFrames[0]) ? ($Dec11->decode($multiAFrames[0]['payload'], 16384) ?? []) : [];
          $aVals = [];

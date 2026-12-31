@@ -68,7 +68,7 @@ return new Test(
                // :
                return "PING #{$stream} {$flags} {$payload}";
             case HTTP2::FRAME_HEADERS:
-               $fields = (new HPACK)->decode($payload, PHP_INT_MAX);
+               $fields = $frame['fields'] ?? null;
                if ($fields === null) {
                   // :
                   return "HEADERS #{$stream} {$flags} undecodable";

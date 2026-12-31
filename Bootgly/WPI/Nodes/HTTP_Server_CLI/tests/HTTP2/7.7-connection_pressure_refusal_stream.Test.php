@@ -111,7 +111,7 @@ return new Test(
             }
 
             if ($frame['type'] === HTTP2::FRAME_HEADERS) {
-               foreach ((new HPACK)->decode($frame['payload'], PHP_INT_MAX) ?? [] as [$name, $value]) {
+               foreach ($frame['fields'] ?? [] as [$name, $value]) {
                   if ($name === ':status') {
                      $state['status'] = $value;
                   }

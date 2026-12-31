@@ -22,6 +22,7 @@ use function fclose;
 use function is_array;
 use function is_resource;
 use function ord;
+use function pack;
 use function str_contains;
 use function str_repeat;
 use function stream_set_blocking;
@@ -41,6 +42,8 @@ use Bootgly\WPI\Interfaces\TCP_Server_CLI;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections;
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Connections\Connection;
 use Bootgly\WPI\Modules\HTTP;
+use Bootgly\WPI\Modules\HTTP2;
+use Bootgly\WPI\Modules\HTTP2\Frame;
 use Bootgly\WPI\Modules\HTTP2\HPACK;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2\Stream;
@@ -476,8 +479,15 @@ return new Test(
 
          $Connection = new Connection($Server, '127.0.0.1', 40140);
          $Decoder = new Decoder_HTTP2;
-         (new ReflectionProperty(Decoder_HTTP2::class, 'Package'))->setValue($Decoder, $Connection);
          $Connection->decoded = $Decoder;
+         // ! Feed real wire SETTINGS_HEADER_TABLE_SIZE=0 so this test exercises the static context-free HPACK block cache
+         $zeroWire = HTTP2::PREFACE . Frame::pack(HTTP2::FRAME_SETTINGS, 0, 0, pack('nN', 1, 0));
+         $Decoder->decode($Connection, $zeroWire, strlen($zeroWire));
+         $Decoder->outbox = '';
+         $zeroPrefix = $Decoder->prepend();
+         if ($zeroPrefix !== "\x20") {
+            throw new RuntimeException('Expected \\x20 Dynamic Table Size Update after wire SETTINGS_HEADER_TABLE_SIZE=0.');
+         }
 
          $afterRotateCount = 0;
          $css1Block = '';

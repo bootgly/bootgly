@@ -3,6 +3,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\tests\HTTP2;
 
 
+use const PHP_INT_MAX;
 use const STREAM_CLIENT_CONNECT;
 use function fclose;
 use function feof;
@@ -24,6 +25,7 @@ use Throwable;
 
 use Bootgly\WPI\Modules\HTTP2;
 use Bootgly\WPI\Modules\HTTP2\Frame;
+use Bootgly\WPI\Modules\HTTP2\HPACK;
 
 
 /**
@@ -40,10 +42,13 @@ final class Client
 
    // * Data
    public string $buffer = '';
+   public HPACK $HPACK;
+   private string $headerBlock = '';
 
 
    public function __construct (string $URI = 'tcp://127.0.0.1:8085', null|array $context = null)
    {
+      $this->HPACK = new HPACK;
       $options = $context ?? [];
       $Socket = stream_socket_client(
          $URI,
@@ -74,7 +79,12 @@ final class Client
    /**
     * Read one frame (or null on timeout / connection close).
     *
-    * @return null|array{type: int, flags: int, stream: int, payload: string}
+    * Complete HEADERS (+CONTINUATION) blocks are decoded in exact wire order
+    * on `$this->HPACK` and attached under `'fields'` so connection-scoped
+    * dynamic table state stays synchronized even when a caller filters frames
+    * by stream.
+    *
+    * @return null|array{type: int, flags: int, stream: int, payload: string, fields?: null|array<int, array{0: string, 1: string}>}
     */
    public function frame (float $timeout = 2.0): null|array
    {
@@ -95,12 +105,28 @@ final class Client
                $payload = substr($this->buffer, 9, $length);
                $this->buffer = substr($this->buffer, 9 + $length);
 
-               return [
+               $frame = [
                   'type' => $type,
                   'flags' => $flags,
                   'stream' => $stream,
                   'payload' => $payload
                ];
+               if ($type === HTTP2::FRAME_HEADERS) {
+                  $this->headerBlock = $payload;
+                  if (($flags & HTTP2::FLAG_END_HEADERS) !== 0) {
+                     $frame['fields'] = $this->HPACK->decode($this->headerBlock, PHP_INT_MAX);
+                     $this->headerBlock = '';
+                  }
+               }
+               else if ($type === HTTP2::FRAME_CONTINUATION) {
+                  $this->headerBlock .= $payload;
+                  if (($flags & HTTP2::FLAG_END_HEADERS) !== 0) {
+                     $frame['fields'] = $this->HPACK->decode($this->headerBlock, PHP_INT_MAX);
+                     $this->headerBlock = '';
+                  }
+               }
+
+               return $frame;
             }
          }
 

@@ -146,6 +146,7 @@ return new Test(
 
          // ! Client stream ids: each request opens the next odd one
          $stream = -1;
+         $ClientHPACK = new HPACK;
          /**
           * Send one request head on its own stream and read what it got.
           *
@@ -153,7 +154,7 @@ return new Test(
           *
           * @return array{frames: array<int,string>, seen: null|array<int,mixed>}
           */
-         $Send = static function (array $fields, bool $end = true) use ($Client, $Server, &$Connection, &$seen, &$stream): array {
+         $Send = static function (array $fields, bool $end = true) use ($Client, $ClientHPACK, $Server, &$Connection, &$seen, &$stream): array {
             $stream += 2;
             $seen = null;
             $flags = $end ? HTTP2::FLAG_END_HEADERS | HTTP2::FLAG_END_STREAM : HTTP2::FLAG_END_HEADERS;
@@ -178,7 +179,7 @@ return new Test(
                $frames[] = match ($type) {
                   HTTP2::FRAME_RST_STREAM => "{$id} RST " . unpack('N', $payload)[1],
                   HTTP2::FRAME_GOAWAY => "{$id} GOAWAY",
-                  HTTP2::FRAME_HEADERS => "{$id} HEADERS " . (new HPACK)->decode($payload, PHP_INT_MAX)[0][1] . $flagged,
+                  HTTP2::FRAME_HEADERS => "{$id} HEADERS " . ($ClientHPACK->decode($payload, PHP_INT_MAX)[0][1] ?? '') . $flagged,
                   HTTP2::FRAME_DATA => "{$id} DATA {$payload}{$flagged}",
                   default => "{$id} TYPE {$type}",
                };

@@ -35,6 +35,8 @@ return new Suite(
       // # 1.5.0: the byte-wide Huffman table, its emit column copied once per process
       '2.12-hpack_huffman_table',
       // # 1.5.0: a repeated Huffman `:path` without indexing answered from a one-slot memo
-      '2.13-hpack_path_memo'
+      '2.13-hpack_path_memo',
+      // # 1.7.0: outbound HPACK dynamic table encoder (allowlist, never-indexed secrets, RFC 7541 §4.2, memos)
+      '2.14-hpack_outbound_table'
    ]
 );

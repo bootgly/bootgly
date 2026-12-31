@@ -77,7 +77,7 @@ return new Test(
                continue;
             }
             if ($frame['type'] === HTTP2::FRAME_HEADERS) {
-               foreach ((new HPACK)->decode($frame['payload'], PHP_INT_MAX) ?? [] as [$name, $value]) {
+               foreach ($frame['fields'] ?? [] as [$name, $value]) {
                   if ($name === ':status') {
                      $open[$stream] = $value;
                   }
@@ -234,7 +234,7 @@ return new Test(
             $seen['goaway'] = substr($frame['payload'], 8);
          }
          if ($frame['type'] === HTTP2::FRAME_HEADERS) {
-            $seen[$frame['stream']] = (new HPACK)->decode($frame['payload'], PHP_INT_MAX)[0][1] ?? '';
+            $seen[$frame['stream']] = $frame['fields'][0][1] ?? '';
          }
       }
       $Late->close();

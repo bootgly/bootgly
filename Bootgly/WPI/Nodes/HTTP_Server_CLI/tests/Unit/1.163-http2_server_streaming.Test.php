@@ -292,8 +292,8 @@ return new Test(
          return [$frames, $offset === $len];
       };
 
-      $decodeHeaders = static function (string $block): array {
-         $HPACK = new HPACK(4096);
+      $decodeHeaders = static function (string $block, null|HPACK $Codec = null): array {
+         $HPACK = $Codec ?? new HPACK(4096);
          $list = $HPACK->decode($block, 65_536) ?? [];
          $map = [];
          foreach ($list as [$name, $value]) {
@@ -1354,6 +1354,7 @@ return new Test(
          $early401Count = 0;
          $earlyRstNoError = 0;
          $goawaySeen = false;
+         $Dec3 = new HPACK(4096);
          for ($i = 0; $i < 100; $i++) {
             $streamId = 3 + ($i * 2);
             fwrite(
@@ -1372,7 +1373,7 @@ return new Test(
                   $goawaySeen = true;
                }
                if ($fr['type'] === HTTP2::FRAME_HEADERS && $fr['stream'] === $streamId) {
-                  $hdrs = $decodeHeaders($fr['payload']);
+                  $hdrs = $decodeHeaders($fr['payload'], $Dec3);
                   if (($hdrs[':status'] ?? '') === '401') {
                      $got401 = true;
                   }
@@ -1523,13 +1524,23 @@ return new Test(
             });
          };
 
+         $Dec4 = new HPACK(4096);
+         $syncDec4 = static function (string $wire) use ($parseFrames, $decodeHeaders, $Dec4): void {
+            [$frames] = $parseFrames($wire);
+            foreach ($frames as $fr) {
+               if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+                  $decodeHeaders($fr['payload'], $Dec4);
+               }
+            }
+         };
+
          fwrite($Peer4, $headersFrame(1, 'POST', '/traps', [], false));
          $Conn4->reading($Sock4);
-         $drain($Peer4);
+         $syncDec4($drain($Peer4));
 
          fwrite($Peer4, $headersFrame(3, 'POST', '/mw-other', [], false));
          $Conn4->reading($Sock4);
-         $drain($Peer4);
+         $syncDec4($drain($Peer4));
 
          // BodyParser rejects declared CL > maxSize synchronously with 413 + RST_STREAM(NO_ERROR)
          fwrite($Peer4, $headersFrame(5, 'POST', '/mw-bp', [['content-length', '50']], false));
@@ -1539,7 +1550,7 @@ return new Test(
          $bpCLStatus = '';
          foreach ($framesBpCL as $fr) {
             if ($fr['type'] === HTTP2::FRAME_HEADERS && $fr['stream'] === 5) {
-               $bpCLStatus = (string) ($decodeHeaders($fr['payload'])[':status'] ?? '');
+               $bpCLStatus = (string) ($decodeHeaders($fr['payload'], $Dec4)[':status'] ?? '');
             }
          }
 
@@ -1555,7 +1566,7 @@ return new Test(
          $bpStreamStatus = '';
          foreach ($framesBpStream as $fr) {
             if ($fr['type'] === HTTP2::FRAME_HEADERS && $fr['stream'] === 7) {
-               $bpStreamStatus = (string) ($decodeHeaders($fr['payload'])[':status'] ?? '');
+               $bpStreamStatus = (string) ($decodeHeaders($fr['payload'], $Dec4)[':status'] ?? '');
             }
          }
          $Conn4->close();
@@ -2869,13 +2880,17 @@ return new Test(
                $S(code: 200, body: "got:{$buf}:rec={$Snap->Body->received}:end=" . ($Snap->Body->ended ? '1' : '0'));
             });
          };
+         $Dec11b = new HPACK(4096);
          fwrite($Peer11b, $headersFrame(1, 'POST', '/unlim', [['content-length', '20']], false));
          $Conn11b->reading($Sock11b);
          [$fCap413] = $parseFrames($drain($Peer11b));
          $capAtHeaders413 = '';
          foreach ($fCap413 as $fr) {
-            if ($fr['stream'] === 1 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-               $capAtHeaders413 = (string) ($decodeHeaders($fr['payload'])[':status'] ?? '');
+            if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+               $h11b = $decodeHeaders($fr['payload'], $Dec11b);
+               if ($fr['stream'] === 1) {
+                  $capAtHeaders413 = (string) ($h11b[':status'] ?? '');
+               }
             }
          }
          Request::$maxStreamBodySize = 0; // unlimited!
@@ -2901,8 +2916,11 @@ return new Test(
             if ($fr['stream'] === 5 && $fr['type'] === HTTP2::FRAME_DATA) {
                $unlimNoCLBody .= $fr['payload'];
             }
-            if ($fr['stream'] === 7 && $fr['type'] === HTTP2::FRAME_HEADERS) {
-               $unlimBpStatus = (string) ($decodeHeaders($fr['payload'])[':status'] ?? '');
+            if ($fr['type'] === HTTP2::FRAME_HEADERS) {
+               $h11b = $decodeHeaders($fr['payload'], $Dec11b);
+               if ($fr['stream'] === 7) {
+                  $unlimBpStatus = (string) ($h11b[':status'] ?? '');
+               }
             }
          }
          $Conn11b->close();

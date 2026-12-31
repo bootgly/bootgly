@@ -455,7 +455,7 @@ class SSE extends Resource implements Disconnecting
 
             // # HEADERS with END_STREAM, no content-length (`null` size)
             $Stream->responded = true;
-            $block = Encoder_HTTP2::compress(200, $Header->raw, null);
+            $block = $H2->prepend() . Encoder_HTTP2::compress(200, $Header->raw, null);
             $outbox = $H2->outbox;
             $H2->outbox = '';
             $head = Encoder_HTTP2::pack($this->stream, $block, $H2->Remote->frame, HTTP2::FLAG_END_STREAM);
@@ -480,9 +480,11 @@ class SSE extends Resource implements Disconnecting
                );
             }
             self::drop($H2, $released);
-            $Stream->close();
             if (self::check($Connection)) {
                $H2->outbox = "{$outbox}{$head}{$H2->outbox}";
+            }
+            $Stream->close();
+            if (self::check($Connection)) {
                self::park($H2, true);
                if (self::check($Connection) && $H2->outbox !== '') {
                   $raw = $H2->outbox;
@@ -492,6 +494,9 @@ class SSE extends Resource implements Disconnecting
                else {
                   $H2->outbox = '';
                }
+            }
+            else {
+               $H2->outbox = '';
             }
          }
          else {
@@ -574,7 +579,7 @@ class SSE extends Resource implements Disconnecting
          $Stream->Owner = $this;
 
          // # HEADERS without END_STREAM — pending control frames ride along
-         $block = Encoder_HTTP2::compress(200, $Header->raw, null);
+         $block = $H2->prepend() . Encoder_HTTP2::compress(200, $Header->raw, null);
          $head = $H2->outbox . Encoder_HTTP2::pack($this->stream, $block, $H2->Remote->frame);
          $H2->outbox = '';
       }
@@ -1190,9 +1195,11 @@ class SSE extends Resource implements Disconnecting
             }
             $sent = self::take($H2, $this->stream);
             self::drop($H2, $released);
-            $Stream->close();
             if (self::check($Connection)) {
                $H2->outbox = "{$outbox}{$frames}{$H2->outbox}";
+            }
+            $Stream->close();
+            if (self::check($Connection)) {
                self::park($H2, true, false, $sent);
                if (self::check($Connection) && $H2->outbox !== '') {
                   $raw = $H2->outbox;
@@ -1202,6 +1209,9 @@ class SSE extends Resource implements Disconnecting
                else {
                   $H2->outbox = '';
                }
+            }
+            else {
+               $H2->outbox = '';
             }
          }
 

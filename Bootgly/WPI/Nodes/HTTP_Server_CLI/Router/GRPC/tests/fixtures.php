@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Router\GRPC\Tests;
 
 
 use const PHP_INT_MAX;
+use function array_key_exists;
 use function count;
 use function is_array;
 use function is_string;
@@ -131,14 +132,25 @@ final class Harness
    }
 
    /**
-    * Decode an HPACK header/trailer block into a lowercase name => value|list map.
+    * Map decoded HPACK `[name, value]` entries (or decode a stateless block)
+    * into a lowercase name => value|list map.
+    *
+    * When `$hasFields === true`, `$entries === null` represents a decode error
+    * and returns `[]` instead of silently re-decoding statelessly.
+    *
+    * @param null|array<int, array{0: string, 1: string}> $entries
     *
     * @return array<string,string|array<int,string>>
     */
-   public static function decode (string $block): array
+   public static function decode (string $block, null|array $entries = null, bool $hasFields = false): array
    {
       $map = [];
-      $entries = (new HPACK)->decode($block, PHP_INT_MAX) ?? [];
+      if ($hasFields === false) {
+         $entries ??= (new HPACK)->decode($block, PHP_INT_MAX) ?? [];
+      }
+      else {
+         $entries ??= [];
+      }
       foreach ($entries as [$name, $value]) {
          if (isSet($map[$name])) {
             if (is_array($map[$name]) === false) {
@@ -199,7 +211,7 @@ final class Harness
             $pendingEnd = ($frame['flags'] & HTTP2::FLAG_END_STREAM) !== 0;
 
             if (($frame['flags'] & HTTP2::FLAG_END_HEADERS) !== 0) {
-               $decoded = self::decode($pendingBlock);
+               $decoded = self::decode($pendingBlock, $frame['fields'] ?? null, array_key_exists('fields', $frame));
                $headerFrames++;
                if ($headerFrames === 1) {
                   $headers = $decoded;
@@ -218,7 +230,7 @@ final class Harness
          if ($frame['type'] === HTTP2::FRAME_CONTINUATION) {
             $pendingBlock .= $frame['payload'];
             if (($frame['flags'] & HTTP2::FLAG_END_HEADERS) !== 0) {
-               $decoded = self::decode($pendingBlock);
+               $decoded = self::decode($pendingBlock, $frame['fields'] ?? null, array_key_exists('fields', $frame));
                $headerFrames++;
                if ($headerFrames === 1) {
                   $headers = $decoded;
@@ -322,7 +334,7 @@ final class Harness
             $pending[$sid] = $frame['payload'];
             $pendingEnd[$sid] = ($frame['flags'] & HTTP2::FLAG_END_STREAM) !== 0;
             if (($frame['flags'] & HTTP2::FLAG_END_HEADERS) !== 0) {
-               $decoded = self::decode($pending[$sid]);
+               $decoded = self::decode($pending[$sid], $frame['fields'] ?? null, array_key_exists('fields', $frame));
                $results[$sid]['headerFrames']++;
                if ($results[$sid]['headerFrames'] === 1) {
                   $results[$sid]['headers'] = $decoded;
@@ -341,7 +353,7 @@ final class Harness
          if ($frame['type'] === HTTP2::FRAME_CONTINUATION) {
             $pending[$sid] .= $frame['payload'];
             if (($frame['flags'] & HTTP2::FLAG_END_HEADERS) !== 0) {
-               $decoded = self::decode($pending[$sid]);
+               $decoded = self::decode($pending[$sid], $frame['fields'] ?? null, array_key_exists('fields', $frame));
                $results[$sid]['headerFrames']++;
                if ($results[$sid]['headerFrames'] === 1) {
                   $results[$sid]['headers'] = $decoded;
