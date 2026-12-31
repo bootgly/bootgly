@@ -174,14 +174,14 @@ final class Metadata
    }
 
    /**
-    * Return all decoded metadata entries, or the list of decoded values for one
+    * List all decoded metadata entries, or the list of decoded values for one
     * specific key.
     *
     * @param null|string $key Specific metadata key, or `null` for the complete map.
     *
     * @return ($key is null ? array<string,array<int,string>> : array<int,string>)
     */
-   public function all (null|string $key = null): array
+   public function list (null|string $key = null): array
    {
       // ?:
       if ($key !== null) {

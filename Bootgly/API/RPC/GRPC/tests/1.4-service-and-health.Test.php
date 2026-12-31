@@ -189,7 +189,7 @@ return new Test(
          description: 'Health CheckRequest and CheckResponse encode/decode to canonical grpc.health.v1 Protobuf wire bytes'
       );
 
-      // # Health stateful registry: set, query, clear, snapshot, subscribe, unsubscribe & ServiceUnknown guard
+      // # Health stateful registry: set, query, clear, export, subscribe, unsubscribe & ServiceUnknown guard
       $EmptyHealth = new Health(null);
       $Health = new Health;
       $ctorReservedRejected = false;
@@ -231,12 +231,12 @@ return new Test(
 
       yield assert(
          assertion: $EmptyHealth->query('') === null
-            && $EmptyHealth->snapshot() === []
+            && $EmptyHealth->export() === []
             && $ctorReservedRejected === true
             && $setReservedRejected === true
             && $Health->query('') === Statuses::Serving
             && $Health->query('app.Orders') === Statuses::Serving
-            && $Health->snapshot() === ['' => Statuses::Serving, 'app.Orders' => Statuses::Serving]
+            && $Health->export() === ['' => Statuses::Serving, 'app.Orders' => Statuses::Serving]
             && $events === [Statuses::Serving, Statuses::NotServing, Statuses::ServiceUnknown]
             && $sub2Calls === 1,
          description: 'Health registry forbids explicit ServiceUnknown, deduplicates transitions, and supports safe mid-broadcast unsubscribe'

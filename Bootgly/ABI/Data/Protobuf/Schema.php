@@ -41,6 +41,8 @@ use Bootgly\ABI\Data\Protobuf\Schema\Entry;
  * Inspects `#[Field]`, `#[Map]` and `#[OneOf]` attributes via `ReflectionClass`
  * once per class, validates all proto3 schema invariants upfront and caches
  * entries sorted by ascending field number for deterministic wire encoding.
+ *
+ * @internal
  */
 final class Schema
 {

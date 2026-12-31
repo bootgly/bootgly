@@ -31,6 +31,8 @@ use Bootgly\ABI\Data\Protobuf\Proto\Fault\Kinds;
  * Pure-PHP proto3 lexical scanner with exact 1-based line and column tracking,
  * UTF-8 and NUL-byte enforcement, UTF-16 `\u` surrogate-pair decoding, compact
  * parallel-array token storage, and configurable byte/token limits.
+ *
+ * @internal
  */
 final class Lexer
 {

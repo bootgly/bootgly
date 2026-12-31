@@ -52,6 +52,8 @@ use Bootgly\ABI\Data\Protobuf\Proto\Fault\Kinds;
  * visibility), enforces proto3 C++ enum value scoping, and validates all
  * message, map, enum, reserved (O(log R) binary search + O(1) hash lookup),
  * and RPC invariants.
+ *
+ * @internal
  */
 final class Resolver
 {

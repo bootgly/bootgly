@@ -55,6 +55,8 @@ use Bootgly\ABI\Data\Protobuf\Schema\Entry;
  *   bounds, pre-allocation length validation, configurable `$maxSize`,
  *   `$maxDepth` and `$maxElements` budgets, and lossless unknown-field
  *   round-trip preservation.
+ *
+ * @internal
  */
 final class Wire
 {
@@ -2138,10 +2140,10 @@ final class Wire
       $keyWire = $Entry->keyWire;
       $valWire = $Entry->valWire;
 
-      $key = self::default($keyKind, null, false, false);
+      $key = self::resolve($keyKind, null, false, false);
       $value = $Entry->kind === Entry::KIND_MESSAGE
          ? null
-         : self::default($Entry->kind, $Entry->class, $Entry->enum, $Entry->open);
+         : self::resolve($Entry->kind, $Entry->class, $Entry->enum, $Entry->open);
 
       // @@
       while ($offset < $end) {
@@ -2987,7 +2989,7 @@ final class Wire
     *
     * @return mixed
     */
-   private static function default (int $kind, null|string $class, bool $enum, bool $open): mixed
+   private static function resolve (int $kind, null|string $class, bool $enum, bool $open): mixed
    {
       // :
       return match ($kind) {

@@ -88,7 +88,7 @@ final class ScalarMessage_1_1 extends Message
 return new Test(
    description: 'Protobuf scalar wire codec, Field\Types metadata, ZigZag, 64-bit Unsigned decimal boundaries and special floats',
    test: function () {
-      // # Field\Types metadata (wire, pack, key across all 17 cases)
+      // # Field\Types metadata (identify, pack, index across all 17 cases)
       $expectedWire = [
          [Types::Double, 1, true, false],
          [Types::Float, 5, true, false],
@@ -110,7 +110,7 @@ return new Test(
       ];
       $typesOk = true;
       foreach ($expectedWire as [$Type, $wire, $pack, $key]) {
-         if ($Type->wire() !== $wire || $Type->pack() !== $pack || $Type->key() !== $key) {
+         if ($Type->identify() !== $wire || $Type->pack() !== $pack || $Type->index() !== $key) {
             $typesOk = false;
 
             break;
@@ -118,7 +118,7 @@ return new Test(
       }
       yield assert(
          assertion: $typesOk === true,
-         description: 'All 17 Field\Types report exact proto3 wire(), pack() and key() metadata'
+         description: 'All 17 Field\Types report exact proto3 identify(), pack() and index() metadata'
       );
 
       // # Unsigned 64-bit pure-PHP arithmetic boundaries (zero bcmath/gmp)

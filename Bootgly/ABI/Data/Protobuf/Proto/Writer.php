@@ -54,6 +54,8 @@ use Bootgly\ABI\Data\Protobuf\Proto\Fault\Kinds;
  *
  * Every emitted file conforms strictly to `bootgly lint check` (all 8 rules,
  * zero exemptions) and cold PHPStan Level 9.
+ *
+ * @internal
  */
 final class Writer
 {
@@ -268,7 +270,7 @@ final class Writer
             /** @var array<string,string> $constNames */
             $constNames = [];
             foreach ($Service->Methods as $Method) {
-               $constNames[$Method->name] = self::constant($Method->name, $seenConsts);
+               $constNames[$Method->name] = self::capitalize($Method->name, $seenConsts);
             }
 
             self::guard(
@@ -288,7 +290,7 @@ final class Writer
                $files,
                $seenLower,
                $clientPath,
-               self::stub($Service, $ns, $clientClass, $methodNs, $Document->name),
+               self::compose($Service, $ns, $clientClass, $methodNs, $Document->name),
                $Document->name,
             );
 
@@ -490,7 +492,7 @@ final class Writer
       array $enumDefaultCase,
    ): string
    {
-      $className = self::short($fqcn);
+      $className = self::shorten($fqcn);
       /** @var array{used:array<string,string>,aliases:array<string,string>} $imports */
       $imports = [
          'used' => [],
@@ -525,7 +527,7 @@ final class Writer
                $Field->column,
             );
          }
-         $members[] = self::field(
+         $members[] = self::declare(
             $Field,
             $Message->fullName,
             $ns,
@@ -560,7 +562,7 @@ final class Writer
       // # Oneof member fields
       foreach ($Message->OneOfs as $OneOf) {
          foreach ($OneOf->Fields as $Field) {
-            $members[] = self::field(
+            $members[] = self::declare(
                $Field,
                $Message->fullName,
                $ns,
@@ -627,7 +629,7 @@ final class Writer
     * @param array<string,string> $enumDefaultCase
     * @param array<string,true> $seenProps
     */
-   private static function field (
+   private static function declare (
       Field $Field,
       string $messageFullName,
       string $ns,
@@ -1085,7 +1087,7 @@ PHP;
     * Render a typed multiplexed client facade (`<Service>Client.php`) with lazy
     * PHP 8.5 asymmetric-visibility backed property hooks for each RPC handle.
     */
-   private static function stub (
+   private static function compose (
       Service $Service,
       string $ns,
       string $clientClass,
@@ -1414,7 +1416,7 @@ PHP;
       }
 
       foreach (explode('\\', $namespace) as $segment) {
-         if ($segment === '' || preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $segment) !== 1) {
+         if ($segment === '' || preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $segment) !== 1) {
             throw new Fault(
                Kinds::InvalidIdentifier,
                "Invalid PHP namespace segment '{$segment}' in '{$namespace}'.",
@@ -1458,7 +1460,7 @@ PHP;
          $out = "PB{$out}";
       }
 
-      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $out) !== 1) {
+      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $out) !== 1) {
          throw new Fault(
             Kinds::InvalidIdentifier,
             "Derived PHP class identifier '{$out}' from '{$raw}' is not a valid PHP identifier.",
@@ -1514,7 +1516,7 @@ PHP;
          $out = ($isObject ? 'PB' : 'pb') . $out;
       }
 
-      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $out) !== 1) {
+      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $out) !== 1) {
          throw new Fault(
             Kinds::InvalidIdentifier,
             "Derived PHP property name '{$out}' from '{$protoName}' is not a valid PHP identifier.",
@@ -1606,7 +1608,7 @@ PHP;
          );
       }
 
-      $prefix = self::snake($Enum->name) . '_';
+      $prefix = self::separate($Enum->name) . '_';
       $canStrip = true;
       $strippedCheck = [];
 
@@ -1620,7 +1622,7 @@ PHP;
             $canStrip = false;
             break;
          }
-         $candidate = self::case($rest);
+         $candidate = self::classify($rest);
          $key = strtolower($candidate);
          if (isSet($strippedCheck[$key])) {
             $canStrip = false;
@@ -1638,7 +1640,7 @@ PHP;
 
       foreach ($Enum->values as $entry) {
          $raw = $canStrip ? substr($entry['name'], strlen($prefix)) : $entry['name'];
-         $caseName = self::case($raw);
+         $caseName = self::classify($raw);
          $lower = strtolower($caseName);
 
          if (isSet($seenCases[$lower])) {
@@ -1674,7 +1676,7 @@ PHP;
     * identifier (`FooBarBaz`), guarding leading digits, reserved class constant
     * names, and validating the final identifier against PHP syntax.
     */
-   private static function case (string $raw): string
+   private static function classify (string $raw): string
    {
       $parts = array_values(array_filter(explode('_', $raw), static fn (string $s): bool => $s !== ''));
       if ($parts === []) {
@@ -1698,7 +1700,7 @@ PHP;
          $out = "PB{$out}";
       }
 
-      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $out) !== 1) {
+      if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $out) !== 1) {
          throw new Fault(
             Kinds::InvalidIdentifier,
             "Derived PHP enum case name '{$out}' from '{$raw}' is not a valid PHP identifier.",
@@ -1715,13 +1717,13 @@ PHP;
     *
     * @param array<string,true> $seenConsts
     */
-   private static function constant (string $methodName, array &$seenConsts): string
+   private static function capitalize (string $methodName, array &$seenConsts): string
    {
-      $base = self::snake($methodName);
+      $base = self::separate($methodName);
       if ($base === '' || ($base[0] >= '0' && $base[0] <= '9')) {
          $base = "RPC_{$base}";
       }
-      if (preg_match('/^[A-Z_][A-Z0-9_]*$/', $base) !== 1) {
+      if (preg_match('/^[A-Z_][A-Z0-9_]*$/D', $base) !== 1) {
          throw new Fault(
             Kinds::InvalidIdentifier,
             "Cannot derive a valid PHP constant name from RPC method '{$methodName}'.",
@@ -1746,7 +1748,7 @@ PHP;
     * Convert `CamelCase`/`PascalCase`/`HTTPRequest` to `UPPER_SNAKE_CASE` in a
     * single linear O(N) ASCII pass (immune to PCRE backtracking ReDoS).
     */
-   private static function snake (string $name): string
+   private static function separate (string $name): string
    {
       $len = strlen($name);
       $out = '';
@@ -1806,8 +1808,8 @@ PHP;
          return $imports['used'][$fqcn];
       }
 
-      $targetNs = self::parent($fqcn);
-      $short = self::short($fqcn);
+      $targetNs = self::strip($fqcn);
+      $short = self::shorten($fqcn);
       $lowerShort = strtolower($short);
 
       // ?: Same namespace and no collision with another local/imported short name
@@ -1857,7 +1859,7 @@ PHP;
       $namespaced = [];
 
       foreach ($used as $fqcn => $alias) {
-         $short = self::short($fqcn);
+         $short = self::shorten($fqcn);
          $stmt = $alias === $short ? "use {$fqcn};" : "use {$fqcn} as {$alias};";
          if (str_contains($fqcn, '\\')) {
             $namespaced[] = [$fqcn, $stmt];
@@ -1910,7 +1912,7 @@ PHP;
          $relPath === ''
          || $relPath[0] === '/'
          || str_contains($relPath, '..')
-         || preg_match('/^[A-Za-z0-9_\/]+\.php$/', $relPath) !== 1
+         || preg_match('/^[A-Za-z0-9_\/]+\.php$/D', $relPath) !== 1
       ) {
          throw new Fault(
             Kinds::InvalidCodegen,
@@ -1948,7 +1950,7 @@ PHP;
    /**
     * Return the namespace prefix of a PHP FQCN (without leading `\`), or `''`.
     */
-   private static function parent (string $fqcn): string
+   private static function strip (string $fqcn): string
    {
       $pos = strrpos($fqcn, '\\');
 
@@ -1959,7 +1961,7 @@ PHP;
    /**
     * Return the unqualified short class name of a PHP FQCN.
     */
-   private static function short (string $fqcn): string
+   private static function shorten (string $fqcn): string
    {
       $pos = strrpos($fqcn, '\\');
 

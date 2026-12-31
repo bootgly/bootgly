@@ -54,6 +54,12 @@ class Commands
    // * Metadata
    // # Command
    protected string $script;
+   /**
+    * Raw argument vector of the active `route()` invocation.
+    *
+    * @var array<int,string>
+    */
+   public private(set) array $argv;
    // ...
 
 
@@ -73,6 +79,7 @@ class Commands
       $this->Sources = [];
 
       // * Metadata
+      $this->argv = [];
       // ...
    }
 
@@ -253,78 +260,85 @@ class Commands
    {
       // !
       // # Signature
-      /** @var array<string> $argv */
-      $argv = (array) $_SERVER['argv'];
-      [
-         $this->script,
-         $command,
-         $arguments,
-         $options
-      ] = $this->Arguments->parse(
-         $route ?? $argv
-      );
+      /** @var array<int,string> $argv */
+      $argv = (array) ($_SERVER['argv'] ?? []);
+      $input = array_values($route ?? $argv);
+      $previous = $this->argv;
+      $this->argv = $input;
 
-      // ?: The version is the one flag every CLI answers — before any
-      //    routing, so a script can read it without parsing the help
-      if ($command === '' && (isSet($options['version']) || isSet($options['V']))) {
-         CLI->Terminal->Output->write('Bootgly v' . BOOTGLY_VERSION . ' | PHP v' . PHP_VERSION . PHP_EOL);
+      try {
+         [
+            $this->script,
+            $command,
+            $arguments,
+            $options
+         ] = $this->Arguments->parse($input);
 
-         return true;
-      }
+         // ?: The version is the one flag every CLI answers — before any
+         //    routing, so a script can read it without parsing the help
+         if ($command === '' && (isSet($options['version']) || isSet($options['V']))) {
+            CLI->Terminal->Output->write('Bootgly v' . BOOTGLY_VERSION . ' | PHP v' . PHP_VERSION . PHP_EOL);
 
-      // @ Get the command | help command
-      $Command = $this->find(
-         $command,
-         $command === 'help'
-            ? $this
-            : $From
-      );
-
-      // ? Unknown command — show help, but the route itself FAILED: the
-      //   exit code must reflect the miss (tooling that shells out to the
-      //   binary relies on a non-zero status, not on parsing the output)
-      $unknown = $Command === null && $command !== '';
-
-      $Command ??= $this->find(
-         command: 'help',
-         From: $this,
-         input: $unknown
-            ? "Unknown command: @#Yellow:$command@;"
-            : null
-      );
-
-      /** @var Command $Command */
-      $Command->script = $this->script;
-
-      // @ Prerun the command
-      // Parse verbosity options
-      if ($options['v'] ?? false) {
-         $verbosity = (int) $options['v'];
-         if ($verbosity > 3) {
-            $verbosity = 3;
+            return true;
          }
-         unset($options['v']);
 
-         $Command->verbosity = $verbosity;
-      }
+         // @ Get the command | help command
+         $Command = $this->find(
+            $command,
+            $command === 'help'
+               ? $this
+               : $From
+         );
 
-      // @ Run the command
-      $routed = $this->Middlewares->process(
-         $Command,
-         $arguments,
-         $options,
-         handler: function (Command $Command, array $arguments, array $options): bool {
-            // ? Global --help/-h → render the command's own help, never run it
-            if (isset($options['help']) || isset($options['h'])) {
-               return $Command->help($arguments);
+         // ? Unknown command — show help, but the route itself FAILED: the
+         //   exit code must reflect the miss (tooling that shells out to the
+         //   binary relies on a non-zero status, not on parsing the output)
+         $unknown = $Command === null && $command !== '';
+
+         $Command ??= $this->find(
+            command: 'help',
+            From: $this,
+            input: $unknown
+               ? "Unknown command: @#Yellow:$command@;"
+               : null
+         );
+
+         /** @var Command $Command */
+         $Command->script = $this->script;
+
+         // @ Prerun the command
+         // Parse verbosity options
+         if ($options['v'] ?? false) {
+            $verbosity = (int) $options['v'];
+            if ($verbosity > 3) {
+               $verbosity = 3;
             }
+            unset($options['v']);
 
-            return $Command->run($arguments, $options);
+            $Command->verbosity = $verbosity;
          }
-      );
 
-      // ?: An unknown command never routes successfully — even though the
-      //   help fallback rendered fine
-      return $unknown ? false : $routed;
+         // @ Run the command
+         $routed = $this->Middlewares->process(
+            $Command,
+            $arguments,
+            $options,
+            handler: function (Command $Command, array $arguments, array $options): bool {
+               // ? Global --help/-h → render the command's own help, never run it
+               if (isset($options['help']) || isset($options['h'])) {
+                  return $Command->help($arguments);
+               }
+
+               return $Command->run($arguments, $options);
+            }
+         );
+
+         // ?: An unknown command never routes successfully — even though the
+         //   help fallback rendered fine
+         return $unknown ? false : $routed;
+      }
+      finally {
+         $this->argv = $previous;
+      }
    }
 }

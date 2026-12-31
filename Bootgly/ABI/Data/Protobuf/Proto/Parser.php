@@ -38,6 +38,8 @@ use Bootgly\ABI\Data\Protobuf\Proto\Fault\Kinds;
 /**
  * Strict recursive-descent proto3 parser producing immutable `AST\Document`
  * trees while explicitly refusing proto2 and edition constructs.
+ *
+ * @internal
  */
 final class Parser
 {

@@ -37,12 +37,11 @@ enum Types: string
 
 
    /**
-    * Return the proto3 wire type identifier (`0`, `1`, `2`, or `5`) for this
-    * field type.
+    * Identify the proto3 wire type (`0`, `1`, `2`, or `5`) for this field type.
     *
     * @return 0|1|2|5 Wire type (`0` varint, `1` 64-bit, `2` length-delimited, `5` 32-bit).
     */
-   public function wire (): int
+   public function identify (): int
    {
       // :
       return match ($this) {
@@ -89,14 +88,14 @@ enum Types: string
    }
 
    /**
-    * Report whether this type is a valid proto3 `map` key type.
+    * Report whether this type can index a proto3 `map` as a key.
     *
     * Integral types, `Bool` and `String` are valid map keys; `Float`,
     * `Double`, `Bytes`, `Enum` and `Message` are forbidden by proto3.
     *
     * @return bool
     */
-   public function key (): bool
+   public function index (): bool
    {
       // :
       return match ($this) {

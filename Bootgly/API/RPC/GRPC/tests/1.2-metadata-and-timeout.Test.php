@@ -69,7 +69,7 @@ return new Test(
       }
       yield assert(
          assertion: $Constructed->get('x-a') === '1'
-            && $Constructed->all('x-b') === ['2', '3']
+            && $Constructed->list('x-b') === ['2', '3']
             && $Constructed->get('k-bin') === "\x00\xFF"
             && $Constructed->get('123') === 'numeric-key'
             && $NumericReimported->get('123') === 'numeric-key'
@@ -111,22 +111,32 @@ return new Test(
       $exported = $Meta->export();
       $Reimported = Metadata::import($exported);
 
+      $expectedAll = [
+         'x-trace-id' => ['trace-1', 'trace-2'],
+         'x-empty' => [''],
+         'a.b_c-1' => ['hello world'],
+         'payload-bin' => ["\x00\x01\x02\xFE\xFF", ''],
+         'x-single' => ['replaced'],
+         'raw-bin' => ["\xFE\xFF"],
+      ];
+
       yield assert(
          assertion: $Meta->count === 6
             && $Meta->empty === false
             && $Meta->get('x-trace-id') === 'trace-1'
-            && $Meta->all('x-trace-id') === ['trace-1', 'trace-2']
+            && $Meta->list('x-trace-id') === ['trace-1', 'trace-2']
             && $Meta->get('x-single') === 'replaced'
-            && $Meta->all('raw-bin') === ["\xFE\xFF"]
-            && $Meta->all('x-missing') === []
+            && $Meta->list('raw-bin') === ["\xFE\xFF"]
+            && $Meta->list('x-missing') === []
             && $Meta->get('x-missing') === null
             && $exported['x-trace-id'] === ['trace-1', 'trace-2']
             && $exported['x-single'] === 'replaced'
             && $exported['payload-bin'] === ['AAEC/v8', '']
             && $exported['raw-bin'] === '/v8'
-            && $Reimported->all() === $Meta->all()
+            && $Meta->list() === $expectedAll
+            && $Reimported->list() === $expectedAll
             && $setRejectsOk === true,
-         description: 'Metadata preserves multi-value ASCII and raw -bin entries across set(), export() and import()'
+         description: 'Metadata preserves multi-value ASCII and raw -bin entries across set(), list(), export() and import()'
       );
 
       $Meta->delete('x-single');
@@ -263,7 +273,7 @@ return new Test(
             && $BinMeta->get('b-bin') === "\x01"
             && $BinMeta->get('c-bin') === "\x01\x02"
             && $BinMeta->get('d-bin') === "\x01\x02"
-            && $BinMeta->all('e-bin') === ["\x01\x02\x03", "\x04\x05\x06"]
+            && $BinMeta->list('e-bin') === ["\x01\x02\x03", "\x04\x05\x06"]
             && $BinMeta->get('f-bin') === ''
             && $BinMeta->get('g-bin') === "\x03"
             && $BinMeta->get('h-bin') === "\x00\x0F"

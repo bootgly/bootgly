@@ -200,11 +200,11 @@ final class Health
    }
 
    /**
-    * Return a value snapshot of all registered service statuses.
+    * Export all registered service health statuses.
     *
     * @return array<string,Statuses>
     */
-   public function snapshot (): array
+   public function export (): array
    {
       // :
       return $this->statuses;

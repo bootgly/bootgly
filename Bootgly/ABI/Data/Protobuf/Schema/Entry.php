@@ -27,6 +27,8 @@ use Bootgly\ABI\Data\Protobuf\Message;
  * types, packing flags, map-entry tags and encoded varint field tags once
  * during `Schema::compile()` so hot-path encoding/decoding performs zero
  * reflection or tag-encoding arithmetic.
+ *
+ * @internal
  */
 final class Entry
 {
@@ -143,13 +145,13 @@ final class Entry
       null|string $group,
    )
    {
-      $valWire = $Type->wire();
+      $valWire = $Type->identify();
       $wire = $map ? 2 : $valWire;
       $pack = $Type->pack();
       $kind = self::classify($Type);
       $explicit = $optional || $group !== null;
       $keyKind = $Key !== null ? self::classify($Key) : -1;
-      $keyWire = $Key !== null ? $Key->wire() : 0;
+      $keyWire = $Key !== null ? $Key->identify() : 0;
       $keyTagByte = (1 << 3) | $keyWire;
       $valTagByte = (2 << 3) | $valWire;
 

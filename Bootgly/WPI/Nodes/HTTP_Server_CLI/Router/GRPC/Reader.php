@@ -157,6 +157,8 @@ final class Reader
    /**
     * Release the worker `Shares::Inbound` reservation held for the most
     * recently delivered decoded message. Idempotent.
+    *
+    * @internal
     */
    public function release (): void
    {
@@ -167,6 +169,8 @@ final class Reader
     * Re-weigh `$Message` and update the retained decoded-message `Shares::Inbound`
     * reservation (for example, shrinking after a subscription handler strips
     * captured `$Unknowns` before parking).
+    *
+    * @internal
     */
    public function retain (Message $Message): bool
    {

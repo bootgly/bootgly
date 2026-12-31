@@ -250,6 +250,8 @@ final class Specification
    /**
     * Normalize and statically verify a JSON Schema document fail-closed.
     *
+    * @internal
+    *
     * @param array<string,mixed>|bool|stdClass $schema
     * @param int $depth Maximum schema nesting and `$ref` chain depth (must be `>= 1`).
     * @param int $limit Maximum visited schema nodes during preparation (must be `>= 1`).
@@ -340,6 +342,8 @@ final class Specification
     * `ValueError`; refuses depth/visit overflow, circular `stdClass` references
     * and leading-NUL `stdClass` property names with `OverflowException` so
     * callers can abort fail-closed without inverting inside `not`/`if`/`contains`.
+    *
+    * @internal
     *
     * @param int $depth Maximum container nesting depth (must be `>= 1`).
     * @param int $level Starting nesting level of `$value` (default `0`).
@@ -593,7 +597,7 @@ final class Specification
                         previous: $Exception
                      );
                   }
-                  $copied = self::snapshot($candidate);
+                  $copied = self::duplicate($candidate);
                   $snapshot[] = $copied;
                   $lookup[$canonical] = true;
                   if (str_contains($canonical, '{}')) {
@@ -625,7 +629,7 @@ final class Specification
                   );
                }
                $compiled['const'][$pointer] = [$canonical, self::truncate($canonical, self::PREVIEW_MAX_BYTES)];
-               $result[$keyword] = self::snapshot($value);
+               $result[$keyword] = self::duplicate($value);
                break;
 
             case 'minLength':
@@ -1193,12 +1197,12 @@ final class Specification
     * desynchronize a compiled `Specification`'s canonical lookup tables from its
     * stored values.
     */
-   private static function snapshot (mixed $value): mixed
+   private static function duplicate (mixed $value): mixed
    {
       if (is_array($value)) {
          $copy = [];
          foreach ($value as $key => $item) {
-            $copy[$key] = self::snapshot($item);
+            $copy[$key] = self::duplicate($item);
          }
 
          return $copy;
@@ -1207,7 +1211,7 @@ final class Specification
       if ($value instanceof stdClass && $value::class === stdClass::class) {
          $copy = [];
          foreach (get_object_vars($value) as $key => $item) {
-            $copy[$key] = self::snapshot($item);
+            $copy[$key] = self::duplicate($item);
          }
 
          return (object) $copy;

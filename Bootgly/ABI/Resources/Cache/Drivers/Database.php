@@ -399,7 +399,7 @@ class Database extends Driver implements Atomic
             return true;
          }
 
-         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+         if ($this->pause(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
             break;
          }
       }
@@ -443,7 +443,7 @@ class Database extends Driver implements Atomic
             return true;
          }
 
-         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+         if ($this->pause(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
             break;
          }
       }
@@ -528,7 +528,7 @@ class Database extends Driver implements Atomic
             }
          }
 
-         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+         if ($this->pause(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
             break;
          }
       }
@@ -637,7 +637,7 @@ class Database extends Driver implements Atomic
                return $by;
             }
 
-            if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+            if ($this->pause(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
                break;
             }
 
@@ -675,7 +675,7 @@ class Database extends Driver implements Atomic
             }
          }
 
-         if ($this->backoff(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
+         if ($this->pause(random_int(250, 1_000) * min($attempt + 1, 8), $slept) === false) {
             break;
          }
       }
@@ -992,7 +992,7 @@ class Database extends Driver implements Atomic
                throw new RuntimeException($Throwable->getMessage(), is_int($code) ? $code : 0, $Throwable);
             }
 
-            if ($this->backoff(random_int(2_000, 3_300) * $attempt, $slept) === false) {
+            if ($this->pause(random_int(2_000, 3_300) * $attempt, $slept) === false) {
                if ($Throwable instanceof RuntimeException) {
                   throw $Throwable;
                }
@@ -1011,7 +1011,7 @@ class Database extends Driver implements Atomic
     * Sleep up to the remaining `BACKOFF_CAP` (`50 ms`) budget for this call;
     * returns `false` once the per-call sleep budget is exhausted.
     */
-   private function backoff (int $microseconds, int &$slept): bool
+   private function pause (int $microseconds, int &$slept): bool
    {
       if ($slept >= self::BACKOFF_CAP) {
          return false;

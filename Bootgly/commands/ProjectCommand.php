@@ -154,6 +154,7 @@ use Bootgly\CLI\Command;
 use Bootgly\CLI\Terminal;
 use Bootgly\CLI\UI\Base\Fieldset;
 use Bootgly\CLI\UI\Components\Alert;
+use Bootgly\commands\ProjectCommand\Proto;
 
 
 /**
@@ -236,6 +237,14 @@ class ProjectCommand extends Command
             '[value]'  => 'Seeder name for create or run'
          ]
       ],
+      'proto' => [
+         'description' => 'Parse proto3 schemas and generate PHP messages & gRPC stubs',
+         'arguments'   => [
+            '<name>'        => 'Project name',
+            '<action>'      => 'generate or check',
+            '[entry.proto]' => 'Entry .proto file relative to project root (default: sole proto/*.proto)'
+         ]
+      ],
       'logs' => [
          'description' => 'View and follow a project\'s logs (backlog + live tap)',
          'arguments'   => [
@@ -283,6 +292,11 @@ class ProjectCommand extends Command
       'Server mode — foreground, interactive or monitor; the scaffold maps them (start)' => ['-f', '-i', '-m'],
       'Generate a built-in table migration: cache, queues or sessions (migrate)' => ['--template=NAME'],
       'Preview returned SQL without executing it (seed)' => ['--dry-run'],
+      'Output directory inside the project for generated PHP files (proto)' => ['--out=<dir>'],
+      'Include search root for .proto imports; repeatable (proto)' => ['--include=<dir>'],
+      'Override target PHP namespace (proto)' => ['--namespace=<Ns>'],
+      'Preview planned file writes without touching disk (proto)' => ['--dry-run'],
+      'Verify existing files match generated output byte-for-byte (proto)' => ['--check'],
       'Keep following new records — unrelated to `start -f` (logs)' => ['-f', '--follow'],
       'Log filters and output shape (logs)' => ['--instance=<id>', '--channel=<channel>', '--level=<level>', '--since=<time>', '--json'],
       'Number of supervised worker processes — default: 1 (queue)' => ['--workers=N'],
@@ -350,6 +364,10 @@ class ProjectCommand extends Command
             $options
          ),
          'seed'    => $this->seed(
+            array_slice($arguments, 1),
+            $options
+         ),
+         'proto'   => $this->compile(
             array_slice($arguments, 1),
             $options
          ),
@@ -1820,6 +1838,57 @@ class ProjectCommand extends Command
       $Alert->render();
 
       return false;
+   }
+
+   /**
+    * Parse proto3 schemas and generate PHP messages & gRPC stubs for one project.
+    *
+    * @param array<string> $arguments
+    * @param array<string, bool|int|string> $options
+    *
+    * @return bool
+    */
+   public function compile (array $arguments, array $options): bool
+   {
+      $projectName = $arguments[0] ?? null;
+      if ($projectName === null || $projectName === '') {
+         return $this->help(['proto']);
+      }
+
+      $projectDir = $this->resolve($projectName);
+      if ($projectDir === null) {
+         return false;
+      }
+
+      // ? Enforce symlink-free project containment under the resolved `projects/` base
+      $workingBase = rtrim(BOOTGLY_WORKING_DIR . 'projects', '/');
+      $rootBase = rtrim(BOOTGLY_ROOT_DIR . 'projects', '/');
+      $projectPath = rtrim($projectDir, '/');
+      $fromWorking = str_starts_with($projectPath, "{$workingBase}/");
+      $projectsBase = $fromWorking ? $workingBase : $rootBase;
+
+      if (KitCommand::contain($projectsBase, $projectPath) === false) {
+         $Output = CLI->Terminal->Output;
+         $Alert = new Alert($Output);
+         $Alert->Type::Failure->set();
+         $Alert->message = 'Project @#cyan:projects/' . $this->clean($projectName) . '@; traverses a symbolic link.';
+         $Alert->render();
+
+         return false;
+      }
+
+      $readOnly = $fromWorking === false && BOOTGLY_ROOT_DIR !== BOOTGLY_WORKING_DIR;
+
+      $Proto = new Proto(
+         $projectName,
+         $projectDir,
+         $this->clean(...),
+         $this->admit(...),
+         $readOnly,
+      );
+
+      // :
+      return $Proto->execute(array_slice($arguments, 1), $options);
    }
 
    /**
@@ -3613,11 +3682,13 @@ PHP;
    {
       $Output = CLI->Terminal->Output;
 
+      $safeName = $this->clean($projectName);
+
       // ? Security gate: path-safety + allow-list membership
       if (Projects::validate($projectName) === false) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
-         $Alert->message = "Project not registered: @#cyan:{$projectName}@;@.;";
+         $Alert->message = "Project not registered: @#cyan:{$safeName}@;@.;";
          $Alert->render();
 
          $prefix = KitCommand::suggest();
@@ -3638,7 +3709,7 @@ PHP;
       if (is_dir($projectDir) === false) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
-         $Alert->message = "Project not found: @#cyan:{$projectName}@;@.;";
+         $Alert->message = "Project not found: @#cyan:{$safeName}@;@.;";
          $Alert->render();
 
          $prefix = KitCommand::suggest();
@@ -3655,7 +3726,7 @@ PHP;
       if ($real === false || $realBase === false || str_starts_with($real, $realBase . '/') === false) {
          $Alert = new Alert($Output);
          $Alert->Type::Failure->set();
-         $Alert->message = "Project path escapes the projects directory: @#cyan:{$projectName}@;@.;";
+         $Alert->message = "Project path escapes the projects directory: @#cyan:{$safeName}@;@.;";
          $Alert->render();
 
          return null;
@@ -4062,9 +4133,10 @@ PHP;
 
          // @ Show arguments if any
          if ( !empty($meta['arguments']) ) {
+            $argPad = max(9, ...array_map(strlen(...), array_keys($meta['arguments'])));
             $argLines = '';
             foreach ($meta['arguments'] as $arg => $argDesc) {
-               $argLines .= '@#cyan:' . str_pad($arg, 9) . '@; ' . $argDesc . PHP_EOL;
+               $argLines .= '@#cyan:' . str_pad($arg, $argPad) . '@; ' . $argDesc . PHP_EOL;
             }
             $argLines = rtrim($argLines);
 

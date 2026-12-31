@@ -129,10 +129,10 @@ return new Test(
             && $decoded['tags'] === ['one', 'two']
             && $decoded['bins'] === [2, '00abcd', 'ff1020']
             && $decoded['auth'] === 'Bearer tok-3'
-            && $MetaReply->Headers->all('x-init') === ['first', 'second']
-            && $MetaReply->Headers->all('x-init-bin') === ["\x00\x01\xFE\xFF", "\xDE\xAD\xBE\xEF"]
-            && $MetaReply->Trailers->all('x-trail') === ['alpha', 'beta']
-            && $MetaReply->Trailers->all('x-trail-bin') === ["\xAA\xBB\xCC", "\x11\x22\x33"]
+            && $MetaReply->Headers->list('x-init') === ['first', 'second']
+            && $MetaReply->Headers->list('x-init-bin') === ["\x00\x01\xFE\xFF", "\xDE\xAD\xBE\xEF"]
+            && $MetaReply->Trailers->list('x-trail') === ['alpha', 'beta']
+            && $MetaReply->Trailers->list('x-trail-bin') === ["\xAA\xBB\xCC", "\x11\x22\x33"]
             && $overrideDecoded['auth'] === 'Custom explicit-cred'
             && $tokenCalls === $beforeOverride,
          description: 'Multi-value ASCII/-bin metadata, gzip roundtrip, and $Token hook precedence work end-to-end'
@@ -328,7 +328,7 @@ return new Test(
             && $unimplStatus?->Code === Codes::Unimplemented
             && $errStatus?->Code === Codes::FailedPrecondition
             && $errStatus->detail === 'bad-input'
-            && $errStatus->Trailers->all('x-err-tag') === ['one', 'two']
+            && $errStatus->Trailers->list('x-err-tag') === ['one', 'two']
             && $errStatus->Trailers->get('x-err-bin') === "\x00\xFF\x10",
          description: 'Health Check/Watch live push, UNIMPLEMENTED, and Trailers-Only error metadata work cleanly'
       );

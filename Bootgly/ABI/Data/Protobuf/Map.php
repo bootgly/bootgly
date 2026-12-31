@@ -29,7 +29,7 @@ final class Map
    // * Config
    /** Field number (`1..536870911`, excluding `19000..19999`). */
    public private(set) int $number;
-   /** Proto3 map key type (must satisfy `Types::key()`). */
+   /** Proto3 map key type (must satisfy `Types::index()`). */
    public private(set) Types $Key;
    /** Proto3 map value type. */
    public private(set) Types $Value;
@@ -68,7 +68,7 @@ final class Map
             "Protobuf map field number {$number} falls inside the reserved range 19000..19999."
          );
       }
-      if ($Key->key() === false) {
+      if ($Key->index() === false) {
          throw new Failure(
             Kinds::InvalidSchema,
             "Protobuf map field #{$number} uses illegal key type '{$Key->value}'."

@@ -199,13 +199,13 @@ abstract class Command
          }
 
          // ! Where the flag DOES apply, when this command declares it elsewhere.
-         $applies = '';
+         $applies = [];
          foreach ($this->options as $description => $flags) {
             foreach ($flags as $flag) {
                if (ltrim((string) strtok($flag, '='), '-') === $option) {
-                  $applies = $description;
+                  $applies[] = $description;
 
-                  break 2;
+                  break;
                }
             }
          }
@@ -220,8 +220,9 @@ abstract class Command
          // ! The Alert clips a long line, so the actionable half gets its own —
          //   knowing the flag is refused is loud, knowing where it applies is
          //   what lets the caller fix the command.
-         if ($applies !== '') {
-            $Output->render('@#Green:Note:@; @#Blue:--' . $this->clean($option) . "@; is: {$applies}.@.;");
+         if ($applies !== []) {
+            $detail = implode('; ', $applies);
+            $Output->render('@#Green:Note:@; @#Blue:--' . $this->clean($option) . "@; is: {$detail}.@.;");
          }
 
          return false;

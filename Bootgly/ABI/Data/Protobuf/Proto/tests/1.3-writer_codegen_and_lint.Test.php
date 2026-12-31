@@ -53,6 +53,8 @@ use Bootgly\ABI\Data\Protobuf\Proto\AST\Document;
 use Bootgly\ABI\Data\Protobuf\Proto\AST\Enumeration;
 use Bootgly\ABI\Data\Protobuf\Proto\AST\Field as ASTField;
 use Bootgly\ABI\Data\Protobuf\Proto\AST\Message as ASTMessage;
+use Bootgly\ABI\Data\Protobuf\Proto\AST\Method as ASTMethod;
+use Bootgly\ABI\Data\Protobuf\Proto\AST\Service as ASTService;
 use Bootgly\ABI\Data\Protobuf\Proto\Fault;
 use Bootgly\ABI\Data\Protobuf\Proto\Fault\Kinds;
 use Bootgly\ABI\Data\Protobuf\Schema;
@@ -333,12 +335,65 @@ PROTO;
          $badNsOverride = $Fault->Kind === Kinds::InvalidIdentifier;
       }
 
+      // Direct-AST trailing-newline identifier rejection (`PCRE_DOLLAR_ENDONLY` /D)
+      $nlFieldRejected = false;
+      try {
+         Proto::generate([
+            'nl_field.proto' => new Document(
+               name: 'nl_field.proto',
+               Messages: [
+                  new ASTMessage(
+                     name: 'M',
+                     fullName: 'M',
+                     Fields: [new ASTField(name: "foo\n", number: 1, type: 'int32', resolvedType: 'int32', resolvedKind: 'scalar')],
+                  ),
+               ],
+            ),
+         ]);
+      }
+      catch (Fault $Fault) {
+         $nlFieldRejected = $Fault->Kind === Kinds::InvalidIdentifier;
+      }
+
+      $nlEnumRejected = false;
+      try {
+         Proto::generate([
+            'nl_enum.proto' => new Document(
+               name: 'nl_enum.proto',
+               Enums: [new Enumeration('E', 'E', [['name' => "BAR\n", 'number' => 0]])],
+            ),
+         ]);
+      }
+      catch (Fault $Fault) {
+         $nlEnumRejected = $Fault->Kind === Kinds::InvalidIdentifier;
+      }
+
+      $nlRpcRejected = false;
+      try {
+         Proto::generate([
+            'nl_rpc.proto' => new Document(
+               name: 'nl_rpc.proto',
+               Messages: [new ASTMessage('Req', 'Req')],
+               Services: [
+                  new ASTService(
+                     name: 'Svc',
+                     fullName: 'Svc',
+                     Methods: [new ASTMethod("baz\n", 'Req', 'Req', false, 'Req', 'Req', false)],
+                  ),
+               ],
+            ),
+         ]);
+      }
+      catch (Fault $Fault) {
+         $nlRpcRejected = $Fault->Kind === Kinds::InvalidIdentifier;
+      }
+
       yield assert(
-         assertion: $tagNeutralized && $directBadAst && $directEmptyEnum && $directStrayOneOf && $superglobalsOk && $propCollide && $unknownsCollide && $badNsOverride,
-         description: 'neutralizes ?> in // source: comments, rewrites superglobal RPC params, and fails closed on direct invalid AST identifiers, empty enums, stray Field::$oneof, property collisions, $Unknowns clash, and reserved-keyword namespace overrides'
+         assertion: $tagNeutralized && $directBadAst && $directEmptyEnum && $directStrayOneOf && $superglobalsOk && $propCollide && $unknownsCollide && $badNsOverride && $nlFieldRejected && $nlEnumRejected && $nlRpcRejected,
+         description: 'neutralizes ?> in // source: comments, rewrites superglobal RPC params, and fails closed on direct invalid AST identifiers (including trailing newlines), empty enums, stray Field::$oneof, property collisions, $Unknowns clash, and reserved-keyword namespace overrides'
       );
 
-      // # 3. O(N) scaling regression guards: 20 KB uppercase `snake()` (ReDoS immunity) + 1,000-method service codegen
+      // # 3. O(N) scaling regression guards: 20 KB uppercase `separate()` (ReDoS immunity) + 1,000-method service codegen
       $longUpper = str_repeat('A', 20_000);
       $tSnake = hrtime(true);
       $snakeFiles = Proto::compile("syntax = \"proto3\"; message Req {} service BigName { rpc {$longUpper} (Req) returns (Req); }");

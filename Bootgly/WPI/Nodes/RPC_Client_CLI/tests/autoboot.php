@@ -161,8 +161,8 @@ return new Suite(
          request: EchoRequest::class,
          response: EchoReply::class,
          Handler: static function (EchoRequest $Request, Context $Context): EchoReply {
-            $tags = $Context->Metadata->all('x-tag');
-            $bins = $Context->Metadata->all('x-data-bin');
+            $tags = $Context->Metadata->list('x-tag');
+            $bins = $Context->Metadata->list('x-data-bin');
             $auth = $Context->Metadata->get('authorization') ?? '';
             $numAscii = $Context->Metadata->get('123');
             $numBinRaw = $Context->Metadata->get('456-bin');

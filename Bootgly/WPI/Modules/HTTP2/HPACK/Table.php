@@ -49,6 +49,8 @@ use Bootgly\ABI\Debugging\Data\Vars\Redactable\Secret;
  *   header blocks);
  * - lazy-armed 1-slot primary + byte-bounded freeze-when-full secondary output
  *   memos for O(1) single-route and multi-route steady-state response framing.
+ *
+ * @internal
  */
 final class Table
 {
