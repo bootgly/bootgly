@@ -70,7 +70,7 @@ class View extends Resource
 
    public function __construct (Response $Response)
    {
-      parent::__construct(persistent: true, scoped: true);
+      parent::__construct(true, true);
 
       // * Data
       $this->Response = $Response;

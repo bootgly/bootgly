@@ -52,6 +52,8 @@ final class Ownership
    private static bool $tracked = false;
    /** @var array<class-string, true> */
    private static array $watched = [];
+   /** @var array<class-string, true> Exact classes confirmed not matching `$watched` (cleared on `watch()`). */
+   private static array $unwatched = [];
    /**
     * Count of open (non-closed) `Lifetime` scopes currently registered in
     * `$Scopes`. While zero, `close()` on an already-closed `Lifetime` scope
@@ -98,6 +100,7 @@ final class Ownership
       }
 
       self::$watched[$class] = true;
+      self::$unwatched = [];
       if (self::$tracked === false && self::$Scopes !== null) {
          foreach (self::$Scopes as $Existing => $_) {
             if ($Existing instanceof $class) {
@@ -140,12 +143,17 @@ final class Ownership
    public static function join (object $Scope, Disconnecting $Owner): null|Scope
    {
       $Scopes = self::$Scopes ??= new WeakMap;
-      if (self::$tracked === false && self::$watched !== []) {
+      if (self::$tracked === false && self::$watched !== [] && isSet(self::$unwatched[$Scope::class]) === false) {
+         $matched = false;
          foreach (self::$watched as $class => $_) {
             if ($Scope instanceof $class) {
                self::$tracked = true;
+               $matched = true;
                break;
             }
+         }
+         if ($matched === false) {
+            self::$unwatched[$Scope::class] = true;
          }
       }
       $State = $Scopes[$Scope] ?? null;

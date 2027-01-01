@@ -118,8 +118,14 @@ class Header extends HeaderBase
    /** @var array<string,string|true> */
    #[Secret(HTTP::SECRET_HEADERS, suffixes: ['-bin'])]
    protected array $preset {
-      get => $this->preset;
       set {
+         if ($value === self::DEFAULT_PRESET) {
+            $this->preset = self::DEFAULT_PRESET;
+            $this->presetFraming = 0;
+
+            return;
+         }
+
          $normalized = [];
          $presetFraming = 0;
 
@@ -149,7 +155,7 @@ class Header extends HeaderBase
             $presetFraming |= self::classify($normalizedName, $normalizedValue);
          }
 
-         $this->preset = $normalized;
+         $this->preset = $normalized === self::DEFAULT_PRESET ? self::DEFAULT_PRESET : $normalized;
          $this->presetFraming = $presetFraming;
          $this->framing |= $presetFraming;
       }
@@ -231,6 +237,16 @@ class Header extends HeaderBase
    private static int $cachedSecond = 0;
    /** @var array<string,string> */
    private static array $cachedBlocks = [];
+   /** Worker-shared MRU fast hit for default-preset plain responses (`$fields === []`). */
+   private static string $lastDefaultRaw = '';
+   private static string $lastDefaultType = '';
+   /** Worker-shared MRU fast hit for non-sensitive custom/Sealing cacheable header blocks. */
+   private static string $lastRaw = '';
+   private static string $lastType = '';
+   /** @var array<string,string> */
+   private static array $lastFields = [];
+   /** @var array<string,string|true> */
+   private static array $lastPreset = [];
    /** @var null|array<string,int> */
    private static null|array $secretFieldMap = null;
 
@@ -242,10 +258,7 @@ class Header extends HeaderBase
       // * Data
       $this->raw = '';
       // Fields
-      $this->preset = [
-         'Server' => 'Bootgly',
-         'Date' => true
-      ];
+      $this->preset = self::DEFAULT_PRESET;
       $this->prepared = [];
       $this->fields = [];
       $this->framing = 0;
@@ -394,7 +407,9 @@ class Header extends HeaderBase
       // # Restore the framework default media type so a per-response value set by a
       //   resource (e.g. Plaintext → text/plain) never carries into the next response.
       //   No dirty needed: build() compares $type against $builtType (see build()).
-      $this->type = 'text/html; charset=UTF-8';
+      if ($this->type !== 'text/html; charset=UTF-8') {
+         $this->type = 'text/html; charset=UTF-8';
+      }
       // # Lift the per-response preset mask (see remove())
       if ($this->masked !== []) {
          $this->masked = [];
@@ -423,7 +438,9 @@ class Header extends HeaderBase
 
       // ? Per-request sources were cleared above. Only worker-persistent
       //   preset framing/type can require canonicalization on the next response.
-      $this->framing = $this->presetFraming;
+      if ($this->framing !== $this->presetFraming) {
+         $this->framing = $this->presetFraming;
+      }
    }
    /**
     * Validate a response header field name against the RFC 9110 §5.1
@@ -1322,33 +1339,105 @@ class Header extends HeaderBase
          return true;
       }
 
-      // ? Fast static hit for default-preset plain responses (e.g. deferred
-      //   clones where `$this->built === 0`): keys without `\x00` cannot match
-      //   composite keys in `self::$cachedBlocks` (which all carry `\x00`
-      //   separators), and plain keys already passed `VALUE_CTL`, `strlen <= 256`,
-      //   and secret checks.
+      // ? Worker-shared same-second fast hits for non-sensitive cacheable header
+      //   blocks (deferred clones where `$this->built === 0`). Default-preset plain
+      //   responses test a single string (`$lastDefaultType`) with zero `strpos`,
+      //   hash lookup, or array equality; Sealing/custom headers hit the general MRU.
       if (
          self::$cachedSecond === $now
-         && $this->fields === []
          && $this->prepared === []
          && $this->queued === []
          && $this->masked === []
-         && $this->preset === self::DEFAULT_PRESET
-         && strpos($this->type, "\x00") === false
-         && isSet(self::$cachedBlocks[$this->type])
+         && ($this->framing & self::BINARY_FIELD) === 0
       ) {
-         $this->raw = self::$cachedBlocks[$this->type];
-         $this->sensitive = false;
-         $this->built = $now;
-         $this->dirty = false;
-         $this->builtType = $this->type;
-         $this->builtPreset = self::DEFAULT_PRESET;
-         $this->builtFields = [];
-         $this->builtPrepared = [];
-         $this->builtQueued = [];
-         $this->builtMasked = [];
+         if ($this->fields === [] && $this->preset === self::DEFAULT_PRESET) {
+            if (self::$lastDefaultRaw !== '' && $this->type === self::$lastDefaultType) {
+               $this->raw = self::$lastDefaultRaw;
+               if ($this->sensitive) {
+                  $this->sensitive = false;
+               }
+               $this->built = $now;
+               $this->dirty = false;
+               $this->builtType = $this->type;
+               if ($this->builtPreset !== self::DEFAULT_PRESET) {
+                  $this->builtPreset = self::DEFAULT_PRESET;
+               }
+               if ($this->builtFields !== []) {
+                  $this->builtFields = [];
+               }
+               if ($this->builtPrepared !== []) {
+                  $this->builtPrepared = [];
+               }
+               if ($this->builtQueued !== []) {
+                  $this->builtQueued = [];
+               }
+               if ($this->builtMasked !== []) {
+                  $this->builtMasked = [];
+               }
 
-         return true;
+               return true;
+            }
+            if (strpos($this->type, "\x00") === false && isSet(self::$cachedBlocks[$this->type])) {
+               $raw = self::$cachedBlocks[$this->type];
+               $this->raw = $raw;
+               if ($this->sensitive) {
+                  $this->sensitive = false;
+               }
+               $this->built = $now;
+               $this->dirty = false;
+               $this->builtType = $this->type;
+               if ($this->builtPreset !== self::DEFAULT_PRESET) {
+                  $this->builtPreset = self::DEFAULT_PRESET;
+               }
+               if ($this->builtFields !== []) {
+                  $this->builtFields = [];
+               }
+               if ($this->builtPrepared !== []) {
+                  $this->builtPrepared = [];
+               }
+               if ($this->builtQueued !== []) {
+                  $this->builtQueued = [];
+               }
+               if ($this->builtMasked !== []) {
+                  $this->builtMasked = [];
+               }
+               self::$lastDefaultRaw = $raw;
+               self::$lastDefaultType = $this->type;
+
+               return true;
+            }
+         }
+         else if (
+            self::$lastRaw !== ''
+            && $this->type === self::$lastType
+            && $this->fields === self::$lastFields
+            && $this->preset === self::$lastPreset
+         ) {
+            $this->raw = self::$lastRaw;
+            if ($this->sensitive) {
+               $this->sensitive = false;
+            }
+            $this->built = $now;
+            $this->dirty = false;
+            $this->builtType = $this->type;
+            if ($this->builtPreset !== $this->preset) {
+               $this->builtPreset = $this->preset;
+            }
+            if ($this->builtFields !== $this->fields) {
+               $this->builtFields = $this->fields;
+            }
+            if ($this->builtPrepared !== []) {
+               $this->builtPrepared = [];
+            }
+            if ($this->builtQueued !== []) {
+               $this->builtQueued = [];
+            }
+            if ($this->builtMasked !== []) {
+               $this->builtMasked = [];
+            }
+
+            return true;
+         }
       }
 
       // ? Per-worker multi-slot cache for public rotating header combinations
@@ -1403,9 +1492,12 @@ class Header extends HeaderBase
             if (self::$cachedSecond !== $now) {
                self::$cachedSecond = $now;
                self::$cachedBlocks = [];
+               self::$lastDefaultRaw = '';
+               self::$lastRaw = '';
             }
             if (isSet(self::$cachedBlocks[$cacheKey])) {
-               $this->raw = self::$cachedBlocks[$cacheKey];
+               $raw = self::$cachedBlocks[$cacheKey];
+               $this->raw = $raw;
                $this->sensitive = false;
                $this->built = $now;
                $this->dirty = false;
@@ -1415,6 +1507,16 @@ class Header extends HeaderBase
                $this->builtPrepared = [];
                $this->builtQueued = [];
                $this->builtMasked = [];
+               if ($this->fields === [] && $this->preset === self::DEFAULT_PRESET) {
+                  self::$lastDefaultRaw = $raw;
+                  self::$lastDefaultType = $this->type;
+               }
+               else {
+                  self::$lastRaw = $raw;
+                  self::$lastType = $this->type;
+                  self::$lastFields = $this->fields;
+                  self::$lastPreset = $this->preset;
+               }
 
                return true;
             }
@@ -1544,6 +1646,16 @@ class Header extends HeaderBase
                unset(self::$cachedBlocks[array_key_first(self::$cachedBlocks)]);
             }
             self::$cachedBlocks[$cacheKey] = $this->raw;
+            if ($this->preset === self::DEFAULT_PRESET) {
+               self::$lastDefaultRaw = $this->raw;
+               self::$lastDefaultType = $this->type;
+            }
+            else {
+               self::$lastRaw = $this->raw;
+               self::$lastType = $this->type;
+               self::$lastFields = $this->fields;
+               self::$lastPreset = $this->preset;
+            }
          }
 
          return true;
@@ -1625,6 +1737,16 @@ class Header extends HeaderBase
             unset(self::$cachedBlocks[array_key_first(self::$cachedBlocks)]);
          }
          self::$cachedBlocks[$cacheKey] = $this->raw;
+         if ($this->fields === [] && $this->preset === self::DEFAULT_PRESET) {
+            self::$lastDefaultRaw = $this->raw;
+            self::$lastDefaultType = $this->type;
+         }
+         else {
+            self::$lastRaw = $this->raw;
+            self::$lastType = $this->type;
+            self::$lastFields = $this->fields;
+            self::$lastPreset = $this->preset;
+         }
       }
 
       return true;

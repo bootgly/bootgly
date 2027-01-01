@@ -41,8 +41,9 @@ class Resources
 {
    // * Data
    /** @var null|(Closure(Resource):mixed)|(Closure(Resource,ServerResponse):Resource) */
-   private null|Closure $Attach;
-   private null|object $Context;
+   private mixed $Attach = null;
+   /** @var null|object */
+   private mixed $Context = null;
 
    /** @var array<string,Resource> */
    public private(set) array $resources = [];
@@ -66,13 +67,18 @@ class Resources
    //   constructor deliberately skips parent::__construct(). The exact base
    //   constructor resolves its idle state once, outside the request loop.
    public private(set) bool $resettable = true;
+   // ! True only while `$resources` holds a user-mounted instance (no factory
+   //   definition) or a `View` whose worker-persistent defaults must carry
+   //   across `fork()`. Uses the remaining free slot in `Resources`'s 192 B bin
+   //   (0 B delta) so ordinary forks clear `$resources` in O(1) without COW.
+   private bool $portable = false;
    // ! The response context once release() ended its deferred job, held
    //   weakly: that response owns this registry, so the strong edge was a
    //   cycle only the collector could break. Null while the context is held
    //   strongly — or not at all — and every context read falls back to it
    //   (see resolve()).
    /** @var null|WeakReference<ServerResponse> */
-   private null|WeakReference $Reference = null;
+   private mixed $Reference = null;
    // ! The Response's private stand-in builder, bound to its scope on the
    //   first stand-in a registry answers for (see resolve())
    /** @var null|Closure():ServerResponse */
@@ -189,6 +195,19 @@ class Resources
       //   dropped to rebuild lazily so they bind to the forked response, not
       //   the old.
       if ($Resources->resources !== []) {
+         if ($Resources->portable === false) {
+            $Resources->resources = [];
+            if ($Resources->ephemeral) {
+               $Resources->ephemeral = false;
+            }
+            if ($Resources->Scoped !== []) {
+               $Resources->Scoped = [];
+            }
+            $Resources->resettable = $Resources::class !== self::class;
+
+            return $Resources;
+         }
+
          $dropped = false;
          foreach ($Resources->resources as $name => $Resource) {
             if (isSet($Resources->definitions[$name])) {
@@ -378,6 +397,9 @@ class Resources
       $Previous = $this->resources[$name] ?? null;
       $Attached = $this->attach($Resource);
       $this->resources[$name] = $Attached;
+      if ($this->portable === false && (isSet($this->definitions[$name]) === false || $Attached instanceof View)) {
+         $this->portable = true;
+      }
 
       if ($Previous !== null && $Previous !== $Attached) {
          $this->eject($Previous, $clean);
@@ -461,6 +483,7 @@ class Resources
             $Resource = new View($Context);
             $this->Scoped[spl_object_id($Resource)] = $Resource;
             $this->resettable = true;
+            $this->portable = true;
          }
          else if ($name === 'Stream') {
             $Resource = $this->attach(new Stream($Context));
@@ -485,6 +508,9 @@ class Resources
       }
 
       $Resource = $this->resources[$name] = $this->attach($Resource);
+      if ($this->portable === false && $Resource instanceof View) {
+         $this->portable = true;
+      }
 
       // ? Built after release(): a framework built-in whose clean() is what
       //   lets its response go is cleaned as release() cleaned every
@@ -669,12 +695,14 @@ class Resources
    private function refresh (): void
    {
       $this->ephemeral = false;
+      $this->portable = false;
 
-      foreach ($this->resources as $Resource) {
+      foreach ($this->resources as $name => $Resource) {
          if ($Resource->persistent === false) {
             $this->ephemeral = true;
-
-            break;
+         }
+         if ($this->portable === false && (isSet($this->definitions[$name]) === false || $Resource instanceof View)) {
+            $this->portable = true;
          }
       }
 

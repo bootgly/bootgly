@@ -140,6 +140,17 @@ class Encoder_ extends Encoders
    private static null|Closure $ScrubAll = null;
    /** @var null|Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool */
    private static null|Closure $DrainHead = null;
+   /**
+    * Zero-capture deferred-exit fast scrubber bound to `Request::class`:
+    * when no object-holding slots, custom Header/Body, or streaming readers
+    * exist, scrubs payload + sheds head in one JIT-compiled call without
+    * allocating `$preScrub` or running `$DrainHead`. Returns `0` (clean &
+    * already tainted), `1` (clean & needs `Decoder_::$Tainted` mark), or `2`
+    * (fall back to the full convergent `$DrainHead` path).
+    *
+    * @var null|Closure(Request): int
+    */
+   private static null|Closure $FastDeferred = null;
    /** @var null|Closure(Request): bool */
    private static null|Closure $SweepPayload = null;
    // # Cached RequestEvents enum object IDs and worker-lifetime admission-core
@@ -150,8 +161,10 @@ class Encoder_ extends Encoders
    private static null|Closure $Core = null;
    // # Reference alias to `Response::$deferrals`, bound once per worker so any
    //   exchange that ever started a `defer()` Fiber never parks `$Request` into
-   //   `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
-   private static int $deferrals = 0;
+   //   `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2). Typed `mixed` to avoid typed
+   //   `IS_REFERENCE` verification on `Response::$deferrals++`.
+   /** @var int */
+   private static mixed $deferrals = 0;
    // # Reference aliases to monotonic registry allocation flags so empty-registry
    //   HTTP/1.1 requests skip `Encoders::detach()` with zero cross-class calls.
    private static bool $exchangeSnapshots = false;
@@ -382,7 +395,7 @@ class Encoder_ extends Encoders
       );
       self::$Tainted = &$TaintedRef();
       $DeferralsRef = Closure::bind(
-         static function & (): int {
+         static function & (): mixed {
             return Response::$deferrals;
          },
          null,
@@ -537,6 +550,82 @@ class Encoder_ extends Encoders
                   $QuarantineHeader($Request->Header);
                }
             }
+         },
+         null,
+         Request::class
+      );
+      self::$FastDeferred = Closure::bind(
+         static function (Request $Request): int {
+            if (
+               Request::$reboundBound === false
+               || Request::$headerObjects
+               || $Request->_fields !== []
+               || $Request->AuthCredentials !== null
+               || $Request->identity !== null
+               || $Request->claims !== []
+               || $Request->tokenHeaders !== []
+               || $Request->Header->Bodies !== null
+               || $Request->Header::class !== Header::class
+               || $Request->Body->streaming
+               || $Request->Body::class !== Body::class
+               || $Request->stream !== 0
+               || $Request->pinned
+            ) {
+               return 2;
+            }
+
+            $Body = $Request->Body;
+            if ($Body->raw !== '') {
+               $Body->raw = '';
+            }
+            if ($Body->input !== null) {
+               $Body->input = null;
+            }
+            if (Request::$ValidatedJson !== null) {
+               unset(Request::$ValidatedJson[$Request]);
+               if (count(Request::$ValidatedJson) === 0) {
+                  Request::$ValidatedJson = null;
+               }
+            }
+
+            $Request->Header->clear();
+            $Request->URI = '';
+            $Request->_URL = null;
+            if ($Request->_URN !== null) {
+               $Request->_URN = null;
+            }
+            if ($Request->_query !== null) {
+               $Request->_query = null;
+            }
+            if ($Request->_queries !== null) {
+               $Request->_queries = null;
+            }
+            if ($Request->exclusions !== []) {
+               $Request->exclusions = [];
+            }
+            if ($Request->authUsername !== '') {
+               $Request->authUsername = '';
+            }
+            if ($Request->authPassword !== '') {
+               $Request->authPassword = '';
+            }
+            if ($Request->authParsed) {
+               $Request->authParsed = false;
+            }
+            if ($Request->authToken !== '') {
+               $Request->authToken = '';
+            }
+            if ($Request->authTokenParsed) {
+               $Request->authTokenParsed = false;
+            }
+
+            if ($Request->tainted === false) {
+               $Request->tainted = true;
+
+               return 1;
+            }
+
+            return 0;
          },
          null,
          Request::class
@@ -1776,6 +1865,26 @@ class Encoder_ extends Encoders
             $Request->clean();
          }
          $wasPinned = $Request->pinned;
+         if ($isHTTP1 && $wasPinned === false) {
+            /** @var Closure(Request): int $FastDeferred */
+            $FastDeferred = self::$FastDeferred;
+            $fast = $FastDeferred($Request);
+            if ($fast !== 2) {
+               if ($fast === 1) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+               }
+               if (
+                  $Packages->decoded === $Request
+                  && self::$ownershipScopes
+                  && Ownership::inspect($Request, $Request->Header, $Request->Body)
+               ) {
+                  $Packages->decoded = null;
+               }
+
+               return '';
+            }
+         }
          $preScrub = ($isHTTP1 && $wasPinned === false)
             ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
             : null;
@@ -1844,6 +1953,26 @@ class Encoder_ extends Encoders
          //   connection until the next request, unreserved. Same rationale
          //   as the post-`Handled` scrub below.
          $wasPinned = $Request->pinned;
+         if ($isHTTP1 && $wasPinned === false) {
+            /** @var Closure(Request): int $FastDeferred */
+            $FastDeferred = self::$FastDeferred;
+            $fast = $FastDeferred($Request);
+            if ($fast !== 2) {
+               if ($fast === 1) {
+                  self::$Tainted ??= new WeakMap;
+                  self::$Tainted[$Request] = true;
+               }
+               if (
+                  $Packages->decoded === $Request
+                  && self::$ownershipScopes
+                  && Ownership::inspect($Request, $Request->Header, $Request->Body)
+               ) {
+                  $Packages->decoded = null;
+               }
+
+               return '';
+            }
+         }
          $preScrub = ($isHTTP1 && $wasPinned === false)
             ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
             : null;

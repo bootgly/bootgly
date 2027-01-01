@@ -11,6 +11,8 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders;
 
 
+use function array_pop;
+use function count;
 use function max;
 
 use Bootgly\WPI\Interfaces\TCP_Server_CLI\Buffers;
@@ -80,6 +82,17 @@ final class Bodies
    private bool $released = false;
    /** Whether `relax()` already credited the fixed deferred-generation overhead. */
    private bool $relaxed = false;
+   /**
+    * Worker-local pool of released private `Buffers(Shares::Inbound)` instances
+    * detached on `Bodies::release()`. Because `Bodies` is `final` and `$Buffers`
+    * is `private` and never exposed, pooling `$Buffers` (never `Bodies` itself)
+    * avoids per-deferral `Buffers` allocation/destruction while guaranteeing
+    * zero aliasing even if user code retains `$Request->Header->Bodies`.
+    *
+    * @var array<int,Buffers>
+    */
+   private static array $BuffersPool = [];
+   private const int POOL_LIMIT = 1_024;
 
 
    /**
@@ -114,7 +127,7 @@ final class Bodies
       // ? The footprint — with the kept head — must fit the Inbound share
       //   of the worker budget
       $footprint = max(0, $footprint);
-      $this->Buffers ??= new Buffers(Shares::Inbound);
+      $this->Buffers ??= array_pop(self::$BuffersPool) ?? new Buffers(Shares::Inbound);
       if ($this->Buffers->reserve($footprint + $this->head) === false) {
          return false;
       }
@@ -140,7 +153,7 @@ final class Bodies
       $head = max(0, $head);
 
       // ?
-      $this->Buffers ??= new Buffers(Shares::Inbound);
+      $this->Buffers ??= array_pop(self::$BuffersPool) ?? new Buffers(Shares::Inbound);
       if ($this->Buffers->reserve($this->footprint + $head) === false) {
          return false;
       }
@@ -213,8 +226,16 @@ final class Bodies
          return;
       }
 
-      // ! A token never charged has no footprint to return
-      $this->Buffers?->release();
+      // ! A token never charged has no footprint to return; detach and pool the
+      //   private `Buffers` handle so a retained `Bodies` cannot alias it later.
+      $Buffers = $this->Buffers;
+      if ($Buffers !== null) {
+         $this->Buffers = null;
+         $Buffers->release();
+         if (count(self::$BuffersPool) < self::POOL_LIMIT) {
+            self::$BuffersPool[] = $Buffers;
+         }
+      }
       $this->footprint = 0;
       $this->head = 0;
       $this->released = true;
@@ -227,6 +248,20 @@ final class Bodies
       // @
       self::$total = max(0, self::$total - $this->retained);
       $this->retained = 0;
+   }
+
+   public function __clone ()
+   {
+      // ! Never alias the private pooled `$Buffers` handle across a cloned
+      //   `Bodies` token: releasing the original detaches `$Buffers` back to
+      //   `$BuffersPool`, so an aliased clone could mutate another request's
+      //   budget (`H-HSC-5`).
+      $this->Buffers = null;
+      $this->retained = 0;
+      $this->head = 0;
+      $this->footprint = 0;
+      $this->released = false;
+      $this->relaxed = false;
    }
 
    public function __destruct ()

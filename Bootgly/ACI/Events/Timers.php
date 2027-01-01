@@ -90,7 +90,7 @@ final class Timers
    // ! Never above the nearest live wall-clock deadline: lowered by `defer()`
    //   and `restore()`, made exact by `bound()`
    private float $wallFloor = 0.0;
-   /** @var array<int,array{deadline:int,Callback:Closure}|array{deadline:int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}> */
+   /** @var array<int,array{deadline:int,Callback:Closure}|array{0:int,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool}> */
    private array $MonotonicTimers = [];
    /** @var SplMinHeap<array{int,int}> */
    private SplMinHeap $MonotonicSchedule;
@@ -201,6 +201,7 @@ final class Timers
     * @internal
     * @param Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
+    * @param bool $masked When `true`, the caller holds `gc_disable()` and `pcntl_async_signals()` is off.
     */
    public function sleep (
       int $deadline,
@@ -210,8 +211,13 @@ final class Timers
       int $generation,
       int $binding,
       int $detach,
+      bool $masked = false,
    ): int
    {
+      if ($masked) {
+         return $this->insert($deadline, $Wake, $Owner, $Fiber, $generation, $binding, $detach);
+      }
+
       // ? An asynchronous signal handler may re-enter between two heap writes
       if (pcntl_async_signals()) {
          return $this->seat($deadline, $Wake, $Owner, $Fiber, $generation, $binding, $detach);
@@ -353,9 +359,9 @@ final class Timers
                $this->monotonicNext = 0;
                $this->combine();
             }
-            else if (isset($Entry['queued'])) {
+            else if (($Entry[7] ?? false) === true) {
                $this->staleSleep++;
-               if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+               if ($this->monotonicNext === 0 || $Entry[0] <= $this->monotonicNext) {
                   $this->align();
                }
                if (
@@ -367,8 +373,9 @@ final class Timers
             }
             else {
                $this->staleMonotonic++;
+               $entryDeadline = $Entry[0] ?? $Entry['deadline'];
                // ? Behind the nearest entry: the heap top and its cached deadline stand
-               if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+               if ($this->monotonicNext === 0 || $entryDeadline <= $this->monotonicNext) {
                   $this->align();
                }
                if (
@@ -850,8 +857,8 @@ final class Timers
             $this->sleepQueueLast = 0;
             $this->staleSleep = 0;
             foreach ($this->MonotonicTimers as $monoID => $MonoEntry) {
-               if (isset($MonoEntry['queued'])) {
-                  unset($this->MonotonicTimers[$monoID]['queued']);
+               if (($MonoEntry[7] ?? false) === true) {
+                  $this->MonotonicTimers[$monoID][7] = false;
                }
             }
             $this->rebuild($this->MonotonicTimers, $this->MonotonicSchedule, $this->staleMonotonic);
@@ -957,9 +964,9 @@ final class Timers
                      $this->monotonicNext = 0;
                      $this->combine();
                   }
-                  else if (isset($Entry['queued'])) {
+                  else if (($Entry[7] ?? false) === true) {
                      $this->staleSleep++;
-                     if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+                     if ($this->monotonicNext === 0 || $Entry[0] <= $this->monotonicNext) {
                         $this->align();
                      }
                      if (
@@ -971,8 +978,9 @@ final class Timers
                   }
                   else {
                      $this->staleMonotonic++;
+                     $entryDeadline = $Entry[0] ?? $Entry['deadline'];
                      // ? Behind the nearest entry: the heap top and its cached deadline stand
-                     if ($this->monotonicNext === 0 || $Entry['deadline'] <= $this->monotonicNext) {
+                     if ($this->monotonicNext === 0 || $entryDeadline <= $this->monotonicNext) {
                         $this->align();
                      }
                      if (
@@ -1146,14 +1154,14 @@ final class Timers
          && ($this->sleepQueueHead === $this->sleepQueueTail || $deadline >= $this->sleepQueueLast)
       ) {
          $this->MonotonicTimers[$ID] = [
-            'deadline' => $deadline,
-            'Callback' => $Wake,
-            'Owner' => $Owner,
-            'Fiber' => $Fiber,
-            'generation' => $generation,
-            'binding' => $binding,
-            'detach' => $detach,
-            'queued' => true,
+            $deadline,
+            $Wake,
+            $Owner,
+            $Fiber,
+            $generation,
+            $binding,
+            $detach,
+            true,
          ];
          $tail = $this->sleepQueueTail;
          $this->sleepQueueDeadlines[$tail] = $deadline;
@@ -1163,13 +1171,14 @@ final class Timers
       }
       else {
          $this->MonotonicTimers[$ID] = [
-            'deadline' => $deadline,
-            'Callback' => $Wake,
-            'Owner' => $Owner,
-            'Fiber' => $Fiber,
-            'generation' => $generation,
-            'binding' => $binding,
-            'detach' => $detach,
+            $deadline,
+            $Wake,
+            $Owner,
+            $Fiber,
+            $generation,
+            $binding,
+            $detach,
+            false,
          ];
          $Entry = [$deadline, $ID];
          // ? A rebuild in progress copies only the entries older than it
@@ -1266,7 +1275,9 @@ final class Timers
       for ($i = $head; $i < $tail; $i++) {
          $ID = $Ids[$i];
          if (isset($this->MonotonicTimers[$ID])) {
-            unset($this->MonotonicTimers[$ID]['queued']);
+            if (isset($this->MonotonicTimers[$ID][7])) {
+               $this->MonotonicTimers[$ID][7] = false;
+            }
             $Entry = [$Deadlines[$i], $ID];
             if ($this->MonotonicShadow !== null) {
                $this->MonotonicShadow->insert($Entry);
@@ -1350,7 +1361,7 @@ final class Timers
     * takes over that pass's held entries first — they are due to it.
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
@@ -1397,7 +1408,7 @@ final class Timers
     * restore any newly deferred past/zero-deadline entries.
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
@@ -1434,7 +1445,7 @@ final class Timers
     * internal Fiber sleep wakeups under a single GC mask and `align()`.
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
@@ -1524,7 +1535,9 @@ final class Timers
                            $this->sleepQueueIds[$head],
                         );
                         $this->sleepQueueHead = $head + 1;
-                        unset($this->MonotonicTimers[$ID]['queued']);
+                        if (isset($this->MonotonicTimers[$ID][7])) {
+                           $this->MonotonicTimers[$ID][7] = false;
+                        }
                         $this->MonotonicHeld[] = [$deadline, $ID];
                         $this->monotonicNext = 0;
                         $this->combine();
@@ -1540,28 +1553,16 @@ final class Timers
                         $this->sleepQueueIds[$head],
                      );
                      $this->sleepQueueHead = $head + 1;
-                     /** @var array{deadline:int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer */
+                     /** @var array{0:int,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool} $Timer */
                      $Timer = $Timers[$ID];
                      $this->pending--;
                      unset($Timers[$ID]);
                      $fired = true;
                      $sleepBatch = true;
                      /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
-                     $Wake = $Timer['Callback'];
-                     /** @var object $Owner */
-                     $Owner = $Timer['Owner'];
-                     /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
-                     $Fiber = $Timer['Fiber'];
-                     /** @var int $gen */
-                     $gen = $Timer['generation'];
-                     /** @var int $bind */
-                     $bind = $Timer['binding'];
-                     /** @var int $det */
-                     $det = $Timer['detach'];
-                     $pinned = $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+                     $Wake = $Timer[1];
+                     $pinned = $Wake($Timer[2], $Timer[3], $Timer[4], $Timer[5], $Timer[6], $ID);
                      $Wake = null;
-                     $Owner = null;
-                     $Fiber = null;
 
                      if ($Timers === []) {
                         $Timers = [];
@@ -1649,34 +1650,26 @@ final class Timers
                         continue;
                      }
 
-                     if ($monotonic && isset($Timers[$ID]['Fiber'])) {
+                     $Candidate = $Timers[$ID];
+                     if ($monotonic && isset($Candidate[0])) {
                         // ? Guard once outside `gc_disable()` before waking a batch of sleepers
                         if ($sleepGuarded === false && $OnGuard !== null) {
+                           $Candidate = null;
                            $needGuard = true;
                            break;
                         }
                         $Schedule->extract();
-                        $Timer = $Timers[$ID];
+                        /** @var array{0:int,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool} $Timer */
+                        $Timer = $Candidate;
+                        $Candidate = null;
                         $this->pending--;
                         unset($Timers[$ID]);
                         $fired = true;
                         $sleepBatch = true;
                         /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
-                        $Wake = $Timer['Callback'];
-                        /** @var object $Owner */
-                        $Owner = $Timer['Owner'];
-                        /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
-                        $Fiber = $Timer['Fiber'];
-                        /** @var int $gen */
-                        $gen = $Timer['generation'];
-                        /** @var int $bind */
-                        $bind = $Timer['binding'];
-                        /** @var int $det */
-                        $det = $Timer['detach'];
-                        $pinned = $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+                        $Wake = $Timer[1];
+                        $pinned = $Wake($Timer[2], $Timer[3], $Timer[4], $Timer[5], $Timer[6], $ID);
                         $Wake = null;
-                        $Owner = null;
-                        $Fiber = null;
 
                         if ($Timers === []) {
                            $Timers = [];
@@ -1727,7 +1720,8 @@ final class Timers
                      }
 
                      $Schedule->extract();
-                     $Timer = $Timers[$ID];
+                     $Timer = $Candidate;
+                     $Candidate = null;
                      $this->pending--;
                      unset($Timers[$ID]);
                      if ($Timers === []) {
@@ -1860,6 +1854,7 @@ final class Timers
          $fired = true;
          $sleepGuarded = false;
          try {
+            /** @var array{deadline:T,Callback:Closure} $Timer */
             ($Timer['Callback'])();
          }
          catch (Throwable $Throwable) {
@@ -1915,7 +1910,7 @@ final class Timers
     * invariants).
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
@@ -2023,25 +2018,15 @@ final class Timers
          }
          else {
             try {
-               if (isset($Timer['Fiber'])) {
+               if (isset($Timer[0])) {
+                  /** @var array{0:int,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool} $Timer */
                   /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
-                  $Wake = $Timer['Callback'];
-                  /** @var object $Owner */
-                  $Owner = $Timer['Owner'];
-                  /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
-                  $Fiber = $Timer['Fiber'];
-                  /** @var int $gen */
-                  $gen = $Timer['generation'];
-                  /** @var int $bind */
-                  $bind = $Timer['binding'];
-                  /** @var int $det */
-                  $det = $Timer['detach'];
-                  $Wake($Owner, $Fiber, $gen, $bind, $det, $TimerID);
+                  $Wake = $Timer[1];
+                  $Wake($Timer[2], $Timer[3], $Timer[4], $Timer[5], $Timer[6], $TimerID);
                   $Wake = null;
-                  $Owner = null;
-                  $Fiber = null;
                }
                else {
+                  /** @var array{deadline:T,Callback:Closure} $Timer */
                   ($Timer['Callback'])();
                }
             }
@@ -2101,7 +2086,7 @@ final class Timers
     * meanwhile (emptied, rebuilt or cleared) dropped the held list with it.
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param list<array{T,int}> $Held
@@ -2151,7 +2136,7 @@ final class Timers
    /**
     * Run one due one-shot callback inside a Fiber with `finally` containment.
     *
-    * @param null|array{deadline:float|int,Callback:Closure}|array{deadline:float|int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer
+    * @param null|array{deadline?:float|int,Callback?:Closure,0?:float|int,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool} $Timer
     * @param-out null $Timer
     * @param null|Closure():void $OnGuard
     */
@@ -2163,25 +2148,15 @@ final class Timers
 
       try {
          try {
-            if (isset($Timer['Fiber'])) {
+            if (isset($Timer[0])) {
+               /** @var array{0:float|int,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool} $Timer */
                /** @var Closure(object,Fiber<mixed,mixed,mixed,mixed>,int,int,int,int):bool $Wake */
-               $Wake = $Timer['Callback'];
-               /** @var object $Owner */
-               $Owner = $Timer['Owner'];
-               /** @var Fiber<mixed,mixed,mixed,mixed> $Fiber */
-               $Fiber = $Timer['Fiber'];
-               /** @var int $gen */
-               $gen = $Timer['generation'];
-               /** @var int $bind */
-               $bind = $Timer['binding'];
-               /** @var int $det */
-               $det = $Timer['detach'];
-               $Wake($Owner, $Fiber, $gen, $bind, $det, $ID);
+               $Wake = $Timer[1];
+               $Wake($Timer[2], $Timer[3], $Timer[4], $Timer[5], $Timer[6], $ID);
                $Wake = null;
-               $Owner = null;
-               $Fiber = null;
             }
             else {
+               /** @var array{deadline:float|int,Callback:Closure} $Timer */
                ($Timer['Callback'])();
             }
          }
@@ -2198,7 +2173,7 @@ final class Timers
    /**
     * Drop one fired timer entry with `finally` guard containment.
     *
-    * @param null|array{deadline:float|int,Callback:Closure}|array{deadline:float|int,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true} $Timer
+    * @param null|array{deadline?:float|int,Callback?:Closure,0?:float|int,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool} $Timer
     * @param-out null $Timer
     * @param null|Closure():void $OnGuard
     */
@@ -2505,7 +2480,7 @@ final class Timers
     * so the held list is dropped with the old heap.
     *
     * @template T of float|int
-    * @template E of array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int,queued?:true}
+    * @template E of array{deadline?:T,Callback?:Closure,0?:T,1?:Closure,2?:object,3?:Fiber<mixed,mixed,mixed,mixed>,4?:int,5?:int,6?:int,7?:bool}
     * @param array<int,E> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     * @param null|SplMinHeap<array{T,int}> $Shadow
@@ -2542,7 +2517,15 @@ final class Timers
 
             return true;
          }
-         $Shadow->insert([$Timers[$ID]['deadline'], $ID]);
+         $Entry = $Timers[$ID];
+         if (isset($Entry[0])) {
+            $entryDeadline = $Entry[0];
+         }
+         else {
+            /** @var array{deadline:T,Callback:Closure} $Entry */
+            $entryDeadline = $Entry['deadline'];
+         }
+         $Shadow->insert([$entryDeadline, $ID]);
          next($Timers);
       }
 
@@ -2699,7 +2682,7 @@ final class Timers
     * leftover entries — for the recurring heap and teardown.
     *
     * @template T of float|int
-    * @param array<int,array{deadline:T,Callback:Closure}|array{deadline:T,Callback:Closure,Owner:object,Fiber:Fiber<mixed,mixed,mixed,mixed>,generation:int,binding:int,detach:int}|array{deadline:T,interval:int,Callback:Closure}> $Timers
+    * @param array<int,array{deadline:T,Callback:Closure}|array{0:T,1:Closure,2:object,3:Fiber<mixed,mixed,mixed,mixed>,4:int,5:int,6:int,7:bool}|array{deadline:T,interval:int,Callback:Closure}> $Timers
     * @param SplMinHeap<array{T,int}> $Schedule
     */
    private function rebuild (array $Timers, SplMinHeap &$Schedule, int &$stale): void
@@ -2707,7 +2690,7 @@ final class Timers
       /** @var SplMinHeap<array{T,int}> $Rebuilt */
       $Rebuilt = new SplMinHeap;
       foreach ($Timers as $ID => $Timer) {
-         $Rebuilt->insert([$Timer['deadline'], $ID]);
+         $Rebuilt->insert([$Timer[0] ?? $Timer['deadline'], $ID]);
       }
       $Schedule = $Rebuilt;
       $stale = 0;

@@ -292,6 +292,8 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
    public function __construct (Connections &$Connections)
    {
       $this->State = new State;
+      $this->State->direct = true;
+      $this->State->running = &$this->loop;
       $this->Kernel = new Kernel(
          Mask: fn (int $id): int => (isSet($this->reads[$id]) ? 1 : 0) | (isSet($this->writes[$id]) ? 2 : 0),
          State: $this->State,
@@ -2397,6 +2399,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $Kernel->force($harvested);
                }
                $harvested = [];
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
             }
 
             // @ Hot-path zero-allocation write dispatch
@@ -2521,6 +2526,9 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                   $Kernel->force($harvested);
                }
                $harvested = [];
+               if ($Kernel->open && $Kernel->pid !== getmypid()) {
+                  $Kernel->guard();
+               }
             }
             $DrainFirst = null;
             if ($Watcher !== null) {
@@ -2603,7 +2611,7 @@ class Poll implements Events, Loops, Scheduler, Cancelling, Repeating, Signallin
                if ($gc) {
                   gc_disable();
                }
-               $delayed = $this->Fibers->delay($Fiber, $value);
+               $delayed = $this->Fibers->delay($Fiber, $value, true);
                if ($gc) {
                   $gc = false;
                   gc_enable();

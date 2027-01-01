@@ -23,27 +23,33 @@ abstract class Resource
    // ...
 
    // * Data
-   public private(set) bool $persistent;
+   public private(set) bool $persistent = false;
    /**
     * Whether this resource holds REQUEST-scoped state despite being a
     * persistent instance (audit 2026-07-27 M2). `Resources::reset()` calls
     * `clean()` on these between requests, so the instance survives while the
     * data it accumulated for one request does not.
     */
-   public private(set) bool $scoped;
+   public private(set) bool $scoped = false;
 
    // * Metadata
-   public private(set) bool $async;
+   public private(set) bool $async = false;
 
 
    public function __construct (bool $persistent = false, bool $scoped = false)
    {
       // * Data
-      $this->persistent = $persistent;
-      $this->scoped = $scoped;
+      if ($persistent) {
+         $this->persistent = true;
+      }
+      if ($scoped) {
+         $this->scoped = true;
+      }
 
       // * Metadata
-      $this->async = $this instanceof Scheduling;
+      if ($this instanceof Scheduling) {
+         $this->async = true;
+      }
    }
 
    /**

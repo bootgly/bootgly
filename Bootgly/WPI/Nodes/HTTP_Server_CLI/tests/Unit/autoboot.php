@@ -349,5 +349,7 @@ return new Suite(
       '1.171-phase10_security_remediation',
       // # 1.7.0: Outbound HPACK dynamic table wire contract (same-second promote-on-4th, SETTINGS transitions across all emitters, CRIME/BREACH Never-Indexed, redaction, mixed-route memo, packed counters & teardown)
       '1.172-http2_outbound_hpack_dynamic',
+      // # 1.7.0: Deferred HTTP floor optimization invariants (C1-C7) and security/lifecycle guards
+      '1.173-deferred_floor_invariants',
    ]
 );

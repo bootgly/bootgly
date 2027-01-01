@@ -1217,7 +1217,7 @@ return new Test(
                'routingSync' => true,
                'h2Slots' => 76,
                'bodySlots' => 7,
-               'reqSlots' => 40,
+               'reqSlots' => 41,
                'streamSlots' => 29,
             ])
             ->assert();

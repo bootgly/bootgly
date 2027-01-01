@@ -18,9 +18,11 @@ namespace Bootgly\WPI\Events\Fibers;
 final class State
 {
    // * Data
+   public bool $direct = false;
    public bool $entered = false;
    public int $generation = 0;
    public int $mutations = 0;
    public bool $open = false;
    public int $pid = 0;
+   public bool $running = true;
 }

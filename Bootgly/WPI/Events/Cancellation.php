@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Events;
 
 
 use function spl_object_id;
+use function strcasecmp;
 use Closure;
 use Fiber;
 use Throwable;
@@ -44,6 +45,10 @@ final class Cancellation implements Disconnecting
    private static bool $tracked = false;
    /** @var array<class-string, true> */
    private static array $watched = [];
+   /** @var array<class-string, true> Exact classes confirmed not matching `$watched` (cleared on `watch()`). */
+   private static array $unwatched = [];
+   private static bool $fiberWatched = false;
+   private static bool $fiberReader = false;
    /** @var array<class-string,Closure(object):(null|self)> */
    private static array $Readers = [];
    /** @var array<class-string,Closure(object):void> */
@@ -59,31 +64,38 @@ final class Cancellation implements Disconnecting
     */
    public private(set) bool $cancelled = false;
 
+   // ! Hot private nullable-object slots typed `mixed` (strictly typed via
+   //   PHPDoc for PHPStan Level 9) to avoid per-write `zend_jit_assign_to_typed_prop`
+   //   and `zend_check_user_type_slow` calls in PHP 8.5/8.6 tracing JIT.
    /** @var null|WeakReference<object> */
-   private null|WeakReference $FirstAlias = null;
+   private mixed $FirstAlias = null;
    /** @var null|WeakReference<object> */
-   private null|WeakReference $SecondAlias = null;
+   private mixed $SecondAlias = null;
    /** @var null|WeakMap<object,true> */
-   private null|WeakMap $ExtraAliases = null;
+   private mixed $ExtraAliases = null;
 
-   private null|object $GuardTarget = null;
+   /** @var null|object */
+   private mixed $GuardTarget = null;
    /** @var null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> */
-   private null|WeakReference $GuardReference = null;
+   private mixed $GuardReference = null;
    /** @var null|Closure(object,WeakReference<Fiber<mixed,mixed,mixed,mixed>>,bool):void */
-   private null|Closure $GuardHandler = null;
+   private mixed $GuardHandler = null;
 
-   private null|Scope $PrimaryScope = null;
-   private null|Scope $SecondaryScope = null;
+   /** @var null|Scope */
+   private mixed $PrimaryScope = null;
+   /** @var null|Scope */
+   private mixed $SecondaryScope = null;
    /** @var array<int,Scope> */
    private array $ExtraScopes = [];
 
    /** @var null|Closure(Fiber<mixed,mixed,mixed,mixed>,self,int):void */
-   private null|Closure $Evict = null;
+   private mixed $Evict = null;
    /** @var null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> */
-   private null|WeakReference $EvictFiber = null;
+   private mixed $EvictFiber = null;
    private int $evictBinding = 0;
 
-   private null|Disconnecting $CancelTarget = null;
+   /** @var null|Disconnecting */
+   private mixed $CancelTarget = null;
    /** @var array<int,Disconnecting> */
    private array $ExtraCancelTargets = [];
 
@@ -106,6 +118,9 @@ final class Cancellation implements Disconnecting
    public static function register (string $class, Closure $Reader, null|Closure $Clearer = null): void
    {
       self::$Readers[$class] = $Reader;
+      if (strcasecmp($class, Fiber::class) === 0) {
+         self::$fiberReader = true;
+      }
       if ($Clearer !== null) {
          self::$Clearers[$class] = $Clearer;
       }
@@ -138,10 +153,35 @@ final class Cancellation implements Disconnecting
 
    /**
     * Open and publish a fresh generation for one owner.
+    *
+    * @param null|WeakReference<object> $Reference Optional caller-pinned weak
+    *    reference for `$Owner` (e.g. a pooled Fiber's cached WeakReference) to
+    *    skip per-request `WeakReference::create()` / `EG(weakrefs)` churn.
     */
-   public static function open (object $Owner): self
+   public static function open (object $Owner, null|WeakReference $Reference = null): self
    {
       $Token = new self;
+      if ($Owner instanceof Fiber && self::$fiberReader === false) {
+         $Owners = self::$Owners ??= new WeakMap;
+         $Previous = $Owners[$Owner] ?? null;
+         if ($Previous !== null) {
+            self::drain($Owners, $Owner, $Token, $Previous);
+            if ($Token->settled) { // @phpstan-ignore if.alwaysFalse
+               return $Token;
+            }
+         }
+
+         $Owners[$Owner] = $Token;
+         if (self::$tracked === false && self::$fiberWatched) {
+            self::$tracked = true;
+         }
+         $Token->FirstAlias = ($Reference !== null && $Reference->get() === $Owner)
+            ? $Reference
+            : WeakReference::create($Owner);
+
+         return $Token;
+      }
+
       self::link($Owner, $Token);
 
       return $Token;
@@ -180,7 +220,7 @@ final class Cancellation implements Disconnecting
       if ($Previous !== null && $Previous !== $Token) {
          self::drain($Owners, $Owner, $Token, $Previous);
       }
-      if (self::$Readers !== []) {
+      if (self::$Readers !== [] && ($Owner instanceof Fiber === false || self::$fiberReader)) {
          $Slot = self::resolve($Owner);
          if ($Slot !== null) {
             [$Reader, $Clearer] = $Slot;
@@ -206,12 +246,17 @@ final class Cancellation implements Disconnecting
       }
 
       $Owners[$Owner] = $Token;
-      if (self::$tracked === false && self::$watched !== []) {
+      if (self::$tracked === false && self::$watched !== [] && isSet(self::$unwatched[$Owner::class]) === false) {
+         $matched = false;
          foreach (self::$watched as $class => $_) {
             if ($Owner instanceof $class) {
                self::$tracked = true;
+               $matched = true;
                break;
             }
+         }
+         if ($matched === false) {
+            self::$unwatched[$Owner::class] = true;
          }
       }
       $Token->record($Owner);
@@ -233,6 +278,10 @@ final class Cancellation implements Disconnecting
       }
 
       self::$watched[$class] = true;
+      self::$unwatched = [];
+      if (strcasecmp($class, Fiber::class) === 0) {
+         self::$fiberWatched = true;
+      }
       if (self::$tracked === false && self::$Owners !== null) {
          foreach (self::$Owners as $Existing => $Token) {
             if ($Token !== null && $Existing instanceof $class) {
@@ -452,12 +501,17 @@ final class Cancellation implements Disconnecting
       }
 
       $Owners[$Owner] = $Token;
-      if (self::$tracked === false && self::$watched !== []) {
+      if (self::$tracked === false && self::$watched !== [] && isSet(self::$unwatched[$Owner::class]) === false) {
+         $matched = false;
          foreach (self::$watched as $class => $_) {
             if ($Owner instanceof $class) {
                self::$tracked = true;
+               $matched = true;
                break;
             }
+         }
+         if ($matched === false) {
+            self::$unwatched[$Owner::class] = true;
          }
       }
       $Token->record($Owner);
@@ -485,7 +539,7 @@ final class Cancellation implements Disconnecting
          }
       }
 
-      if (self::$Readers !== []) {
+      if (self::$Readers !== [] && ($Owner instanceof Fiber === false || self::$fiberReader)) {
          $Slot = self::resolve($Owner);
          if ($Slot !== null) {
             $Token = ($Slot[0])($Owner);
@@ -701,9 +755,11 @@ final class Cancellation implements Disconnecting
     * Bind one teardown target notified via `disconnect()` only when this
     * generation ends by cancellation (never on normal completion).
     *
+    * @param Disconnecting $Target
+    *
     * @internal
     */
-   public function relay (Disconnecting $Target): bool
+   public function relay (object $Target): bool
    {
       if ($this->settled) {
          if ($this->cancelled) {
@@ -806,9 +862,15 @@ final class Cancellation implements Disconnecting
       $First = $this->FirstAlias;
       $Second = $this->SecondAlias;
       $Extra = $this->ExtraAliases;
-      $this->FirstAlias = null;
-      $this->SecondAlias = null;
-      $this->ExtraAliases = null;
+      if ($First !== null) {
+         $this->FirstAlias = null;
+      }
+      if ($Second !== null) {
+         $this->SecondAlias = null;
+      }
+      if ($Extra !== null) {
+         $this->ExtraAliases = null;
+      }
       $Owners = self::$Owners;
       if ($Owners !== null) {
          if ($First !== null) {
@@ -853,31 +915,47 @@ final class Cancellation implements Disconnecting
       $GuardTarget = $this->GuardTarget;
       $GuardReference = $this->GuardReference;
       $GuardHandler = $this->GuardHandler;
-      $this->GuardTarget = null;
-      $this->GuardReference = null;
-      $this->GuardHandler = null;
+      if ($GuardHandler !== null) {
+         $this->GuardTarget = null;
+         $this->GuardReference = null;
+         $this->GuardHandler = null;
+      }
 
       $PrimaryScope = $this->PrimaryScope;
       $SecondaryScope = $this->SecondaryScope;
       $ExtraScopes = $this->ExtraScopes;
-      $this->PrimaryScope = null;
-      $this->SecondaryScope = null;
-      $this->ExtraScopes = [];
+      if ($PrimaryScope !== null) {
+         $this->PrimaryScope = null;
+         if ($SecondaryScope !== null) {
+            $this->SecondaryScope = null;
+         }
+         if ($ExtraScopes !== []) {
+            $this->ExtraScopes = [];
+         }
+      }
 
       $Evict = $this->Evict;
       $EvictFiber = $this->EvictFiber;
       $evictBinding = $this->evictBinding;
-      $this->Evict = null;
-      $this->EvictFiber = null;
-      $this->evictBinding = 0;
+      if ($Evict !== null) {
+         $this->Evict = null;
+         $this->EvictFiber = null;
+         $this->evictBinding = 0;
+      }
 
       $CancelTarget = $this->CancelTarget;
       $ExtraCancelTargets = $this->ExtraCancelTargets;
-      $this->CancelTarget = null;
-      $this->ExtraCancelTargets = [];
+      if ($CancelTarget !== null) {
+         $this->CancelTarget = null;
+         if ($ExtraCancelTargets !== []) {
+            $this->ExtraCancelTargets = [];
+         }
+      }
 
       $Observers = $this->Observers;
-      $this->Observers = [];
+      if ($Observers !== []) {
+         $this->Observers = [];
+      }
 
       if ($GuardHandler !== null && $GuardTarget !== null && $GuardReference !== null) {
          try {

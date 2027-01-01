@@ -57,7 +57,7 @@ trait Releasable
    // * Metadata
    // ! The response once release() let it go — `$Response` is unset then
    /** @var null|WeakReference<Response> */
-   private null|WeakReference $Reference = null;
+   private mixed $Reference = null;
    // ! The Response's private stand-in builder, bound to its scope on the
    //   first stand-in this class answers for (see resolve())
    /** @var null|Closure():Response */

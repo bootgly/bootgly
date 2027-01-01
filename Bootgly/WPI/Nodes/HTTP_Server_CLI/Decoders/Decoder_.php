@@ -158,7 +158,8 @@ class Decoder_ extends Decoders
    private static mixed $Tainted = null;
    //   Reference alias to `TCP_Packages::$pipelineDepth`, bound once per worker
    //   so the per-request hot path reads an inline static int with zero calls.
-   private static int $pipelineDepth = 0;
+   /** @var int */
+   private static mixed $pipelineDepth = 0;
    //   Reference alias to `TCP_Packages::$rebound`, bound once per worker so
    //   `$Package instanceof Connection` short-circuits unless peer-rebound.
    private static bool $rebound = false;
@@ -823,7 +824,7 @@ class Decoder_ extends Decoders
    {
       self::$bound = true;
       $Ref = Closure::bind(
-         static function & (): int {
+         static function & (): mixed {
             return TCP_Packages::$pipelineDepth;
          },
          null,

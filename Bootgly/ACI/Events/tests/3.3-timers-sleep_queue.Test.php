@@ -378,7 +378,7 @@ return new Test(
       $cMonoMap = $read($TimersC, 'MonotonicTimers');
       $cQueuedCleared = true;
       foreach ($cMonoMap as $cEntry) {
-         if (isset($cEntry['queued'])) {
+         if (($cEntry[7] ?? false) === true) {
             $cQueuedCleared = false;
          }
       }

@@ -12,6 +12,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 
 
 use const BOOTGLY_PROJECT;
+use const INF;
 use const PHP_INT_MAX;
 use const STR_PAD_LEFT;
 use const ZLIB_ENCODING_DEFLATE;
@@ -39,12 +40,14 @@ use function intdiv;
 use function is_a;
 use function is_array;
 use function is_finite;
+use function is_int;
 use function is_resource;
 use function is_string;
 use function max;
 use function memory_get_usage;
 use function microtime;
 use function min;
+use function pack;
 use function preg_match;
 use function preg_match_all;
 use function realpath;
@@ -106,12 +109,12 @@ use Bootgly\WPI\Modules\HTTP2\Errors as HTTP2Errors;
 use Bootgly\WPI\Modules\HTTP\Server;
 use Bootgly\WPI\Modules\HTTP\Server\Response\Authentication;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Bodies\Refusal;
-use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_Holding;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Decoders\Decoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Catcher;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Challenge;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Encoders\Encoder_HTTP2;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Exchange;
+use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body as RequestBody;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Causes as BodyCauses;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Failure as BodyFailure;
 use Bootgly\WPI\Nodes\HTTP_Server_CLI\Request\Raw\Body\Reader as BodyReader;
@@ -243,7 +246,12 @@ class Response extends Server\Response
    public private(set) null|Protocol $Protocol = null;
 
    // * Metadata
-   private null|Packages $Package;
+   // ! Hot private nullable-object slots typed `mixed` (strictly typed via
+   //   PHPDoc for PHPStan Level 9) to avoid per-write `zend_jit_assign_to_typed_prop`
+   //   and `zend_check_user_type_slow` calls on `reset()`, `__clone()`, `defer()`,
+   //   and `loop()`.
+   /** @var null|Packages */
+   private mixed $Package = null;
    /**
     * What the pending protocol negotiated for the switch (`upgrade()`),
     * handed to it at emission.
@@ -261,15 +269,20 @@ class Response extends Server\Response
     * attributes and the shared Session survive every `wait()`, unlike a
     * `use ($Request)` of the live object.
     */
-   public private(set) null|Request $Request;
-   private null|Router $Router;
-   private null|Route $Route = null;
-   private null|Params $RouteParams;
-   private string $routePath;
+   public private(set) null|Request $Request = null;
+   /** @var null|Router */
+   private mixed $Router = null;
+   /** @var null|Route */
+   private mixed $Route = null;
+   /** @var null|Params */
+   private mixed $RouteParams = null;
+   private string $routePath = '';
    /** @var array<Middleware> */
-   private array $RouteMiddlewares;
-   private null|Exchange $Exchange;
-   private null|Cancellation $Cancellation;
+   private array $RouteMiddlewares = [];
+   /** @var null|Exchange */
+   private mixed $Exchange = null;
+   /** @var null|Cancellation */
+   private mixed $Cancellation = null;
    /**
     * Whether this Response is actively linked to `$this->Cancellation` for
     * `Cancellation::fetch($Response)` discovery (true on the deferred clone and
@@ -290,7 +303,8 @@ class Response extends Server\Response
     * carries instead. Null from birth for a detached stand-in (substitute()),
     * which carries no Exchange at all.
     */
-   private null|self $Owner;
+   /** @var null|self */
+   private mixed $Owner = null;
    private bool $capturing;
    /**
     * One entry per bound Fiber segment: the ambient HTTP context and the
@@ -372,6 +386,8 @@ class Response extends Server\Response
    private bool $evicted = false;
    /** `Evictions::tell()` postponed delivery because an `Announcements` listener was active. */
    private bool $postponed = false;
+   /** Whether `Response::loop()` already cleaned `$this->Request` on settled exit so `$Leave` skips a redundant second `clean()`. */
+   private bool $cleaned = false;
    /** Direct `sleep()` / `wait()` calls refused inside a cancelled, unparkable Fiber. */
    private int $refusals = 0;
    /** Bytes this deferred request's captured snapshot reserved in `Buffers` (`Shares::Inbound`). */
@@ -381,8 +397,20 @@ class Response extends Server\Response
    /** Direct `sleep()` / `wait()` calls tolerated in a destroyed Fiber before throwing `Eviction`. */
    private const int REFUSALS = 256;
    /** @var null|Fiber<mixed,mixed,mixed,mixed> */
-   private null|Fiber $Fiber = null;
-   private null|Deadline $Deadline = null;
+   private mixed $Fiber = null;
+   /** @var null|Deadline */
+   private mixed $Deadline = null;
+   /**
+    * Small worker-local cache of immutable `Delay` value objects for common
+    * positive finite sleep durations (capped at 64 entries).
+    *
+    * @var array<string,Delay>
+    */
+   private static array $Delays = [];
+   private const int DELAY_CACHE_LIMIT = 64;
+   /** @var null|Delay */
+   private static mixed $LastDelay = null;
+   private static int|float $lastDelaySeconds = -1;
    /**
     * Parked worker Fibers, shared per worker process.
     *
@@ -403,14 +431,13 @@ class Response extends Server\Response
     */
    private static array $Pool = [];
    /**
-    * Pinned `WeakReference` per live pooled Fiber, stored in a `WeakMap` so
-    * repeated reuses avoid `zend_weakref_register` / `zend_weakref_unregister`
-    * hash churn while cancelled, trimmed, or unwound Fibers are evicted
-    * automatically with zero dead-reference leaks.
+    * Parallel stack of pinned `WeakReference`s matching `self::$Pool` in
+    * lockstep (push/pop/trim) so pooled Fibers reuse their `WeakReference`
+    * in O(1) with zero `WeakMap` lookup or `EG(weakrefs)` hash churn.
     *
-    * @var null|WeakMap<Fiber<mixed,mixed,mixed,mixed>,WeakReference<Fiber<mixed,mixed,mixed,mixed>>>
+    * @var array<int,WeakReference<Fiber<mixed,mixed,mixed,mixed>>>
     */
-   private static null|WeakMap $PoolRefs = null;
+   private static array $PoolWeakRefs = [];
    /**
     * Idle Fibers the pool always keeps: a finishing Fiber parks while the pool
     * holds fewer, and a trim never goes below them.
@@ -478,18 +505,33 @@ class Response extends Server\Response
     */
    private static null|Closure $Leave = null;
    /**
+    * Worker-shared first-class callable for `self::loop(...)`, cached once in
+    * `initialize()` so pool misses never execute `CALLABLE_CONVERT` (which
+    * exits OPcache tracing JIT to the VM interpreter).
+    *
+    * @var null|Closure(array{0: Closure, 1: self, 2: Packages, 3: string, 4: Cancellation, 5: null|Exchange, 6: bool, 7: int|float, 8: null|Deadline, 9: stdClass|string, 10: WeakReference<Fiber<mixed,mixed,mixed,mixed>>}):void
+    */
+   private static null|Closure $Loop = null;
+   /**
     * Unforgeable sentinel yielded by `Response::loop()` when a pooled Fiber
     * parks itself in `self::$Pool` after completing a `Poll`-attached job,
     * proving to `Fibers` that the Fiber is already pool-pinned and needs no
     * `$Graveyard` burial or `reap()`.
     */
    private static null|stdClass $Parked = null;
-   /** Depth-0 ambient HTTP context saved by `bind()` without array allocation. */
-   private static null|self $SavedOwner = null;
-   private static null|Request $SavedRequest = null;
-   private static null|self $SavedResponse = null;
-   private static null|Router $SavedRouter = null;
-   private static null|Params $SavedParams = null;
+   /** Depth-0 ambient HTTP context saved by `bind()` without array allocation.
+    *  Typed `mixed` to avoid per-write `zend_verify_property_type` on hot
+    *  segment switches (`bind()` / `unbind()`).
+    *  @var null|self */
+   private static mixed $SavedOwner = null;
+   /** @var null|Request */
+   private static mixed $SavedRequest = null;
+   /** @var null|self */
+   private static mixed $SavedResponse = null;
+   /** @var null|Router */
+   private static mixed $SavedRouter = null;
+   /** @var null|Params */
+   private static mixed $SavedParams = null;
    private static string $savedPath = '';
    /** @var array<Middleware> */
    private static array $SavedMiddlewares = [];
@@ -508,8 +550,10 @@ class Response extends Server\Response
    //   Monotonic counter incremented before starting/resuming every deferred
    //   Fiber; aliased by reference into `Encoder_`/`Encoder_Testing` so an
    //   exchange that ever started a `defer()` Fiber never parks `$Request`
-   //   into `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2).
-   private static int $deferrals = 0;
+   //   into `Decoder_::$Pool` (R2-SEC-1 / R2-SEC-2). Typed `mixed` to avoid
+   //   typed `IS_REFERENCE` verification on `self::$deferrals++`.
+   /** @var int */
+   private static mixed $deferrals = 0;
    /**
     * Whether kernel `SO_MEMINFO` + `SO_LINGER` inspection is available on this
     * host; when absent, deferred adaptive `Connection: close` retains the
@@ -638,8 +682,12 @@ class Response extends Server\Response
       // ! A switch belongs to the response that negotiated it: a copy keeps
       //   the `101` status but never the protocol, and is answered `503` if
       //   it is emitted (`transfer()`)
-      $this->Protocol = null;
-      $this->handshake = [];
+      if ($this->Protocol !== null) {
+         $this->Protocol = null;
+      }
+      if ($this->handshake !== []) {
+         $this->handshake = [];
+      }
 
       $this->Header = clone $this->Header;
       $this->Body = clone $this->Body;
@@ -649,9 +697,15 @@ class Response extends Server\Response
          // ! defer() assigns a fresh generation only after the clone and all
          //   resource forks succeed. Inheriting the parent's token here would
          //   let linking the child cancel its still-running parent.
-         $this->Cancellation = null;
-         $this->linked = false;
-         $this->Route = null;
+         if ($this->Cancellation !== null) {
+            $this->Cancellation = null;
+         }
+         if ($this->linked) {
+            $this->linked = false;
+         }
+         if ($this->Route !== null) {
+            $this->Route = null;
+         }
       }
       else if ($SourceRequest !== null) {
          $this->Request = clone $SourceRequest;
@@ -674,17 +728,43 @@ class Response extends Server\Response
       }
 
       // # Deferred
-      $this->Fiber = null;
-      $this->Deadline = null;
-      $this->Contexts = [];
-      $this->opening = false;
-      $this->committed = $this->committed || ($Exchange !== null && $Exchange->committed && $Exchange->finished === false);
-      $this->Writer = null;
-      $this->counted = false;
-      $this->relaxed = false;
-      $this->retired = false;
-      $this->confined = false;
-      $this->budget = 0;
+      if ($this->Fiber !== null) {
+         $this->Fiber = null;
+      }
+      if ($this->Deadline !== null) {
+         $this->Deadline = null;
+      }
+      if ($this->Contexts !== []) {
+         $this->Contexts = [];
+      }
+      if ($this->opening) {
+         $this->opening = false;
+      }
+      $committed = $this->committed || ($Exchange !== null && $Exchange->committed && $Exchange->finished === false);
+      if ($this->committed !== $committed) {
+         $this->committed = $committed;
+      }
+      if ($this->Writer !== null) {
+         $this->Writer = null;
+      }
+      if ($this->counted) {
+         $this->counted = false;
+      }
+      if ($this->relaxed) {
+         $this->relaxed = false;
+      }
+      if ($this->retired) {
+         $this->retired = false;
+      }
+      if ($this->confined) {
+         $this->confined = false;
+      }
+      if ($this->budget !== 0) {
+         $this->budget = 0;
+      }
+      if ($this->cleaned) {
+         $this->cleaned = false;
+      }
 
       // / Resources
       $Attacher = self::$Attacher ??= static fn (
@@ -781,7 +861,9 @@ class Response extends Server\Response
    {
       $this->Package = $Package;
 
-      $this->Request = $Request;
+      if ($this->Request !== $Request) {
+         $this->Request = $Request;
+      }
       // ? No lifecycle lookup on the ordinary synchronous path. A public
       //   Received listener or a pre-reset clone has already bound the current
       //   Exchange through guard()/promote(); a core-only Exchange stays on the
@@ -792,15 +874,27 @@ class Response extends Server\Response
       if ($Exchange !== null && ($Exchange->finished || Exchange::fetch($Request) !== $Exchange)) {
          $this->Exchange = null;
       }
-      $this->Cancellation = null;
-      $this->linked = false;
-      $this->Route = null;
-      $this->Owner = $this;
+      if ($this->Cancellation !== null) {
+         $this->Cancellation = null;
+      }
+      if ($this->linked) {
+         $this->linked = false;
+      }
+      if ($this->Route !== null) {
+         $this->Route = null;
+      }
+      if ($this->Owner !== $this) {
+         $this->Owner = $this;
+      }
 
       // * Data
       // # Content
-      $this->source = null;
-      $this->type = null;
+      if ($this->source !== null) {
+         $this->source = null;
+      }
+      if ($this->type !== null) {
+         $this->type = null;
+      }
       if ($this->trailers !== []) {
          $this->trailers = [];
       }
@@ -813,14 +907,20 @@ class Response extends Server\Response
          $this->Scope = new stdClass;
          $this->scoped = false;
       }
-      $this->content = '';
-      $this->files = [];
+      if ($this->content !== '') {
+         $this->content = '';
+      }
+      if ($this->files !== []) {
+         $this->files = [];
+      }
 
       // * Metadata
       // # State (sets)
       $this->chunked = false;
       $this->encoded = false;
-      $this->hints = '';
+      if ($this->hints !== '') {
+         $this->hints = '';
+      }
       // # Type (set)
       $this->stream = false;
       // # Status (sets ...)
@@ -830,6 +930,9 @@ class Response extends Server\Response
       $this->sent = false;
       // # Deferred
       $this->deferred = false;
+      if ($this->cleaned) {
+         $this->cleaned = false;
+      }
       // NOTE: $this->Fiber is intentionally left untouched (deferred work runs
       // on a private clone). Guard `$opening`/`$committed`/`$Writer` behind a
       // cold zero-write branch so buffered requests pay zero stores while direct
@@ -857,7 +960,9 @@ class Response extends Server\Response
          }
       }
       $this->Header->clean();
-      $this->Body->raw = '';
+      if ($this->Body->raw !== '') {
+         $this->Body->raw = '';
+      }
       // ? The registry publishes whether it has anything to drop. Reading the
       //   flag here skips the call frame itself on routes that mount no
       //   resource; a subtype always reports true, so its override still runs.
@@ -930,18 +1035,24 @@ class Response extends Server\Response
    /**
     * Bind a deferred exchange to both transport and HTTP/2 stream teardown.
     */
-   private function retain (Cancellation $Cancellation, null|Scope $ConnectionScope = null): void
+   private function retain (
+      Cancellation $Cancellation,
+      null|Scope $ConnectionScope = null,
+      null|Connection $Connection = null,
+   ): void
    {
-      $Package = $this->Package;
-      if ($Package === null) {
-         return;
+      if ($Connection === null) {
+         $Package = $this->Package;
+         if ($Package === null) {
+            return;
+         }
+         if (self::$reboundBound === false) {
+            self::alias();
+         }
+         $Connection = (self::$rebound === false && $Package instanceof Connection)
+            ? $Package
+            : $Package->Connection;
       }
-      if (self::$reboundBound === false) {
-         self::alias();
-      }
-      $Connection = (self::$rebound === false && $Package instanceof Connection)
-         ? $Package
-         : $Package->Connection;
 
       if ($Cancellation->retain($Connection, $ConnectionScope) === false) {
          return;
@@ -949,6 +1060,11 @@ class Response extends Server\Response
 
       $Request = $this->Request;
       if ($Request === null || $Request->stream === 0) {
+         return;
+      }
+
+      $Package = $this->Package;
+      if ($Package === null) {
          return;
       }
 
@@ -2555,7 +2671,9 @@ class Response extends Server\Response
 
       // @ Slowly: half of them per window
       if ($idle > 0) {
-         array_splice(self::$Pool, 0, intdiv($idle + 1, 2));
+         $cut = intdiv($idle + 1, 2);
+         array_splice(self::$Pool, 0, $cut);
+         array_splice(self::$PoolWeakRefs, 0, $cut);
          if (self::$Parked !== null) {
             self::$Parked->popped++;
          }
@@ -3540,7 +3658,9 @@ class Response extends Server\Response
             if ($Context->Fiber === $Fiber) {
                $Context->Fiber = null;
             }
-            $Context->Request?->clean();
+            if ($Context->cleaned === false) {
+               $Context->Request?->clean();
+            }
          }
          else if (
             $Context->retired
@@ -3552,6 +3672,7 @@ class Response extends Server\Response
          }
       };
       self::$Leave = $Leave;
+      self::$Loop = self::loop(...);
       $Admit = static function (object $Context, null|Fiber $Fiber): false|array {
          /** @var self $Context */
          if ($Fiber === null) {
@@ -3671,45 +3792,58 @@ class Response extends Server\Response
     * on `Poll`) — the next defer() resumes it with a fresh job instead of
     * constructing a new Fiber.
     *
-    * @param array{
-    *    0:Closure,
-    *    1:self,
-    *    2:Packages,
-    *    3:string,
-    *    4:Cancellation,
-    *    5:null|Exchange,
-    *    6:bool,
-    *    7:int|float,
-    *    8:null|Deadline,
-    *    9:stdClass|string
-    * } $job
+    * @param array{0: Closure, 1: self, 2: Packages, 3: string, 4: Cancellation, 5: null|Exchange, 6: bool, 7: int|float, 8: null|Deadline, 9: stdClass|string, 10: WeakReference<Fiber<mixed,mixed,mixed,mixed>>} $job
     */
    private static function loop (array $job): void
    {
-      // @@
-      while (true) {
-         [$work, $Response, $Package, $locale, $Cancellation, $Exchange, $wants, $budget, $Deadline, $parked] = $job;
+      $Response = null;
+      $Cancellation = null;
+      $Walk = null;
+      $persisted = false;
+      $inJob = false;
 
-         // ! Bind the scheduling request's locale to this Fiber unconditionally
-         //   so interleaved requests mutating `Language::$locale` or nested
-         //   deferrals never bleed across concurrent Fibers (`Language::unbind()`
-         //   keeps a warm null slot on reused Fibers for near-zero overhead).
-         Language::bind($locale);
+      // ! Keep `try/finally` OUTSIDE `while (true)` so normal and caught-error
+      //   completions never execute `FAST_CALL`/`FAST_RET` on the hot path
+      //   (allowing OPcache tracing JIT to compile the full cleanup + pool-park
+      //   tail), while a mid-job `FiberExit` (destroyed while suspended) still
+      //   unwinds directly into `finally` and runs `self::unwind()`.
+      try {
+         // @@
+         while (true) {
+            [
+               $work,
+               $Response,
+               $Package,
+               $locale,
+               $Cancellation,
+               $Exchange,
+               $wants,
+               $budget,
+               $Deadline,
+               $parked,
+               $Reference,
+            ] = $job;
+            $job = null;
 
-         // ! Drop the job container — only the locals hold the request now
-         $job = null;
-         if ($budget > 0) {
-            $Response->budget = $budget;
-         }
-         $Connection = null;
-         $length = null;
-         $buffer = '';
-         $selected = false;
-         $persisted = false;
-         $closing = false;
-         $Walk = null;
+            // ! Bind the scheduling request's locale to this Fiber unconditionally
+            //   so interleaved requests mutating `Language::$locale` or nested
+            //   deferrals never bleed across concurrent Fibers (`Language::unbind()`
+            //   keeps a warm null slot on reused Fibers for near-zero overhead).
+            Language::bind($locale);
 
-         try {
+            if ($budget > 0) {
+               $Response->budget = $budget;
+            }
+            $Connection = null;
+            $length = null;
+            $buffer = '';
+            $selected = false;
+            $persisted = false;
+            $closing = false;
+            $Walk = null;
+            $inJob = true;
+
+            try {
             // @ Execute user work (may call Fiber::suspend()) — a second
             //   parameter that accepts a Request receives this generation's
             //   captured snapshot, the same object as `$Response->Request`,
@@ -4273,128 +4407,78 @@ class Response extends Server\Response
                }
             }
          }
-         finally {
-            // ! Every other path out of the catch (a boundary handed the
-            //   generation off, or the transport left) stops the walk's
-            //   deadline here
-            $Walk?->stop();
-            if ($Response->Deadline !== null) {
-               $Response->Deadline->stop();
-               $Response->Deadline = null;
-            }
-            if ($Response->budget !== 0) {
-               $Response->budget = 0;
-            }
-            // ! A Fiber that is being destroyed is never lent again (read before
-            //   clearing `$Response->Fiber` ahead of `Writer::abort()` so `retire()`
-            //   never arms a throwaway deadline during `FiberExit`).
-            $destroyed = $Cancellation->cancelled && $Response->Fiber === null;
-            $Response->Fiber = null;
-            // @ Ensure any uncommitted/open streaming Writer tears down cleanly
-            //   even when the Fiber is destroyed directly (`FiberExit` bypasses catch)
-            if ($Response->Writer !== null) {
-               if ($Response->Writer->closed === false) {
-                  $Response->Writer->abort();
-               }
-               $Response->Writer = null;
-            }
-            if ($Response->counted) {
-               $Response->retire();
-            }
-            if ($Response->retired) {
-               $Response->retired = false;
-               $Response->confined = false;
-            }
-            if ($Response->relaxed) {
-               $Response->relaxed = false;
-            }
-            if ($Response->committed) {
-               $Response->committed = false;
-            }
+         // ! Clear `$inJob` before teardown starts: mirrors the inner `finally`
+         //   semantics of `ab0bc5a9` so a mid-job `FiberExit` still reaches the
+         //   outer `finally` and runs `unwind()` once, whereas a throw during
+         //   teardown never invokes `unwind()` a second time or masks the error.
+         $inJob = false;
 
-            // @ Persist any session mutations from a settled non-abandoned
-            //   generation that skipped the pre-encode save (inline SSE,
-            //   nested defer, or post-open streaming mutations on an existing
-            //   session). An abandonment (cancelled: client left) persists nothing.
-            if ($persisted === false && $Cancellation->settled && $Cancellation->cancelled === false) {
+         // ! Straight-line post-job teardown (zero `FAST_CALL`/`FAST_RET`):
+         //   the overwhelmingly common settled buffered path skips cold deadline,
+         //   writer, stream, and cancellation-abandonment branches; every other
+         //   path delegates to `self::unwind()`, shared with the outer `finally`
+         //   for `FiberExit` unwinds.
+         if (
+            $selected
+            && $Cancellation->settled
+            && $Cancellation->cancelled === false
+            && $Walk === null
+            && $Response->Deadline === null
+            && $Response->budget === 0
+            && $Response->Writer === null
+            && $Response->counted === false
+            && $Response->retired === false
+            && $Response->relaxed === false
+            && $Response->committed === false
+         ) {
+            $destroyed = false;
+            if ($Response->Fiber !== null) {
+               $Response->Fiber = null;
+            }
+            $Request = $Response->Request;
+            if ($persisted === false && $Request !== null && $Request->sessioned) {
                try {
                   self::persist($Response);
                   $persisted = true;
                }
                catch (Throwable $Unsaved) {
-                  $Snapshot = $Response->Request;
                   Throwables::notify($Unsaved, [
                      'interface' => 'WPI',
                      'phase' => 'Session',
-                     'method' => $Snapshot->method ?? '',
-                     'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
-                     'peer' => $Snapshot->peer ?? '',
+                     'method' => $Request->method,
+                     'URI' => explode('?', $Request->URI, 2)[0],
+                     'peer' => $Request->peer,
                   ]);
                }
             }
-
-            // ! A path that neither selected nor handed off is abandonment.
-            //   cancel() is idempotent and its committed bridge closes the
-            //   Exchange without inventing a response status.
-            $Cancellation->cancel();
-            $Response->Deadline = null;
-
-            // @ Deferred multipart ownership lives on this private Response
-            //   clone. Reclaim it after work/encoding on success, exception,
-            //   or once resumed work observes that its socket was closed.
-            // @ Ungated on purpose: `clean()` also returns the captured
-            //   body's bytes to the worker ledger, and that reservation
-            //   exists whether or not this request carried uploads. Its own
-            //   first line is the no-uploads fast path.
-            $Request = $Response->Request;
             $Request?->clean();
-
-            // @ This generation's own resources end their request with it — a
-            //   KV resource hands back its unfinished commands here (H-HSC-2)
-            //   — and the registry, with the instances it built, stops holding
-            //   this clone strongly. Guarded: the cleanup below must run.
+            $releasedOk = true;
             try {
                $Response->Resources->release();
             }
             catch (Throwable $Unreleased) {
-               $Snapshot = $Response->Request;
+               $releasedOk = false;
                Throwables::notify($Unreleased, [
                   'interface' => 'WPI',
                   'phase' => 'Resources',
-                  'method' => $Snapshot->method ?? '',
-                  'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
-                  'peer' => $Snapshot->peer ?? '',
+                  'method' => $Request->method ?? '',
+                  'URI' => explode('?', $Request->URI ?? '', 2)[0],
+                  'peer' => $Request->peer ?? '',
                ]);
             }
-
-            // ! Last framework edge back to the clone: with its registry and
-            //   the instances it built released above, the completed
-            //   generation is freed by refcounting the moment its frames let
-            //   go — never left to the cycle collector, whose pass would also
-            //   run every destructor it reaches (Exchange, the snapshot's
-            //   ledger token). Only what the application keeps bound to it
-            //   still holds it — a resource it mounted itself (a Database or
-            //   SSE instance is bound strongly on attach), a subclass of a
-            //   built-in, or anything that captured the response — and such a
-            //   generation waits for the collector, as before. A retained
-            //   clone stays usable: it keeps its finished Exchange, and
-            //   __clone() reads that instead of promoting.
-            // ? Kept for an abandoned generation and for one whose request
-            //   built a Session: the Session destructor is the collector-time
-            //   safety net of an abandoned write (BG-15) — freed here, it
-            //   would land the write the server deliberately does not
-            //   persist, and a Session-bearing generation keeps that timing.
-            if ($Cancellation->cancelled === false && $Request?->sessioned !== true) {
+            if (
+               $releasedOk
+               && ($Request === null || ($Request->hasFiles === false && $Request->Body::class === RequestBody::class))
+            ) {
+               $Response->cleaned = true;
+            }
+            if ($Request === null || $Request->sessioned === false) {
                $Response->Owner = null;
             }
-
-            // @ Drop this job's locale binding before the Fiber is pooled
             Language::unbind();
-
-            // @ The work of a request that was over ended too (see Evictions::evict())
-            if ($Cancellation->cancelled && ($Self = Fiber::getCurrent()) !== null) {
-               Evictions::finish($Self, $Response);
-            }
+         }
+         else {
+            $destroyed = self::unwind($Response, $Cancellation, $Walk, $persisted);
          }
 
          // ! Clear request references before parking — a parked Fiber must
@@ -4423,32 +4507,27 @@ class Response extends Server\Response
          }
 
          // @ Park and wait for the next job (the scheduler drops DETACH)
+         if ($pooled === 0 && self::$PoolWeakRefs !== []) {
+            self::$PoolWeakRefs = [];
+         }
          self::$Pool[] = $Self;
+         self::$PoolWeakRefs[] = $Reference;
          // ! Release the self-reference before parking — see wait(). This
          //   frame stays alive across every later job's suspension; holding
          //   the Fiber here would rebuild the self-cycle for every reused
          //   pooled Fiber.
          $Self = null;
+         $Reference = null;
          // ? Above the floor: a trim returns what later waves leave idle
          if ($pooled >= self::POOL_FLOOR && self::$trimming === false) {
             self::arm();
          }
 
          try {
-            /** @var array{
-             *    0:Closure,
-             *    1:self,
-             *    2:Packages,
-             *    3:string,
-             *    4:Cancellation,
-             *    5:null|Exchange,
-             *    6:bool,
-             *    7:int|float,
-             *    8:null|Deadline,
-             *    9:stdClass|string
-             * } $job
-             */
-            $job = Fiber::suspend($parked);
+            /** @var array{0: Closure, 1: self, 2: Packages, 3: string, 4: Cancellation, 5: null|Exchange, 6: bool, 7: int|float, 8: null|Deadline, 9: stdClass|string, 10: WeakReference<Fiber<mixed,mixed,mixed,mixed>>} $next */
+            $next = Fiber::suspend($parked);
+            $job = $next;
+            $next = null;
          }
          catch (FiberError) {
             // ? PHP is destroying this Fiber — its client left — and what the
@@ -4456,10 +4535,138 @@ class Response extends Server\Response
             //   it is never lent to the next deferral. Nothing ran since it
             //   entered the pool: it is the last one there
             array_pop(self::$Pool);
+            array_pop(self::$PoolWeakRefs);
 
             return;
          }
       }
+      }
+      finally {
+         if ($inJob && $Response !== null && $Cancellation !== null) {
+            self::unwind($Response, $Cancellation, $Walk, $persisted);
+         }
+      }
+   }
+
+   /**
+    * Full deferred-job teardown for non-trivial exits (deadlines, streams,
+    * cancellations, evictions) and mid-job `FiberExit` unwinds.
+    *
+    * @return bool Whether this Fiber was destroyed and must not return to the pool.
+    */
+   private static function unwind (
+      self $Response,
+      Cancellation $Cancellation,
+      null|Deadline $Walk,
+      bool $persisted,
+   ): bool
+   {
+      // ! Every other path out of the catch (a boundary handed the
+      //   generation off, or the transport left) stops the walk's
+      //   deadline here
+      $Walk?->stop();
+      if ($Response->Deadline !== null) {
+         $Response->Deadline->stop();
+         $Response->Deadline = null;
+      }
+      if ($Response->budget !== 0) {
+         $Response->budget = 0;
+      }
+      // ! A Fiber that is being destroyed is never lent again (read before
+      //   clearing `$Response->Fiber` ahead of `Writer::abort()` so `retire()`
+      //   never arms a throwaway deadline during `FiberExit`).
+      $destroyed = $Cancellation->cancelled && $Response->Fiber === null;
+      $Response->Fiber = null;
+      // @ Ensure any uncommitted/open streaming Writer tears down cleanly
+      //   even when the Fiber is destroyed directly (`FiberExit` bypasses catch)
+      if ($Response->Writer !== null) {
+         if ($Response->Writer->closed === false) {
+            $Response->Writer->abort();
+         }
+         $Response->Writer = null;
+      }
+      if ($Response->counted) {
+         $Response->retire();
+      }
+      if ($Response->retired) {
+         $Response->retired = false;
+         $Response->confined = false;
+      }
+      if ($Response->relaxed) {
+         $Response->relaxed = false;
+      }
+      if ($Response->committed) {
+         $Response->committed = false;
+      }
+
+      // @ Persist any session mutations from a settled non-abandoned
+      //   generation that skipped the pre-encode save (inline SSE,
+      //   nested defer, or post-open streaming mutations on an existing
+      //   session). An abandonment (cancelled: client left) persists nothing.
+      if ($persisted === false && $Cancellation->settled && $Cancellation->cancelled === false) {
+         try {
+            self::persist($Response);
+         }
+         catch (Throwable $Unsaved) {
+            $Snapshot = $Response->Request;
+            Throwables::notify($Unsaved, [
+               'interface' => 'WPI',
+               'phase' => 'Session',
+               'method' => $Snapshot->method ?? '',
+               'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
+               'peer' => $Snapshot->peer ?? '',
+            ]);
+         }
+      }
+
+      // ! A path that neither selected nor handed off is abandonment.
+      //   cancel() is idempotent and its committed bridge closes the
+      //   Exchange without inventing a response status.
+      if ($Cancellation->settled === false) {
+         $Cancellation->cancel();
+      }
+      $Response->Deadline = null;
+
+      // @ Deferred multipart ownership lives on this private Response
+      //   clone. Reclaim it after work/encoding on success, exception,
+      //   or once resumed work observes that its socket was closed.
+      $Request = $Response->Request;
+      $Request?->clean();
+
+      // @ This generation's own resources end their request with it — a
+      //   KV resource hands back its unfinished commands here (H-HSC-2)
+      //   — and the registry, with the instances it built, stops holding
+      //   this clone strongly. Guarded: the cleanup below must run.
+      try {
+         $Response->Resources->release();
+      }
+      catch (Throwable $Unreleased) {
+         $Snapshot = $Response->Request;
+         Throwables::notify($Unreleased, [
+            'interface' => 'WPI',
+            'phase' => 'Resources',
+            'method' => $Snapshot->method ?? '',
+            'URI' => explode('?', $Snapshot->URI ?? '', 2)[0],
+            'peer' => $Snapshot->peer ?? '',
+         ]);
+      }
+
+      // ! Last framework edge back to the clone: freed by refcounting once
+      //   its frames let go, except for abandoned/Session-bearing generations
+      //   which keep collector timing (BG-15).
+      if ($Cancellation->cancelled === false && $Request?->sessioned !== true) {
+         $Response->Owner = null;
+      }
+
+      // @ Drop this job's locale binding before the Fiber is pooled
+      Language::unbind();
+
+      // @ The work of a request that was over ended too (see Evictions::evict())
+      if ($Cancellation->cancelled && ($Self = Fiber::getCurrent()) !== null) {
+         Evictions::finish($Self, $Response);
+      }
+
+      return $destroyed;
    }
 
    /**
@@ -4507,11 +4714,19 @@ class Response extends Server\Response
 
       $WPI->Request = $Request;
       $WPI->Response = $this;
-      $WPI->Router = $Router;
+      if ($WPI->Router !== $Router) {
+         $WPI->Router = $Router;
+      }
       // ! Install the generation's Route state into the Router's one Route
-      $Current->Params = $RouteParams;
-      $Current->path = $this->routePath;
-      $Current->Middlewares = $this->RouteMiddlewares;
+      if ($Current->Params !== $RouteParams) {
+         $Current->Params = $RouteParams;
+      }
+      if ($Current->path !== $this->routePath) {
+         $Current->path = $this->routePath;
+      }
+      if ($Current->Middlewares !== $this->RouteMiddlewares) {
+         $Current->Middlewares = $this->RouteMiddlewares;
+      }
    }
 
    /**
@@ -4538,33 +4753,53 @@ class Response extends Server\Response
          self::$SavedResponse = null;
          self::$SavedRouter = null;
          self::$SavedParams = null;
-         self::$savedPath = '';
-         self::$SavedMiddlewares = [];
+         if ($savedPath !== '') {
+            self::$savedPath = '';
+         }
+         if ($SavedMiddlewares !== []) {
+            self::$SavedMiddlewares = [];
+         }
 
          $Router = $this->Router;
          if ($Router !== null) {
             $Current = $Router->Route;
             // ! Write back what this segment wrote through the Router's Route
             if ($this->RouteParams !== null) {
-               $this->RouteParams = $Current->Params;
-               $this->routePath = $Current->path;
-               $this->RouteMiddlewares = $Current->Middlewares;
+               if ($this->RouteParams !== $Current->Params) {
+                  $this->RouteParams = $Current->Params;
+               }
+               if ($this->routePath !== $Current->path) {
+                  $this->routePath = $Current->path;
+               }
+               if ($this->RouteMiddlewares !== $Current->Middlewares) {
+                  $this->RouteMiddlewares = $Current->Middlewares;
+               }
                if ($this->Route !== null) {
-                  $this->Route->Params = $Current->Params;
-                  $this->Route->path = $Current->path;
-                  $this->Route->Middlewares = $Current->Middlewares;
+                  if ($this->Route->Params !== $Current->Params) {
+                     $this->Route->Params = $Current->Params;
+                  }
+                  if ($this->Route->path !== $Current->path) {
+                     $this->Route->path = $Current->path;
+                  }
+                  if ($this->Route->Middlewares !== $Current->Middlewares) {
+                     $this->Route->Middlewares = $Current->Middlewares;
+                  }
                }
             }
             // ! Restore the state the segment found
-            if ($SavedParams !== null) {
+            if ($SavedParams !== null && $Current->Params !== $SavedParams) {
                $Current->Params = $SavedParams;
             }
-            $Current->path = $savedPath;
-            $Current->Middlewares = $SavedMiddlewares;
+            if ($Current->path !== $savedPath) {
+               $Current->path = $savedPath;
+            }
+            if ($Current->Middlewares !== $SavedMiddlewares) {
+               $Current->Middlewares = $SavedMiddlewares;
+            }
          }
 
          $WPI = WPI;
-         if ($SavedRouter !== null) {
+         if ($SavedRouter !== null && $WPI->Router !== $SavedRouter) {
             $WPI->Router = $SavedRouter;
          }
          if ($SavedResponse !== null) {
@@ -4704,6 +4939,32 @@ class Response extends Server\Response
 
       $Request = $this->Request;
       $Exchange = $this->promote();
+
+      return $this->enroll($work, $timeout, $evict, $Package, $Event, $Request, $Exchange);
+   }
+
+   /**
+    * Enroll a promoted request onto a pooled deferred Fiber (separated from
+    * `defer()` right after `promote()` so OPcache tracing JIT compiles a warm
+    * root trace for the enrollment hot path even when `Exchange::open()`
+    * side-exits a cold-connection outer trace).
+    *
+    * @param Packages $Package
+    * @param Scheduler&Contextualizing $Event
+    * @param null|Request $Request
+    * @param null|Exchange $Exchange
+    * @return self
+    */
+   private function enroll (
+      Closure $work,
+      int|float $timeout,
+      null|bool $evict,
+      object $Package,
+      object $Event,
+      mixed $Request,
+      mixed $Exchange,
+   ): object
+   {
       if ($Exchange?->finished) {
          // ! A retained stale clone cannot emit onto a keep-alive transport
          //   after its admitted exchange already terminated.
@@ -4821,16 +5082,33 @@ class Response extends Server\Response
          // ! The source flag denotes handoff to this job. The private work
          //   clone starts clear so nested defer/SSE can signal a NEW handoff.
          $Response->deferred = false;
-         $Response->evict = $shouldEvict;
-         $Response->evicting = false;
-         $Response->waiting = false;
-         $Response->evicted = false;
-         $Response->postponed = false;
-         $Response->refusals = 0;
-         $Response->held = ($shouldEvict && $this->Request !== null)
-            ? Buffers::measure(Shares::Inbound) - $before
-            : 0;
-         $Response->pendingWait = null;
+         if ($Response->evict !== $shouldEvict) {
+            $Response->evict = $shouldEvict;
+         }
+         if ($Response->evicting) {
+            $Response->evicting = false;
+         }
+         if ($Response->waiting) {
+            $Response->waiting = false;
+         }
+         if ($Response->evicted) {
+            $Response->evicted = false;
+         }
+         if ($Response->postponed) {
+            $Response->postponed = false;
+         }
+         if ($Response->refusals !== 0) {
+            $Response->refusals = 0;
+         }
+         if ($shouldEvict && $this->Request !== null) {
+            $Response->held = Buffers::measure(Shares::Inbound) - $before;
+         }
+         else if ($Response->held !== 0) {
+            $Response->held = 0;
+         }
+         if ($Response->pendingWait !== null) {
+            $Response->pendingWait = null;
+         }
          $DeferredRequest = $Response->Request;
          // ! capture() copied upload paths while the live Request still owns
          //   them. Clear the clone before any further extension point can
@@ -4892,27 +5170,27 @@ class Response extends Server\Response
 
          $Fiber = array_pop(self::$Pool);
          if ($Fiber === null) {
-            $Fiber = new Fiber(self::loop(...));
+            $Reference = null;
+            $Fiber = self::spawn($Reference);
             $fresh = true;
          }
          else {
+            $Reference = array_pop(self::$PoolWeakRefs);
+            if ($Reference === null || $Reference->get() !== $Fiber) {
+               $Reference = WeakReference::create($Fiber);
+            }
             $fresh = false;
             /** @var stdClass $ParkedCounter */
             $ParkedCounter = self::$Parked;
             $ParkedCounter->popped++;
          }
-         // ! Pin one WeakReference per live pooled Fiber via WeakMap so repeated
-         //   reuses avoid `zend_weakref_register` / `zend_weakref_unregister`
-         //   churn while aborted/trimmed Fibers are auto-evicted without leaks.
-         $PoolRefs = self::$PoolRefs ??= new WeakMap;
-         $Reference = $PoolRefs[$Fiber] ??= WeakReference::create($Fiber);
          // ! The pool's low-water mark: what stays below it went untaken
          $pooled = count(self::$Pool);
          if ($pooled < self::$low) {
             self::$low = $pooled;
          }
 
-         $Cancellation = Cancellation::open($Fiber);
+         $Cancellation = Cancellation::open($Fiber, $Reference);
          $Response->Cancellation = $Cancellation;
          $Response->linked = true;
          if ($DeferredRequest !== null) {
@@ -4931,7 +5209,7 @@ class Response extends Server\Response
          $Cancellation->guard($Response, $Reference, $Settler);
 
          // @ Transport/RST teardown owns the generation before user work.
-         $Response->retain($Cancellation, $ConnectionScope);
+         $Response->retain($Cancellation, $ConnectionScope, $Connection);
          if ($Cancellation->settled) {
             $Exchange?->finish(null);
             $Parent?->cancel();
@@ -4988,18 +5266,6 @@ class Response extends Server\Response
          /** @var stdClass $ParkedSentinel */
          $ParkedSentinel = self::$Parked;
          $parked = $isPoll ? $ParkedSentinel : Scheduler::DETACH;
-         $job = [
-            $work,
-            $Response,
-            $Package,
-            Language::resolve(),
-            $Cancellation,
-            $Exchange,
-            $wants,
-            $budget,
-            $Deadline,
-            $parked,
-         ];
          // @ On nested handoffs, temporarily detach the parent generation from
          //   `$Package->Connection` and, on HTTP/2, `$Stream` before running
          //   the child inline (re-attaching both on rollback), so synchronous
@@ -5022,6 +5288,19 @@ class Response extends Server\Response
             $detachedParent = true;
          }
          self::$deferrals++;
+         $job = [
+            $work,
+            $Response,
+            $Package,
+            $Current === null ? Language::$locale : Language::resolve(),
+            $Cancellation,
+            $Exchange,
+            $wants,
+            $budget,
+            $Deadline,
+            $parked,
+            $Reference,
+         ];
          if ($Current === null) {
             $Response->bind();
             try {
@@ -5037,8 +5316,9 @@ class Response extends Server\Response
             $Response->unbind();
          }
          else {
-            $suspendedValue = self::launch($Fiber, $Response, $job, $fresh);
+            $suspendedValue = self::launch($Fiber, $Response, $fresh, $job);
          }
+         $job = null;
 
          if ($Fiber->isSuspended() && $suspendedValue !== $parked && $suspendedValue !== Scheduler::DETACH) {
             if ($Cancellation->settled) { // @phpstan-ignore if.alwaysFalse
@@ -5139,7 +5419,7 @@ class Response extends Server\Response
                && $Request?->stream === 0
                && $Package->Decoder === null
             ) {
-               $Hold = new Decoder_Holding;
+               $Hold = Exchange::acquire();
                $Package->Decoder = $Hold;
                $observedExchange = true;
                $Exchange->hold(
@@ -5260,6 +5540,24 @@ class Response extends Server\Response
    }
 
    /**
+    * Construct a fresh pooled worker Fiber on pool miss (cold helper kept out
+    * of `enroll()` so OPcache tracing JIT compiles the warm-pool path without
+    * recording `new Fiber(...)` / `WeakReference::create()`).
+    *
+    * @param null|WeakReference<Fiber<mixed,mixed,mixed,mixed>> $Reference
+    * @param-out WeakReference<Fiber<mixed,mixed,mixed,mixed>> $Reference
+    * @return Fiber<mixed,mixed,mixed,mixed>
+    */
+   private static function spawn (null|WeakReference &$Reference): Fiber
+   {
+      $Loop = self::$Loop ??= self::loop(...);
+      $Fiber = new Fiber($Loop);
+      $Reference = WeakReference::create($Fiber);
+
+      return $Fiber;
+   }
+
+   /**
     * Start or resume a deferred Fiber inside a nested Fiber using `try/finally`
     * so `FiberExit` unwind still restores the outer Response binding (kept out
     * of `defer()` so OPcache tracing JIT compiles `defer()` on the main stack).
@@ -5267,7 +5565,7 @@ class Response extends Server\Response
     * @param Fiber<mixed,mixed,mixed,mixed> $Fiber
     * @param array<int,mixed> $job
     */
-   private static function launch (Fiber $Fiber, self $Response, array $job, bool $fresh): mixed
+   private static function launch (Fiber $Fiber, self $Response, bool $fresh, array $job): mixed
    {
       $Active = $Fiber;
       unset($Fiber);
@@ -5500,10 +5798,42 @@ class Response extends Server\Response
     */
    public function sleep (int|float $seconds): self
    {
-      // ! Validated wherever it runs: a bad duration is a bug in or out of a Fiber
-      $Delay = new Delay($seconds);
+      // ? A zero-second sleep always returns at once (1.x contract); fast-path
+      //   skips allocating a `Delay` object while keeping negative/NAN/INF
+      //   validation on `new Delay($seconds)` below.
+      if ($seconds === 0 || $seconds === 0.0) {
+         return $this;
+      }
 
-      // ? A zero-second sleep always returns at once (1.x contract)
+      // ! Validated wherever it runs: a bad duration is a bug in or out of a Fiber.
+      //   Positive finite durations reuse immutable cached `Delay` instances (1-slot
+      //   MRU avoiding string allocation + hash lookup, backed by cap-64 lossless
+      //   IEEE-754 `pack('d', ...)` map immune to `ini_get('precision')`).
+      if ($seconds === self::$lastDelaySeconds && self::$LastDelay !== null) {
+         $Delay = self::$LastDelay;
+      }
+      else if ($seconds > 0 && $seconds < INF) {
+         $delayKey = is_int($seconds) ? "i{$seconds}" : 'f' . pack('d', $seconds);
+         $Delay = self::$Delays[$delayKey] ?? null;
+         if ($Delay === null) {
+            $Delay = new Delay($seconds);
+            // ? Sub-nanosecond positive float rounds to 0 ns: return at once
+            //   without polluting `$Delays` or `$LastDelay`.
+            if ($Delay->nanoseconds === 0) {
+               return $this;
+            }
+            if (count(self::$Delays) < self::DELAY_CACHE_LIMIT) {
+               self::$Delays[$delayKey] = $Delay;
+            }
+         }
+         self::$lastDelaySeconds = $seconds;
+         self::$LastDelay = $Delay;
+      }
+      else {
+         $Delay = new Delay($seconds);
+      }
+
+      // ? Sub-nanosecond positive float rounds to 0 ns: returns at once
       if ($Delay->nanoseconds === 0) {
          return $this;
       }

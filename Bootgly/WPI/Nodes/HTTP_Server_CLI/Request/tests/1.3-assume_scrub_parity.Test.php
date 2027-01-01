@@ -196,7 +196,7 @@ return new Test(
             'port' => [$Connection->port],
             'scheme' => ['https'],
          ],
-         skip: ['Header', 'Body'] // object identity preserved; swept below
+         skip: ['Header', 'Body', 'tainted'] // Header/Body identity preserved; tainted is monotonic mirror of Decoder_::$Tainted
       );
       [$poisonedHeader, $vacuousHeader] = $sweep(
          $WorkerHeader, $Template->Header, $Fresh->Header,

@@ -29,7 +29,7 @@ class Params implements IteratorAggregate
    /** @return string|int|array<int,string>|null */
    public function &__get (string $name)
    {
-      if (array_key_exists($name, $this->params) === false) {
+      if (isSet($this->params[$name]) === false && array_key_exists($name, $this->params) === false) {
          $this->params[$name] = null;
       }
 

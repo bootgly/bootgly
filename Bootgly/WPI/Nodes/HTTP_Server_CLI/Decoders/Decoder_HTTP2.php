@@ -487,7 +487,8 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
    // # Zero-copy pipeline cursor, peer-rebind, pending-responses, and Buffers aliases (H-HSC-27)
    private static bool $bound = false;
    private static int $pipelineOffset = 0;
-   private static int $pipelineDepth = 0;
+   /** @var int */
+   private static mixed $pipelineDepth = 0;
    private static bool $rebound = false;
    private static bool $hasPendingResponses = false;
    /** @var null|Closure(object): bool */
@@ -7803,7 +7804,7 @@ class Decoder_HTTP2 extends Decoders implements Disconnecting, Feeding, Resuming
       );
       self::$pipelineOffset = &$OffsetRef();
       $DepthRef = Closure::bind(
-         static function & (): int {
+         static function & (): mixed {
             return TCP_Packages::$pipelineDepth;
          },
          null,

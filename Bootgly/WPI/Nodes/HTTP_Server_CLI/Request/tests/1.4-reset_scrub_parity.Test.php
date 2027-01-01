@@ -149,7 +149,7 @@ return new Test(
       //    adopt() drops the Cookies memo) — identity asserted below.
       [$poisonedRequest, $vacuousRequest] = $sweep(
          $Worker, $Fresh,
-         skip: [...$decodeCovered, 'Header', 'Body']
+         skip: [...$decodeCovered, 'Header', 'Body', 'tainted'] // tainted is monotonic mirror of Decoder_::$Tainted
       );
       [$poisonedBody, $vacuousBody] = $sweep(
          $WorkerBody, $Fresh->Body,

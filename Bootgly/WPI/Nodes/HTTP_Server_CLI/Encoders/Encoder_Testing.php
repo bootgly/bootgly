@@ -78,7 +78,8 @@ class Encoder_Testing extends Encoders
    private static int $receivedEvent = 0;
    private static int $handledEvent = 0;
    // # Reference alias to `Response::$deferrals`, bound once per worker (mirrors Encoder_).
-   private static int $deferrals = 0;
+   /** @var int */
+   private static mixed $deferrals = 0;
    // # Reference aliases to monotonic registry allocation flags (mirrors Encoder_).
    private static bool $exchangeSnapshots = false;
    private static bool $cancellationOwners = false;
@@ -108,7 +109,7 @@ class Encoder_Testing extends Encoders
       );
       self::$Tainted = &$TaintedRef();
       $DeferralsRef = Closure::bind(
-         static function & (): int {
+         static function & (): mixed {
             return Response::$deferrals;
          },
          null,

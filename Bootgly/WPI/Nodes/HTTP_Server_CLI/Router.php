@@ -14,6 +14,7 @@ namespace Bootgly\WPI\Nodes\HTTP_Server_CLI;
 use const T_FN;
 use const T_FUNCTION;
 use function array_fill;
+use function array_fill_keys;
 use function array_intersect;
 use function array_keys;
 use function array_reverse;
@@ -41,6 +42,7 @@ use function str_ends_with;
 use function str_starts_with;
 use function strlen;
 use function strpos;
+use function strspn;
 use function substr;
 use function substr_count;
 use function token_get_all;
@@ -75,6 +77,18 @@ class Router
       'slug'     => '[a-zA-Z0-9_-]+',
       'uuid'     => '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',
    ];
+   /**
+    * Exact ASCII character-set equivalents of pure character-class built-in
+    * constraints, validated via `strspn()` in the segment matcher without PCRE.
+    *
+    * @var array<string,string>
+    */
+   private const array PARAM_CHARSETS = [
+      'int'      => '0123456789',
+      'alpha'    => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+      'alphanum' => '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+      'slug'     => '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-',
+   ];
    // # Middleware comparison
    /**
     * The largest PHP file, in bytes, whose declarations `tally()` counts: a
@@ -107,7 +121,7 @@ class Router
     * hot path when no agnostic routes were registered (common case).
     */
    private bool $hasAgnosticStatic = false;
-   /** @var array<string,array<int,array<array{type:string,pattern:string,prefix:null|string,prefixLength:int,methods:array<string>,paramNames:array<string>,fixedSegments:array<int,string>,paramIndices:array<int>,duplicateParams:array<string,bool>,dispatcher:Closure}>>> */
+   /** @var array<string,array<int,array<array{type:string,pattern:string,prefix:null|string,prefixLength:int,methods:array<string>,methodsMap:array<string,true>,paramNames:array<string>,paramCharsets:array<int,string>,fixedSegments:array<int,string>,paramIndices:array<int>,duplicateParams:array<string,bool>,dispatcher:Closure}>>> */
    private array $dynamicCache = [];
    /** Fast flag — set true iff any dynamic route was registered. */
    private bool $hasDynamic = false;
@@ -660,12 +674,12 @@ class Router
                   //   declaring both GET and HEAD follow GET scan order when a prior
                   //   fallback already matched)
                   $fallback = false;
-                  $methods = $entry['methods'];
+                  $methodsMap = $entry['methodsMap'];
                   if ($isHead) {
-                     if ($methods === [] || in_array('HEAD', $methods, true) === false) {
+                     if ($methodsMap === [] || isSet($methodsMap['HEAD']) === false) {
                         if (
                            $headFallback === null
-                           && ($methods === [] || in_array('GET', $methods, true))
+                           && ($methodsMap === [] || isSet($methodsMap['GET']))
                         ) {
                            $fallback = true;
                         }
@@ -673,54 +687,80 @@ class Router
                            continue;
                         }
                      }
-                     else if ($headFallback !== null && in_array('GET', $methods, true)) {
+                     else if ($headFallback !== null && isSet($methodsMap['GET'])) {
                         continue;
                      }
                   }
-                  else if ($methods !== [] && in_array($method, $methods, true) === false) {
+                  else if ($methodsMap !== [] && isSet($methodsMap[$method]) === false) {
                      continue;
                   }
 
                   /** @var array<string,string|array<int,string>> $pv */
                   $pv = [];
                   if ($entry['type'] === 'simple') {
-                     // @ Segment-based matching (no regex)
-                     if ($entry['fixedSegments'] !== []) {
+                     // @ Zero-allocation 2-segment `/<fixed>/:<param>` fast path
+                     //   using the already-computed `$slashPos` (no `explode()`).
+                     if (
+                        $segCount === 2
+                        && $slashPos !== false
+                        && $entry['fixedSegments'] === []
+                        && count($entry['paramIndices']) === 1
+                        && $entry['paramIndices'][0] === 2
+                     ) {
+                        $value = substr($URL, $slashPos + 1);
+                        if ($value === '') {
+                           continue;
+                        }
+                        $charset = $entry['paramCharsets'][0] ?? null;
+                        if ($charset !== null && strspn($value, $charset) !== strlen($value)) {
+                           continue;
+                        }
+                        $pv = [$entry['paramNames'][0] => $value];
+                     }
+                     else {
+                        // @ Segment-based matching (no regex)
+                        if ($entry['fixedSegments'] !== []) {
+                           if ($segments === null) {
+                              $segments = explode('/', $URL);
+                           }
+
+                           $match = true;
+                           foreach ($entry['fixedSegments'] as $pos => $expected) {
+                              if ($segments[$pos] !== $expected) {
+                                 $match = false;
+                                 break;
+                              }
+                           }
+
+                           if (!$match) {
+                              continue;
+                           }
+                        }
+
+                        // @ Direct param extraction via batch set
                         if ($segments === null) {
                            $segments = explode('/', $URL);
                         }
 
+                        $paramCharsets = $entry['paramCharsets'];
                         $match = true;
-                        foreach ($entry['fixedSegments'] as $pos => $expected) {
-                           if ($segments[$pos] !== $expected) {
+                        foreach ($entry['paramIndices'] as $i => $segIdx) {
+                           $value = $segments[$segIdx];
+                           // ? Regex parity: a param is ([^\/]+) — it never
+                           //   matches an empty segment (e.g. `/users//x`)
+                           if ($value === '') {
                               $match = false;
                               break;
                            }
+                           if (isSet($paramCharsets[$i]) && strspn($value, $paramCharsets[$i]) !== strlen($value)) {
+                              $match = false;
+                              break;
+                           }
+                           $pv[$entry['paramNames'][$i]] = $value;
                         }
-
                         if (!$match) {
                            continue;
                         }
-                     }
-
-                     // @ Direct param extraction via batch set
-                     if ($segments === null) {
-                        $segments = explode('/', $URL);
-                     }
-
-                     $match = true;
-                     foreach ($entry['paramIndices'] as $i => $segIdx) {
-                        $value = $segments[$segIdx];
-                        // ? Regex parity: a param is ([^\/]+) — it never
-                        //   matches an empty segment (e.g. `/users//x`)
-                        if ($value === '') {
-                           $match = false;
-                           break;
-                        }
-                        $pv[$entry['paramNames'][$i]] = $value;
-                     }
-                     if (!$match) {
-                        continue;
                      }
                   }
                   else if ($entry['prefix'] !== null) {
@@ -774,7 +814,12 @@ class Router
                   $Route->path = $URL;
                   $Route->Params->set($pv);
 
-                  return $this->complete(($entry['dispatcher'])($Request, $Response), $Response);
+                  $Result = ($entry['dispatcher'])($Request, $Response);
+                  if ($Result === $Response) {
+                     return $Response;
+                  }
+
+                  return $this->complete($Result, $Response);
                }
             }
          }
@@ -1003,6 +1048,8 @@ class Router
          $regexParts = [];
          /** @var array<string> $paramNames */
          $paramNames = [];
+         /** @var array<int,string> $paramCharsets */
+         $paramCharsets = [];
          /** @var array<string,int> $paramCounts Track duplicate param names */
          $paramCounts = [];
          /** @var array<int,array{name:string,constraint:null|string,pattern:string}> $parameters Route list: one entry per param */
@@ -1054,7 +1101,12 @@ class Router
                   $constraint = $typeName;
                   $paramPattern = $constraintRegex;
                   $regexParts[] = "({$constraintRegex})";
-                  $needsRegex = true;
+                  if (isSet(self::PARAM_CHARSETS[$typeName])) {
+                     $paramCharsets[count($paramNames)] = self::PARAM_CHARSETS[$typeName];
+                  }
+                  else {
+                     $needsRegex = true;
+                  }
                }
                // @ Check for in-URL regex: :paramName(\d+) → extract name and regex
                else if (str_ends_with($paramName, ')') && ($parenPos = strpos($paramName, '(')) !== false) {
@@ -1153,7 +1205,9 @@ class Router
             'prefix' => $prefix,
             'prefixLength' => $prefixLength,
             'methods' => $methodsList,
+            'methodsMap' => $methodsList === [] ? [] : array_fill_keys($methodsList, true),
             'paramNames' => $paramNames,
+            'paramCharsets' => $isSimple ? $paramCharsets : [],
             'fixedSegments' => $fixedSegments,
             'paramIndices' => $paramIndices,
             'duplicateParams' => $duplicateParams,

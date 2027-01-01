@@ -189,22 +189,38 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
       set (null|Decoder $Decoder) {
          $previous = $this->Decoder;
          $this->Decoder = $Decoder;
-         if ($Decoder === $previous || $this instanceof Connection === false) {
+         if ($Decoder === $previous) {
+            return;
+         }
+         if ($Decoder !== null) {
+            if (
+               (self::$expiringClasses[$Decoder::class] ??= is_callable([$Decoder, 'expire']))
+               && $this instanceof Connection
+               && isSet($this->status)
+               && $this->status <= self::STATUS_ESTABLISHED
+            ) {
+               self::enlist($this);
+
+               return;
+            }
+            if (
+               $previous !== null
+               && self::$bound
+               && self::$Expiring !== []
+               && (self::$expiringClasses[$previous::class] ?? true)
+               && $this instanceof Connection
+            ) {
+               unset(self::$Expiring[spl_object_id($this)]);
+            }
+
             return;
          }
          if (
-            $Decoder !== null
-            && isSet($this->status)
-            && $this->status <= self::STATUS_ESTABLISHED
-            && (self::$expiringClasses[$Decoder::class] ??= is_callable([$Decoder, 'expire']))
-         ) {
-            self::enlist($this);
-         }
-         else if (
             self::$bound
             && self::$Expiring !== []
             && $previous !== null
             && (self::$expiringClasses[$previous::class] ?? true)
+            && $this instanceof Connection
          ) {
             unset(self::$Expiring[spl_object_id($this)]);
          }
@@ -214,9 +230,9 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          //   not to the next head: unconditionally clear any latched `$Torn`
          //   entry and `$expired` when `$Decoder` returns to `null` (`TCP-115`).
          if (
-            $Decoder === null
+            self::$Torn !== null
             && $previous !== null
-            && self::$Torn !== null
+            && $this instanceof Connection
             && isSet(self::$Torn[$this])
          ) {
             $this->expired = false;
@@ -453,7 +469,8 @@ abstract class Packages extends Server_Packages implements WPI\Connections\Packa
          $Transfer->owedResponses = $value;
       }
    }
-   private static int $pipelineDepth = 0;
+   /** @var int */
+   private static mixed $pipelineDepth = 0;
    //   Plain non-reference guard tracking whether an outer `relay()` pipeline
    //   loop is active (avoids `IS_REFERENCE` derefs per non-pipelined read).
    private static bool $pipelining = false;

@@ -149,7 +149,7 @@ return new Test(
          'Header', 'Body', 'base', 'address', 'peer', 'port', 'listener', 'scheme', 'method',
          'protocol', 'sessioned', 'Session', 'Bodies', 'Cancellation', 'Exchange',
          '_fields', '_files', 'hasFiles', '_on', '_at', 'time', 'attributes',
-         'closeConnection', 'stream', 'pinned',
+         'closeConnection', 'stream', 'pinned', 'tainted',
       ];
       $backed = [];
       foreach ($Reflection->getProperties() as $Property) {

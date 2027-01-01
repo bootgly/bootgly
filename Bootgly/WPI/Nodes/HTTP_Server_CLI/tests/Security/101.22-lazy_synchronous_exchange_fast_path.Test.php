@@ -50,7 +50,7 @@ return new Test(
          'BindRequest' => $ExchangeReflection->getProperty('BindRequest'),
          'ClearRequest' => $ExchangeReflection->getProperty('ClearRequest'),
          'UnbindRequest' => $ExchangeReflection->getProperty('UnbindRequest'),
-         'CachedAlias' => $ExchangeReflection->getProperty('CachedAlias'),
+         'AliasRefs' => $ExchangeReflection->getProperty('AliasRefs'),
          'Context' => $ExchangeReflection->getProperty('Context'),
          'Package' => $ExchangeReflection->getProperty('Package'),
          'Request' => $ExchangeReflection->getProperty('Request'),
@@ -103,7 +103,7 @@ return new Test(
                && $Properties['BindRequest']->getValue() === null
                && $Properties['ClearRequest']->getValue() === null
                && $Properties['UnbindRequest']->getValue() === null
-               && $Properties['CachedAlias']->getValue() === null;
+               && $Properties['AliasRefs']->getValue() === null;
             $fastSnapshotsBefore = $Properties['Snapshots']->getValue() === null;
             $fastContextBefore = $Properties['Context']->getValue() === null
                && $Properties['Package']->getValue() === null
@@ -126,7 +126,7 @@ return new Test(
                   && $Properties['BindRequest']->getValue() === null
                   && $Properties['ClearRequest']->getValue() === null
                   && $Properties['UnbindRequest']->getValue() === null
-                  && $Properties['CachedAlias']->getValue() === null,
+                  && $Properties['AliasRefs']->getValue() === null,
                'snapshots_after' => $Properties['Snapshots']->getValue() === null,
                'context_after' => $Properties['Context']->getValue() === null
                   && $Properties['Package']->getValue() === null

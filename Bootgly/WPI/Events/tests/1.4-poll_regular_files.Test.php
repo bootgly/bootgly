@@ -115,9 +115,14 @@ return new Test(
             }
             $count = $present
                ? Closure::bind(
-                  fn (): int => $this->Ticks !== null && isSet($this->Ticks[$Multi])
-                     ? count($this->Ticks[$Multi])
-                     : 0,
+                  function () use (&$Multi): int {
+                     if ($this->Ticks === null || isSet($this->Ticks[$Multi]) === false) {
+                        return 0;
+                     }
+                     $entry = $this->Ticks[$Multi];
+
+                     return is_array($entry) ? count($entry) : 1;
+                  },
                   $FibersObj,
                   Fibers::class
                )()

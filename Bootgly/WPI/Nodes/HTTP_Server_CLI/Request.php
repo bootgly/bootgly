@@ -931,6 +931,14 @@ class Request
    private string $authToken = '';
    private bool $authTokenParsed = false;
    /**
+    * Monotonic per-instance mirror of `Decoder_::$Tainted[$this]` so keep-alive
+    * deferred exits skip repeated WeakMap writes after the first taint.
+    * Fits in the existing 768 B Zend MM bin (0 B `CON-1M` delta).
+    *
+    * @phpstan-ignore property.onlyWritten (read/written via Encoder_::$FastDeferred bound closure)
+    */
+   private bool $tainted = false;
+   /**
     * Lazy per-request `json_validate()` verdict cache (`WeakMap<self, array{0: string, 1: bool}>`),
     * populated ONLY for large (`> fast-skip cutoff`) JSON bodies that pass `check()`.
     * Keeps `Request` at 37 backed properties (0 B delta on `connections-1m`), releases
@@ -961,6 +969,7 @@ class Request
    private static bool $exchangeSnapshots = false;
    private static bool $cancellationOwners = false;
    private static bool $headerObjects = false;
+   private static bool $bodyActive = false;
    private static int $bodySpecialized = 0;
    /**
     * Whether the immediately following `clone $this` originated in `capture()`.
@@ -1046,7 +1055,10 @@ class Request
       //   The live per-connection Request may be reused while the captured
       //   alias keeps the earlier exchange independently reachable.
       if ($this->Exchange !== null) {
-         Exchange::admit($Captured, $this->Exchange);
+         if ($this->Exchange->finished === false) {
+            $Captured->Exchange = $this->Exchange;
+            $this->Exchange->alias($Captured);
+         }
       }
       else {
          Exchange::share($this, $Captured);
@@ -1067,17 +1079,21 @@ class Request
       //   vars, refused languages, credentials) is charged when it is built
       //   (`charge()`).
       if ($Bodies->hold($Captured->weigh()) === false) {
+         $Bodies->release();
+
          throw new Refusal(Bodies::REFUSAL);
       }
       //   A body of half a transport read or more may be that read, adopted
-      //   whole (`Packages::READ`). Skip the redundant reserve(0, 0) on
-      //   body-less or streamed requests (streamed chunks reserve in Bodies).
+      //   whole (`Packages::READ`). Check `$Body->streaming` first so streamed
+      //   HTTP/2 `Raw\Stream` never triggers `Stream::__get('raw')`.
       $held = ($this->Body->streaming && $this->Body->streamed) ? 0 : strlen($this->Body->raw);
       if ($held > 0) {
          $footprint = Buffers::weigh(
             $held >= intdiv(Packages::READ, 2) ? max($held, Packages::READ) : $held
          );
          if ($Bodies->reserve($held, $footprint) === false) {
+            $Bodies->release();
+
             throw new Refusal(Bodies::REFUSAL);
          }
       }
@@ -1190,13 +1206,15 @@ class Request
          //   (fields, files, auth, claims, attributes, stream, Session) while
          //   detaching per-instance lifecycle handles and deep-cloning mutable
          //   Body/Header sub-objects.
-         $this->Bodies = null;
-         $this->Cancellation = null;
+         if ($this->Bodies !== null) {
+            $this->Bodies = null;
+         }
+         if ($this->Cancellation !== null) {
+            $this->Cancellation = null;
+         }
          $this->Exchange = null;
          $this->pinned = false;
-         if ($this->sessioned === false) {
-            $this->Session = null;
-         }
+         $this->tainted = false;
 
          $this->Body = clone $this->Body;
          $this->Header = clone $this->Header;
@@ -1237,6 +1255,7 @@ class Request
       $this->attributes = [];
       $this->pinned = false;
       $this->stream = 0;
+      $this->tainted = false;
 
       $this->sessioned = false;
       $this->Session = null;
@@ -1766,6 +1785,14 @@ class Request
          Header::class
       );
       self::$headerObjects = &$HeaderObjectsRef();
+      $BodyActiveRef = Closure::bind(
+         static function & (): bool {
+            return Body::$active;
+         },
+         null,
+         Body::class
+      );
+      self::$bodyActive = &$BodyActiveRef();
       $BodySpecializedRef = Closure::bind(
          static function & (): int {
             return Body::$specialized;
@@ -3633,8 +3660,11 @@ class Request
       //   Only a Request built by `capture()` ever owns one, so this is a
       //   single null read for every other caller.
       if ($release) {
-         $this->Body->detach();
-         if ($this->Body::class !== Body::class) {
+         $customBody = $this->Body::class !== Body::class;
+         if (self::$reboundBound === false || self::$bodyActive || $customBody) {
+            $this->Body->detach();
+         }
+         if ($customBody) {
             $this->Body = new Body;
          }
          $Bodies = $this->Bodies;

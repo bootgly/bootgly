@@ -20,7 +20,8 @@ return new Test(
 
       $Router->route('/users/:id', $handler, 'GET');            // simple: literal + param
       $Router->route('/users/:id/posts/:post', $handler, 'GET'); // simple: mixed
-      $Router->route('/users/:id<int>/level', $handler, 'GET');  // complex: constraint
+      $Router->route('/users/:id<int>/level', $handler, 'GET');  // simple: charset constraint (strspn)
+      $Router->route('/items/:id<uuid>/level', $handler, 'GET'); // complex: non-charset constraint
       $Router->route('/inline/:code(\d{3})', $handler, 'GET');   // complex: inline regex
       $Router->route('/dup/:a/:a', $handler, 'GET');             // complex: duplicate param
       $Router->route('/deep/:path*', $handler, 'GET');           // complex: catch-all param
@@ -41,20 +42,21 @@ return new Test(
       }
 
       yield new Assertion(
-         description: 'ordinary mixed routes are classified simple (segment matcher, no preg_match)',
+         description: 'ordinary mixed and charset-constrained routes are classified simple (segment matcher, no preg_match)',
       )
          ->expect(
             $types['/^\/users\/([^\/]+)$/D'] === 'simple'
             && $types['/^\/users\/([^\/]+)\/posts\/([^\/]+)$/D'] === 'simple'
+            && $types['/^\/users\/([0-9]+)\/level$/D'] === 'simple'
          )
          ->to->be(true)
          ->assert();
 
       yield new Assertion(
-         description: 'constraint, inline-regex, duplicate and catch-all routes stay complex',
+         description: 'non-charset constraint, inline-regex, duplicate and catch-all routes stay complex',
       )
          ->expect(
-            $types['/^\/users\/([0-9]+)\/level$/D'] === 'complex'
+            $types['/^\/items\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\/level$/D'] === 'complex'
             && $types['/^\/inline\/(\d{3})$/D'] === 'complex'
             && $types['/^\/dup\/([^\/]+)\/([^\/]+)$/D'] === 'complex'
             && $types['/^\/deep\/(.+)$/D'] === 'complex'

@@ -11,6 +11,7 @@
 namespace Bootgly\WPI\Nodes\HTTP_Server_CLI\Request;
 
 
+use function array_pop;
 use function count;
 use function hrtime;
 use function is_int;
@@ -61,16 +62,19 @@ final class Exchange implements Disconnecting, Lease
    private static null|Closure $BindRequest = null;
    /** @var null|Closure(Request):(null|self) */
    private static null|Closure $ClearRequest = null;
-   /** @var null|Closure(Request,self):void */
+   /** @var null|Closure(null|Request,null|Request,self):void */
    private static null|Closure $UnbindRequest = null;
    /**
-    * Cached weak reference for the worker's reusable Request alias so repeated
-    * `admit()` / `release()` cycles avoid `WeakReference` allocation and
-    * `zend_weakref` hash churn.
+    * Pinned weak references per live connection Request so concurrent deferred
+    * connections (e.g. 512/worker) reuse their `WeakReference` across repeated
+    * `open()` / `finish()` cycles with 100% hit rate and zero `EG(weakrefs)`
+    * register/unregister churn, auto-evicting when a connection closes.
+    * Adds ~92 B per live connection that has called `defer()` (0 B on sync or
+    * idle `CON-1M` connections).
     *
-    * @var null|WeakReference<Request>
+    * @var null|WeakMap<Request,WeakReference<Request>>
     */
-   private static null|WeakReference $CachedAlias = null;
+   private static null|WeakMap $AliasRefs = null;
    /** @var null|Closure(Response):(null|self) */
    private static null|Closure $ReadResponse = null;
    /** @var null|Closure(Response,null|self):void */
@@ -83,13 +87,24 @@ final class Exchange implements Disconnecting, Lease
    //   deferred hold release skips the virtual `$Connection` getter unless rebound.
    private static bool $rebound = false;
    private static bool $reboundBound = false;
+   /**
+    * Worker-local pool of stateless `Decoder_Holding` guards returned ONLY when
+    * `Exchange::finish()` synchronously removes `$HoldPackage->Decoder = null`
+    * (never when `self::defer()` parks a next-tick release).
+    *
+    * @var array<int,Decoder_Holding>
+    */
+   private static array $HoldPool = [];
+   private const int HOLD_POOL_LIMIT = 1_024;
 
+   // ! Hot private nullable-object slots typed `mixed` (strictly typed via
+   //   PHPDoc for PHPStan Level 9) to avoid per-write `zend_jit_assign_to_typed_prop`.
    /** @var null|WeakReference<Request> */
-   private null|WeakReference $FirstAlias = null;
+   private mixed $FirstAlias = null;
    /** @var null|WeakReference<Request> */
-   private null|WeakReference $SecondAlias = null;
+   private mixed $SecondAlias = null;
    /** @var null|WeakMap<Request,true> */
-   private null|WeakMap $ExtraAliases = null;
+   private mixed $ExtraAliases = null;
    /**
     * Whether this exchange has reached its terminal transition.
     */
@@ -115,12 +130,16 @@ final class Exchange implements Disconnecting, Lease
     *
     * @var null|WeakReference<Cancellation>
     */
-   private null|WeakReference $FinishedLease = null;
-   private null|Poll|Select|Scheduler $HoldScheduler = null;
-   private null|Packages $HoldPackage = null;
-   private null|Decoder_Holding $HoldDecoder = null;
+   private mixed $FinishedLease = null;
+   /** @var null|Poll|Select|Scheduler */
+   private mixed $HoldScheduler = null;
+   /** @var null|Packages */
+   private mixed $HoldPackage = null;
+   /** @var null|Decoder_Holding */
+   private mixed $HoldDecoder = null;
    private bool $holdClose = false;
-   private null|Cancellation $HoldCancellation = null;
+   /** @var null|Cancellation */
+   private mixed $HoldCancellation = null;
    /** @var array<int,Cancellation> */
    private array $Bridges = [];
    /** @var array<int,Closure(self,null|int):void> */
@@ -214,11 +233,14 @@ final class Exchange implements Disconnecting, Lease
          null,
          Request::class,
       );
-      /** @var Closure(Request,self):void $Unbind */
+      /** @var Closure(null|Request,null|Request,self):void $Unbind */
       $Unbind = Closure::bind(
-         static function (Request $Request, Exchange $Target): void {
-            if ($Request->Exchange === $Target) {
-               $Request->Exchange = null;
+         static function (null|Request $First, null|Request $Second, Exchange $Target): void {
+            if ($First !== null && $First->Exchange === $Target) {
+               $First->Exchange = null;
+            }
+            if ($Second !== null && $Second->Exchange === $Target) {
+               $Second->Exchange = null;
             }
          },
          null,
@@ -259,10 +281,27 @@ final class Exchange implements Disconnecting, Lease
 
       $Exchange = $Open($Owner);
       if ($Exchange->FirstAlias === null) {
-         $Exchange->record($Owner);
+         $Refs = self::$AliasRefs ??= new WeakMap;
+         $Exchange->FirstAlias = $Refs[$Owner] ??= WeakReference::create($Owner);
       }
 
       return $Exchange;
+   }
+
+   /**
+    * Record `$Owner` as a weak alias of this live exchange when the caller
+    * (`Request::capture()`) has already bound `$Owner->Exchange = $this` on a
+    * fresh clone (avoids `Exchange::admit()`'s private-slot closure hop).
+    *
+    * @internal
+    */
+   public function alias (Request $Owner): void
+   {
+      if ($this->finished) {
+         return;
+      }
+
+      $this->record($Owner);
    }
 
    /**
@@ -648,13 +687,8 @@ final class Exchange implements Disconnecting, Lease
    private function record (Request $Owner): void
    {
       if ($this->FirstAlias === null) {
-         $Cached = self::$CachedAlias;
-         if ($Cached !== null && $Cached->get() === $Owner) {
-            $this->FirstAlias = $Cached;
-         }
-         else {
-            $this->FirstAlias = self::$CachedAlias = WeakReference::create($Owner);
-         }
+         $Refs = self::$AliasRefs ??= new WeakMap;
+         $this->FirstAlias = $Refs[$Owner] ??= WeakReference::create($Owner);
 
          return;
       }
@@ -663,13 +697,8 @@ final class Exchange implements Disconnecting, Lease
          return;
       }
       if ($First === null) {
-         $Cached = self::$CachedAlias;
-         if ($Cached !== null && $Cached->get() === $Owner) {
-            $this->FirstAlias = $Cached;
-         }
-         else {
-            $this->FirstAlias = self::$CachedAlias = WeakReference::create($Owner);
-         }
+         $Refs = self::$AliasRefs ??= new WeakMap;
+         $this->FirstAlias = $Refs[$Owner] ??= WeakReference::create($Owner);
 
          return;
       }
@@ -748,13 +777,25 @@ final class Exchange implements Disconnecting, Lease
    }
 
    /**
+    * Acquire a distinct `Decoder_Holding` instance from the worker pool.
+    *
+    * @internal
+    */
+   public static function acquire (): Decoder_Holding
+   {
+      return array_pop(self::$HoldPool) ?? new Decoder_Holding;
+   }
+
+   /**
     * Register the HTTP/1.1 deferred hold release and generation bridge directly
     * on this exchange without allocating a per-request closure.
+    *
+    * @param Poll|Select|Scheduler $Event
     *
     * @internal
     */
    public function hold (
-      Poll|Select|Scheduler $Event,
+      object $Event,
       Packages $Package,
       Decoder_Holding $Hold,
       bool $close,
@@ -1010,7 +1051,12 @@ final class Exchange implements Disconnecting, Lease
          ? $Response
          : ($Response instanceof Response ? $Response->code : null);
       $this->code = $code;
-      $this->bytes = $code !== null ? $bytes : null;
+      if ($code !== null && $bytes !== null) {
+         $this->bytes = $bytes;
+      }
+      else if ($this->bytes !== null) {
+         $this->bytes = null;
+      }
 
       // ! Remove every discovery alias before callbacks. A retained Request
       //   clone must never propagate a completed exchange into later work,
@@ -1018,31 +1064,30 @@ final class Exchange implements Disconnecting, Lease
       $First = $this->FirstAlias;
       $Second = $this->SecondAlias;
       $Extra = $this->ExtraAliases;
-      $this->FirstAlias = null;
-      $this->SecondAlias = null;
-      $this->ExtraAliases = null;
+      if ($First !== null) {
+         $this->FirstAlias = null;
+      }
+      if ($Second !== null) {
+         $this->SecondAlias = null;
+      }
+      if ($Extra !== null) {
+         $this->ExtraAliases = null;
+      }
       if ($First !== null || $Second !== null || $Extra !== null) {
          if (self::$UnbindRequest === null) {
             self::initialize();
          }
-         /** @var Closure(Request,self):void $Unbind */
+         /** @var Closure(null|Request,null|Request,self):void $Unbind */
          $Unbind = self::$UnbindRequest;
 
-         if ($First !== null) {
-            $Owner = $First->get();
-            if ($Owner !== null) {
-               $Unbind($Owner, $this);
-            }
-         }
-         if ($Second !== null) {
-            $Owner = $Second->get();
-            if ($Owner !== null) {
-               $Unbind($Owner, $this);
-            }
+         $FirstOwner = $First?->get();
+         $SecondOwner = $Second?->get();
+         if ($FirstOwner !== null || $SecondOwner !== null) {
+            $Unbind($FirstOwner, $SecondOwner, $this);
          }
          if ($Extra !== null) {
             foreach ($Extra as $Owner => $_) {
-               $Unbind($Owner, $this);
+               $Unbind($Owner, null, $this);
             }
          }
       }
@@ -1057,13 +1102,21 @@ final class Exchange implements Disconnecting, Lease
       $Bridges = $this->Bridges;
       $Observers = $this->Observers;
 
-      $this->HoldScheduler = null;
-      $this->HoldPackage = null;
-      $this->HoldDecoder = null;
-      $this->holdClose = false;
-      $this->HoldCancellation = null;
-      $this->Bridges = [];
-      $this->Observers = [];
+      if ($HoldDecoder !== null) {
+         $this->HoldScheduler = null;
+         $this->HoldPackage = null;
+         $this->HoldDecoder = null;
+         $this->holdClose = false;
+      }
+      if ($HoldCancellation !== null) {
+         $this->HoldCancellation = null;
+      }
+      if ($Bridges !== []) {
+         $this->Bridges = [];
+      }
+      if ($Observers !== []) {
+         $this->Observers = [];
+      }
 
       if ($HoldDecoder !== null && $HoldPackage !== null && $HoldScheduler !== null) {
          // ? Fast path: answered non-closing HTTP/1.1 request with no pipelined
@@ -1091,6 +1144,9 @@ final class Exchange implements Disconnecting, Lease
             && $HoldConnection->lingering === 0
          ) {
             $HoldPackage->Decoder = null;
+            if (count(self::$HoldPool) < self::HOLD_POOL_LIMIT) {
+               self::$HoldPool[] = $HoldDecoder;
+            }
          }
          else {
             self::defer($HoldScheduler, $HoldPackage, $HoldDecoder, $code, $holdClose);
@@ -1120,10 +1176,12 @@ final class Exchange implements Disconnecting, Lease
          }
       }
 
-      if ($this->Lease !== null && $this->Lease->settled === false) {
-         $this->FinishedLease = WeakReference::create($this->Lease);
+      if ($this->Lease !== null) {
+         if ($this->Lease->settled === false) {
+            $this->FinishedLease = WeakReference::create($this->Lease);
+         }
+         $this->Lease = null;
       }
-      $this->Lease = null;
 
       return true;
    }

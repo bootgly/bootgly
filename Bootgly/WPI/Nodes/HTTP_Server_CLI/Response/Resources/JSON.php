@@ -39,7 +39,7 @@ class JSON extends Resource
 
    public function __construct (Response $Response)
    {
-      parent::__construct(persistent: true);
+      parent::__construct(true);
 
       // * Data
       $this->Response = $Response;
