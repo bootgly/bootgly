@@ -122,6 +122,18 @@ else if ($CIJIT === '0' || $CIJIT === '1') {
       $on = ($jitStatus['on'] ?? false) === true ? 'on' : 'off';
       $failures[] = "opcache.jit is '{$mode}' in shipped php.ini and the JIT is {$on}: on PHP {$running} the image must ship '{$shipped}' (BOOTGLY_CI_JIT={$CIJIT})";
    }
+   if ($shipped === '1054') {
+      foreach ([
+         'opcache.jit_hot_func' => '48',
+         'opcache.jit_hot_return' => '64',
+         'opcache.jit_max_exit_counters' => '32768',
+      ] as $setting => $expected) {
+         $actual = (string) ini_get($setting);
+         if ($actual !== $expected) {
+            $failures[] = "{$setting} is '{$actual}' in shipped php.ini: on PHP {$running} the image must ship '{$expected}' (BOOTGLY_CI_JIT={$CIJIT})";
+         }
+      }
+   }
    if ($CIJIT === '1') {
       exec(escapeshellarg(PHP_BINARY) . " -d opcache.jit=tracing -r 'exit((opcache_get_status(false)[\"jit\"][\"on\"] ?? false) === true ? 0 : 1);'", $answer, $code);
       if ($code !== 0) {

@@ -170,6 +170,7 @@ return new Test(
                   'asserting' => ini_get('zend.assertions') === '1',
                   'prepended' => $GLOBALS['BOOTGLY_SPEC_PREPENDED'] ?? null,
                   'arguments' => isset($frame['args']),
+                  'jit_tuning' => ini_get('opcache.jit_hot_func') . '/' . ini_get('opcache.jit_hot_return') . '/' . ini_get('opcache.jit_max_exit_counters'),
                ]) . "\n", FILE_APPEND | LOCK_EX);
                if (getenv('BOOTGLY_SPEC_LEAK') === '1') {
                   chdir('/');
@@ -197,8 +198,15 @@ return new Test(
 
          $asserting = ['zend.assertions' => '1', 'bootgly.assertions' => '1', 'opcache.jit' => '0'];
          $bare = ['zend.assertions' => '-1', 'opcache.jit' => '0'];
-         $expect = static fn (string $suite, bool $child, null|string $prepended, bool $arguments): array => [
+         [, $ambientTuning] = $execute(
+            ['-r', 'echo ini_get("opcache.jit_hot_func"), "/", ini_get("opcache.jit_hot_return"), "/", ini_get("opcache.jit_max_exit_counters");'],
+            $clean
+         );
+         $defaultJitTuning = trim($ambientTuning);
+         [$ambientHotFunc, $ambientHotReturn, $ambientMaxExits] = explode('/', $defaultJitTuning);
+         $expect = static fn (string $suite, bool $child, null|string $prepended, bool $arguments, null|string $jitTuning = null): array => [
             'suite' => $suite, 'child' => $child, 'asserting' => true, 'prepended' => $prepended, 'arguments' => $arguments,
+            'jit_tuning' => $jitTuning ?? $defaultJitTuning,
          ];
 
          // # 1. The assertions re-exec — both values of zend.exception_ignore_args: one of them is not php.ini's
@@ -260,6 +268,7 @@ return new Test(
          //      process and hid the arguments: it gets what the run was given
          // ! The runner isolates a suite when its JIT is on. With no threshold
          //   it compiles nothing, so a miscompiled runner cannot fail this case
+         $isolatedMaxExits = $ambientMaxExits === '16384' ? '24576' : '16384';
          $JIT = [
             'opcache.enable' => '1',
             'opcache.enable_cli' => '1',
@@ -269,6 +278,7 @@ return new Test(
             'opcache.jit_hot_loop' => '0',
             'opcache.jit_hot_return' => '0',
             'opcache.jit_hot_side_exit' => '0',
+            'opcache.jit_max_exit_counters' => $isolatedMaxExits,
          ];
          $options = [];
          foreach ($JIT as $setting => $value) {
@@ -282,15 +292,46 @@ return new Test(
          // ? Built without the JIT, or turned off by Xdebug or PCOV
          if (trim($capable) !== 'on') {
             yield (new Assertion(description: 'an isolated `JIT: false` child keeps both settings: the JIT cannot be turned on here'))->skip();
-
-            return;
+         }
+         else {
+            [$code, $suites, $report] = $probe($JIT + $asserting + $settings, [], ['BOOTGLY_SPEC_LEAK' => '1']);
+            $isolatedJitTuning = "0/0/{$isolatedMaxExits}";
+            yield assert(
+               assertion: $code === 0
+                  && $suites === [
+                     $expect('Isolated', true, 'given', true, $isolatedJitTuning),
+                     $expect('One', false, 'given', true, $isolatedJitTuning),
+                     $expect('Two', false, 'given', false, $isolatedJitTuning),
+                  ],
+               description: "an isolated `JIT: false` child keeps both settings after a suite changed them for the runner: {$report}"
+            );
          }
 
-         [$code, $suites, $report] = $probe($JIT + $asserting + $settings, [], ['BOOTGLY_SPEC_LEAK' => '1']);
+         // # 6. Non-ambient wrapper-supplied tracing-JIT tuning flags survive
+         //      both assertions re-exec and parallel worker spawns
+         $tunedHotFunc = $ambientHotFunc === '48' ? '49' : '48';
+         $tunedHotReturn = $ambientHotReturn === '64' ? '65' : '64';
+         $tunedMaxExits = $ambientMaxExits === '32768' ? '16384' : '32768';
+         $tunedJitTuning = "{$tunedHotFunc}/{$tunedHotReturn}/{$tunedMaxExits}";
+         $tuned = [
+            'opcache.jit_hot_func' => $tunedHotFunc,
+            'opcache.jit_hot_return' => $tunedHotReturn,
+            'opcache.jit_max_exit_counters' => $tunedMaxExits,
+         ];
+         [$code, $suites, $report] = $probe($bare + $tuned + $settings, ['1']);
+         yield assert(
+            assertion: $code === 0 && $suites === [$expect('One', false, 'given', true, $tunedJitTuning)],
+            description: "the assertions re-exec preserves JIT tuning directives: {$report}"
+         );
+         [$code, $suites, $report] = $probe($asserting + $tuned + $settings, ['--parallel=2']);
          yield assert(
             assertion: $code === 0
-               && $suites === [$expect('Isolated', true, 'given', true), $expect('One', false, 'given', true), $expect('Two', false, 'given', false)],
-            description: "an isolated `JIT: false` child keeps both settings after a suite changed them for the runner: {$report}"
+               && $suites === [
+                  $expect('Isolated', true, 'given', true, $tunedJitTuning),
+                  $expect('One', true, 'given', true, $tunedJitTuning),
+                  $expect('Two', true, 'given', true, $tunedJitTuning),
+               ],
+            description: "parallel workers preserve JIT tuning directives: {$report}"
          );
       }
       finally {

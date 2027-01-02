@@ -351,5 +351,7 @@ return new Suite(
       '1.172-http2_outbound_hpack_dynamic',
       // # 1.7.0: Deferred HTTP floor optimization invariants (C1-C7) and security/lifecycle guards
       '1.173-deferred_floor_invariants',
+      // # 1.7.0: Post-handler out-of-band/deferred suppression across Session::save() and Handled boundaries
+      '1.174-encoder_session_oob_and_handled_suppression',
    ]
 );

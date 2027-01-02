@@ -1166,9 +1166,31 @@ class Encoder_Testing extends Encoders
       if ($Request->sessioned) {
          try {
             $Request->Session?->save();
+            // ? Session\Events::Destroy or a custom Session\Handler may clone
+            //   and emit or defer an out-of-band Response during save().
+            if (
+               $Exchange === null
+               && (
+                  $Response->deferred
+                  || $Response->cacheable === false
+                  || $Injected->cacheable === false
+               )
+            ) {
+               $Exchange = self::resolve($Response, $Injected, $Request);
+            }
          }
          catch (Throwable $Throwable) {
-            if ($Exchange?->finished) {
+            if (
+               $Exchange === null
+               && (
+                  $Response->deferred
+                  || $Response->cacheable === false
+                  || $Injected->cacheable === false
+               )
+            ) {
+               $Exchange = self::resolve($Response, $Injected, $Request);
+            }
+            if ($Exchange?->finished || $Exchange?->committed) {
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
                   'phase' => 'Session',

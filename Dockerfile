@@ -56,7 +56,7 @@ RUN set -eu; \
     VERSION="$(php -r 'echo PHP_VERSION_ID;')"; \
     case "$VERSION" in ''|*[!0-9]*) echo "Not a PHP version: $VERSION" >&2; exit 1;; esac; \
     if [ "$VERSION" -ge 80600 ]; then \
-      echo 'opcache.jit=1054' > /usr/local/etc/php/conf.d/zz-bootgly.jit.ini; \
+      printf 'opcache.jit=1054\nopcache.jit_hot_func=48\nopcache.jit_hot_return=64\nopcache.jit_max_exit_counters=32768\n' > /usr/local/etc/php/conf.d/zz-bootgly.jit.ini; \
     fi
 
 WORKDIR /bootgly

@@ -40,6 +40,14 @@ return new Test(
                && !str_contains($JSON, $marker)
                && !array_key_exists('from', $export['directives'])
                && array_key_exists('memory_limit', $export['directives'])
+               && (
+                  ini_get('opcache.jit_hot_func') === false
+                  || (
+                     array_key_exists('opcache.jit_hot_func', $export['directives'])
+                     && array_key_exists('opcache.jit_hot_return', $export['directives'])
+                     && array_key_exists('opcache.jit_max_exit_counters', $export['directives'])
+                  )
+               )
                && ($export['directives_policy']['schema'] ?? null) === 'performance-allowlist/v1'
                && ($export['directives_policy']['omitted'] ?? 0) > 0,
             Op::Identical,

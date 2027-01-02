@@ -192,12 +192,13 @@ SH);
          }
          $forced = '-d opcache.enable=1 -d opcache.enable_cli=1';
          $buffer = '-d opcache.jit_buffer_size=128M';
+         $tuned = '-d opcache.jit_hot_func=48 -d opcache.jit_hot_return=64 -d opcache.jit_max_exit_counters=32768';
          yield assert(
             assertion: $Flags === [
-               '8.6 or later' => "{$forced} -d opcache.jit=1054 {$buffer}",
+               '8.6 or later' => "{$forced} -d opcache.jit=1054 {$buffer} {$tuned}",
                'below 8.6' => "{$forced} -d opcache.jit=disable {$buffer}",
                'no answer' => "{$forced} -d opcache.jit=disable {$buffer}",
-               'below 8.6, turned on' => "{$forced} -d opcache.jit=1054 {$buffer}",
+               'below 8.6, turned on' => "{$forced} -d opcache.jit=1054 {$buffer} {$tuned}",
                'below 8.6, neither 0 nor 1' => "{$forced} -d opcache.jit=disable {$buffer}",
                '8.6 or later, turned off' => '-d opcache.jit=disable',
             ],
@@ -265,12 +266,19 @@ $passed = 0;
 for ($i = 0; $i < 1000; $i++) {
    $passed += $Source->pass($Sink);
 }
-echo "\n", ini_get('opcache.enable_cli'), ' ', ini_get('opcache.jit'), " lost {$lost} passed {$passed}";
+echo "\n", ini_get('opcache.enable_cli'), ' ', ini_get('opcache.jit'), ' ', ini_get('opcache.jit_hot_func'), '/', ini_get('opcache.jit_hot_return'), '/', ini_get('opcache.jit_max_exit_counters'), " lost {$lost} passed {$passed}";
 PHP);
          // ! OPcache leaves a file younger than two seconds uncompiled
          touch($probe, time() - 60);
          $flags = array_slice($run("{$root}/plain"), 0, -1);
          $INI = escapeshellarg('PHP_INI_SCAN_DIR=' . PATH_SEPARATOR . BOOTGLY_ROOT_DIR . '@/__php__');
+         $tuningScript = escapeshellarg('echo ini_get("opcache.jit_hot_func"), "/", ini_get("opcache.jit_hot_return"), "/", ini_get("opcache.jit_max_exit_counters");');
+         $ambient = [];
+         exec("{$PHP} -r {$tuningScript} 2>/dev/null", $ambient);
+         $ambientTuning = $ambient[count($ambient) - 1] ?? '';
+         $imageAmbient = [];
+         exec("unset PHP_INI_SCAN_DIR; {$PHP} -r {$tuningScript} 2>/dev/null", $imageAmbient);
+         $imageTuning = $imageAmbient[count($imageAmbient) - 1] ?? '';
          $Modes = [];
          foreach ([
             'wrapper' => "{$PHP} " . implode(' ', array_map(escapeshellarg(...), $flags)),
@@ -281,10 +289,28 @@ PHP);
             $Modes[$shipped] = $output[count($output) - 1] ?? '';
          }
          $mode = PHP_VERSION_ID < 80600 ? 'disable' : '1054';
+         $wrapperTuning = PHP_VERSION_ID < 80600 ? $ambientTuning : '48/64/32768';
          yield assert(
-            assertion: $Modes === ['wrapper' => "1 {$mode} lost 0 passed 1000", 'image' => '1 disable lost 0 passed 1000'],
+            assertion: $Modes === ['wrapper' => "1 {$mode} {$wrapperTuning} lost 0 passed 1000", 'image' => "1 disable {$imageTuning} lost 0 passed 1000"],
             description: 'the wrapper and the image ini run in a JIT mode that this PHP gets right — got: '
                . json_encode($Modes)
+         );
+
+         // @@ Real PHP validates all three tuned JIT directive names even on
+         //    PHP 8.5 (using BOOTGLY_JIT=1 without touching the 8.5 hook path)
+         $forcedFlags = array_slice($run("{$root}/plain", 'BOOTGLY_JIT=1'), 0, -1);
+         $forcedOut = [];
+         exec(
+            "{$PHP} -d opcache.jit_hot_func=127 -d opcache.jit_hot_return=8 -d opcache.jit_max_exit_counters=8192 "
+               . implode(' ', array_map(escapeshellarg(...), $forcedFlags)) . ' -r '
+               . escapeshellarg('echo ini_get("opcache.jit"), " ", ini_get("opcache.jit_hot_func"), "/", ini_get("opcache.jit_hot_return"), "/", ini_get("opcache.jit_max_exit_counters");')
+               . ' 2>/dev/null',
+            $forcedOut
+         );
+         yield assert(
+            assertion: ($forcedOut[count($forcedOut) - 1] ?? '') === '1054 48/64/32768',
+            description: 'real PHP accepts all tuned JIT flags emitted under BOOTGLY_JIT=1 — got: '
+               . json_encode($forcedOut)
          );
 
          // @@ The version is asked only once everything is trusted: with a

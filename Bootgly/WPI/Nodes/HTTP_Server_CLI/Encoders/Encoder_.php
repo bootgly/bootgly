@@ -1744,12 +1744,35 @@ class Encoder_ extends Encoders
       if ($Request->sessioned) {
          try {
             $Request->Session?->save();
+            // ? Session\Events::Destroy or a custom Session\Handler may clone
+            //   and emit or defer an out-of-band Response during save().
+            if (
+               $Exchange === null
+               && (
+                  $Response->deferred
+                  || $Response->cacheable === false
+                  || $Injected->cacheable === false
+               )
+            ) {
+               $Exchange = self::resolve($Response, $Injected, $Request);
+            }
          }
          catch (Throwable $Throwable) {
-            if ($Exchange?->finished) {
-               // ! Inline defer/SSE already selected its wire. Report the
-               //   persistence failure, but never kill the worker or append a
-               //   second response after that irreversible boundary.
+            if (
+               $Exchange === null
+               && (
+                  $Response->deferred
+                  || $Response->cacheable === false
+                  || $Injected->cacheable === false
+               )
+            ) {
+               $Exchange = self::resolve($Response, $Injected, $Request);
+            }
+            if ($Exchange?->finished || $Exchange?->committed) {
+               // ! Inline defer, SSE, or chunked streaming already committed or
+               //   selected its wire. Report the persistence failure, but never
+               //   kill the worker or append a second response after that
+               //   irreversible boundary.
                Throwables::notify($Throwable, [
                   'interface' => 'WPI',
                   'phase' => 'Session',
@@ -1857,162 +1880,167 @@ class Encoder_ extends Encoders
          }
       }
 
-      // ?: A cloned Response or SSE resource may have selected and emitted the
-      //   final wire inside routing. Persist the session first, then suppress
-      //   the stale synchronous representation.
-      if ($Exchange?->finished) {
-         if ($Request->hasFiles) {
-            $Request->clean();
-         }
-         $wasPinned = $Request->pinned;
-         if ($isHTTP1 && $wasPinned === false) {
-            /** @var Closure(Request): int $FastDeferred */
-            $FastDeferred = self::$FastDeferred;
-            $fast = $FastDeferred($Request);
-            if ($fast !== 2) {
-               if ($fast === 1) {
-                  self::$Tainted ??= new WeakMap;
-                  self::$Tainted[$Request] = true;
+      // ? Skip the out-of-band / deferred suppression checks on the ordinary
+      //   synchronous path (`$Exchange === null && $Response->deferred === false`),
+      //   keeping the post-handler JIT trace compact.
+      if ($Exchange !== null || $Response->deferred) {
+         // ?: A cloned Response or SSE resource may have selected and emitted the
+         //   final wire inside routing. Persist the session first, then suppress
+         //   the stale synchronous representation.
+         if ($Exchange?->finished) {
+            if ($Request->hasFiles) {
+               $Request->clean();
+            }
+            $wasPinned = $Request->pinned;
+            if ($isHTTP1 && $wasPinned === false) {
+               /** @var Closure(Request): int $FastDeferred */
+               $FastDeferred = self::$FastDeferred;
+               $fast = $FastDeferred($Request);
+               if ($fast !== 2) {
+                  if ($fast === 1) {
+                     self::$Tainted ??= new WeakMap;
+                     self::$Tainted[$Request] = true;
+                  }
+                  if (
+                     $Packages->decoded === $Request
+                     && self::$ownershipScopes
+                     && Ownership::inspect($Request, $Request->Header, $Request->Body)
+                  ) {
+                     $Packages->decoded = null;
+                  }
+
+                  return '';
+               }
+            }
+            $preScrub = ($isHTTP1 && $wasPinned === false)
+               ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+               : null;
+            $Request->scrub();
+            if ($isHTTP1) {
+               self::$Tainted ??= new WeakMap;
+               self::$Tainted[$Request] = true;
+               $headDirty = false;
+               if ($wasPinned === false) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $headDirty = $DrainHead($Request, true, $preScrub);
                }
                if (
                   $Packages->decoded === $Request
-                  && self::$ownershipScopes
-                  && Ownership::inspect($Request, $Request->Header, $Request->Body)
+                  && (
+                     $headDirty
+                     || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                  )
                ) {
                   $Packages->decoded = null;
                }
+            }
+            else {
+               if ($Packages->decoded instanceof Decoder_HTTP2) {
+                  $_ = $Packages->decoded->Streams[$stream] ?? null;
+               }
+               if ($wasPinned === false && $Request->pinned) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $DrainHead($Request, true);
+               }
+            }
+            // @ The deferred work reads its own snapshot (`capture()`): the live
+            //   head is no longer needed on this connection.
+            if ($Request->pinned === false) {
+               $Request->shed();
+            }
 
-               return '';
-            }
-         }
-         $preScrub = ($isHTTP1 && $wasPinned === false)
-            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
-            : null;
-         $Request->scrub();
-         if ($isHTTP1) {
-            self::$Tainted ??= new WeakMap;
-            self::$Tainted[$Request] = true;
-            $headDirty = false;
-            if ($wasPinned === false) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $headDirty = $DrainHead($Request, true, $preScrub);
-            }
-            if (
-               $Packages->decoded === $Request
-               && (
-                  $headDirty
-                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
-               )
-            ) {
-               $Packages->decoded = null;
-            }
-         }
-         else {
-            if ($Packages->decoded instanceof Decoder_HTTP2) {
-               $_ = $Packages->decoded->Streams[$stream] ?? null;
-            }
-            if ($wasPinned === false && $Request->pinned) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $DrainHead($Request, true);
-            }
-         }
-         // @ The deferred work reads its own snapshot (`capture()`): the live
-         //   head is no longer needed on this connection.
-         if ($Request->pinned === false) {
-            $Request->shed();
+            return '';
          }
 
-         return '';
-      }
-
-      // ?: A deferred flag covers the selected Response; the generation lease
-      //   also covers sibling clones that handed output to asynchronous work.
-      $Cancellation = $Exchange?->Lease;
-      if ($Cancellation !== null && $Cancellation->settled) {
-         $Cancellation = null;
-      }
-      if ($Response->deferred && $Cancellation === null) {
-         // ! With an admitted/promoted exchange, the public compatibility flag
-         //   is not proof that a scheduler owns completion. Unobserved unbound
-         //   responses have no accounting to close and keep legacy behaviour.
-         $Exchange?->finish(null);
-      }
-      if (
-         $Response->deferred
-         || $Exchange?->finished === true
-         || $Cancellation !== null
-      ) {
-         if ($Request->hasFiles) {
-            $Request->clean();
+         // ?: A deferred flag covers the selected Response; the generation lease
+         //   also covers sibling clones that handed output to asynchronous work.
+         $Cancellation = $Exchange?->Lease;
+         if ($Cancellation !== null && $Cancellation->settled) {
+            $Cancellation = null;
          }
-         // @ The Fiber works on the deep copy taken by `Request::capture()`
-         //   (`Request::__clone` clones the Body), so the live payload is
-         //   already redundant here — and it would otherwise sit on the
-         //   connection until the next request, unreserved. Same rationale
-         //   as the post-`Handled` scrub below.
-         $wasPinned = $Request->pinned;
-         if ($isHTTP1 && $wasPinned === false) {
-            /** @var Closure(Request): int $FastDeferred */
-            $FastDeferred = self::$FastDeferred;
-            $fast = $FastDeferred($Request);
-            if ($fast !== 2) {
-               if ($fast === 1) {
-                  self::$Tainted ??= new WeakMap;
-                  self::$Tainted[$Request] = true;
+         if ($Response->deferred && $Cancellation === null) {
+            // ! With an admitted/promoted exchange, the public compatibility flag
+            //   is not proof that a scheduler owns completion. Unobserved unbound
+            //   responses have no accounting to close and keep legacy behaviour.
+            $Exchange?->finish(null);
+         }
+         if (
+            $Response->deferred
+            || $Exchange->finished === true
+            || $Cancellation !== null
+         ) {
+            if ($Request->hasFiles) {
+               $Request->clean();
+            }
+            // @ The Fiber works on the deep copy taken by `Request::capture()`
+            //   (`Request::__clone` clones the Body), so the live payload is
+            //   already redundant here — and it would otherwise sit on the
+            //   connection until the next request, unreserved. Same rationale
+            //   as the post-`Handled` scrub below.
+            $wasPinned = $Request->pinned;
+            if ($isHTTP1 && $wasPinned === false) {
+               /** @var Closure(Request): int $FastDeferred */
+               $FastDeferred = self::$FastDeferred;
+               $fast = $FastDeferred($Request);
+               if ($fast !== 2) {
+                  if ($fast === 1) {
+                     self::$Tainted ??= new WeakMap;
+                     self::$Tainted[$Request] = true;
+                  }
+                  if (
+                     $Packages->decoded === $Request
+                     && self::$ownershipScopes
+                     && Ownership::inspect($Request, $Request->Header, $Request->Body)
+                  ) {
+                     $Packages->decoded = null;
+                  }
+
+                  return '';
+               }
+            }
+            $preScrub = ($isHTTP1 && $wasPinned === false)
+               ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+               : null;
+            $Request->scrub();
+            if ($isHTTP1) {
+               self::$Tainted ??= new WeakMap;
+               self::$Tainted[$Request] = true;
+               $headDirty = false;
+               if ($wasPinned === false) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $headDirty = $DrainHead($Request, true, $preScrub);
                }
                if (
                   $Packages->decoded === $Request
-                  && self::$ownershipScopes
-                  && Ownership::inspect($Request, $Request->Header, $Request->Body)
+                  && (
+                     $headDirty
+                     || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                  )
                ) {
                   $Packages->decoded = null;
                }
+            }
+            else {
+               if ($Packages->decoded instanceof Decoder_HTTP2) {
+                  $_ = $Packages->decoded->Streams[$stream] ?? null;
+               }
+               if ($wasPinned === false && $Request->pinned) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $DrainHead($Request, true);
+               }
+            }
+            // @ The deferred work reads its own snapshot (`capture()`): the live
+            //   head is no longer needed on this connection.
+            if ($Request->pinned === false) {
+               $Request->shed();
+            }
 
-               return '';
-            }
+            return '';
          }
-         $preScrub = ($isHTTP1 && $wasPinned === false)
-            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
-            : null;
-         $Request->scrub();
-         if ($isHTTP1) {
-            self::$Tainted ??= new WeakMap;
-            self::$Tainted[$Request] = true;
-            $headDirty = false;
-            if ($wasPinned === false) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $headDirty = $DrainHead($Request, true, $preScrub);
-            }
-            if (
-               $Packages->decoded === $Request
-               && (
-                  $headDirty
-                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
-               )
-            ) {
-               $Packages->decoded = null;
-            }
-         }
-         else {
-            if ($Packages->decoded instanceof Decoder_HTTP2) {
-               $_ = $Packages->decoded->Streams[$stream] ?? null;
-            }
-            if ($wasPinned === false && $Request->pinned) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $DrainHead($Request, true);
-            }
-         }
-         // @ The deferred work reads its own snapshot (`capture()`): the live
-         //   head is no longer needed on this connection.
-         if ($Request->pinned === false) {
-            $Request->shed();
-         }
-
-         return '';
       }
 
       // @ Connection management (RFC 9112 §9.3)
@@ -2149,76 +2177,77 @@ class Encoder_ extends Encoders
          if ($before !== self::capture($Response)) {
             self::$mutated = true;
          }
-      }
 
-      // ?: Handled may itself select a deferred clone or emit SSE. Re-read the
-      //   generation after user callbacks and suppress the stale sync wire.
-      if (
-         $Exchange === null
-         && (
+         // ?: Handled may itself select a deferred clone or emit SSE. Re-read
+         //   the generation only after listeners actually ran; skipping this
+         //   when `$observed === false` keeps the synchronous JIT trace short.
+         if (
+            $Exchange === null
+            && (
+               $Response->deferred
+               || $Response->cacheable === false
+               || $Injected->cacheable === false
+            )
+         ) {
+            $Exchange = self::resolve($Response, $Injected, $Request);
+         }
+         $Cancellation = $Exchange?->Lease;
+         if ($Cancellation !== null && $Cancellation->settled) {
+            $Cancellation = null;
+         }
+         if ($Response->deferred && $Cancellation === null) {
+            $Exchange?->finish(null);
+         }
+         if (
             $Response->deferred
-            || $Response->cacheable === false
-            || $Injected->cacheable === false
-         )
-      ) {
-         $Exchange = self::resolve($Response, $Injected, $Request);
-      }
-      $Cancellation = $Exchange?->Lease;
-      if ($Cancellation !== null && $Cancellation->settled) {
-         $Cancellation = null;
-      }
-      if ($Response->deferred && $Cancellation === null) {
-         $Exchange?->finish(null);
-      }
-      if (
-         $Response->deferred
-         || $Exchange?->finished === true
-         || $Cancellation !== null
-      ) {
-         if ($Request->hasFiles) {
-            $Request->clean();
-         }
-         $wasPinned = $Request->pinned;
-         $preScrub = ($isHTTP1 && $wasPinned === false)
-            ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
-            : null;
-         $Request->scrub();
-         if ($isHTTP1) {
-            self::$Tainted ??= new WeakMap;
-            self::$Tainted[$Request] = true;
-            $headDirty = false;
-            if ($wasPinned === false) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $headDirty = $DrainHead($Request, true, $preScrub);
+            || $Exchange?->finished === true
+            || $Cancellation !== null
+         ) {
+            if ($Request->hasFiles) {
+               $Request->clean();
             }
-            if (
-               $Packages->decoded === $Request
-               && (
-                  $headDirty
-                  || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
-               )
-            ) {
-               $Packages->decoded = null;
+            $wasPinned = $Request->pinned;
+            $preScrub = ($isHTTP1 && $wasPinned === false)
+               ? [Exchange::fetch($Request), $Request->attributes, $Request->base]
+               : null;
+            $Request->scrub();
+            if ($isHTTP1) {
+               self::$Tainted ??= new WeakMap;
+               self::$Tainted[$Request] = true;
+               $headDirty = false;
+               if ($wasPinned === false) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $headDirty = $DrainHead($Request, true, $preScrub);
+               }
+               if (
+                  $Packages->decoded === $Request
+                  && (
+                     $headDirty
+                     || (self::$ownershipScopes && Ownership::inspect($Request, $Request->Header, $Request->Body))
+                  )
+               ) {
+                  $Packages->decoded = null;
+               }
             }
-         }
-         else {
-            if ($Packages->decoded instanceof Decoder_HTTP2) {
-               $_ = $Packages->decoded->Streams[$stream] ?? null;
+            else {
+               if ($Packages->decoded instanceof Decoder_HTTP2) {
+                  $_ = $Packages->decoded->Streams[$stream] ?? null;
+               }
+               if ($wasPinned === false && $Request->pinned) {
+                  /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
+                  $DrainHead = self::$DrainHead;
+                  $DrainHead($Request, true);
+               }
             }
-            if ($wasPinned === false && $Request->pinned) {
-               /** @var Closure(Request, bool, null|array{0: null|Exchange, 1: array<string, mixed>, 2: string}=): bool $DrainHead */
-               $DrainHead = self::$DrainHead;
-               $DrainHead($Request, true);
+            // @ The deferred work reads its own snapshot (`capture()`): the live
+            //   head is no longer needed on this connection.
+            if ($Request->pinned === false) {
+               $Request->shed();
             }
-         }
-         // @ The deferred work reads its own snapshot (`capture()`): the live
-         //   head is no longer needed on this connection.
-         if ($Request->pinned === false) {
-            $Request->shed();
-         }
 
-         return '';
+            return '';
+         }
       }
 
       // ?: A protocol switch (`Response::upgrade()`): the protocol takes the

@@ -16,7 +16,10 @@
 #   with a `get` hook, passed straight to a method or function of another file,
 #   is hot, and with it every worker of a server (php/php-src#26048, corrected
 #   upstream for 8.5.15). The modes without that defect serve HTTP no faster.
-# - 8.6 and later: 1054, the tracing JIT without register allocation. Not
+# - 8.6 and later: 1054, the tracing JIT without register allocation, paired
+#   with bottom-up trace thresholds (jit_hot_func=48 < jit_hot_return=64) and
+#   jit_max_exit_counters=32768 so hot callees compile before deep return traces
+#   hit PHP's 1024-opcode cap or exhaust the default 8192 exit-counter pool. Not
 #   `tracing` (1254): up to 8.6.1 it loses a local variable when an internal
 #   function throws, so a `catch` reads it as undefined or as an older value
 #   (php/php-src#24445). It goes back to `tracing` once PHP ships that fix.
@@ -143,4 +146,7 @@ if [ "${BOOTGLY_JIT:-}" != 1 ] && ! "$BINARY" -n -r 'exit(PHP_VERSION_ID < 80600
    JIT=disable
 fi
 # ! 128M is the most PHP takes on arm64: past it the JIT stays off, with a warning ahead of every answer
+if [ "$JIT" = 1054 ]; then
+   exec "$BINARY" -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.jit=1054 -d opcache.jit_buffer_size=128M -d opcache.jit_hot_func=48 -d opcache.jit_hot_return=64 -d opcache.jit_max_exit_counters=32768 "$SCRIPT" "$@"
+fi
 exec "$BINARY" -d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.jit="$JIT" -d opcache.jit_buffer_size=128M "$SCRIPT" "$@"
